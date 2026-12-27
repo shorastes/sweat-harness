@@ -8,6 +8,7 @@ export const state = {
   session: null, // full record of the open conversation
   activeSessionId: null,
   profiles: [],
+  models: { routers: {}, local: [] },
   telemetry: [],
   images: [],
   files: [],

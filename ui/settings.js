@@ -190,6 +190,7 @@ const PANES = {
     return `${section("Routers de API", "Endereços compatíveis com OpenAI ou Anthropic. Descobrir modelos não gasta tokens.",
       `${btn("probe-all", "Descobrir todos")}${btn("edit-router", "+ Novo router", {}, "btn btn-primary sm")}`)}
       ${rawKeyBanner()}
+      ${localLlmBlock()}
       ${Object.entries(routers()).map(([id, r]) => {
         const p = probed[id];
         const models = (p && p.models) || r.manual_models || [];
@@ -207,6 +208,12 @@ const PANES = {
     const chain = r.default_chain || [];
     const rest = Object.keys(workers()).filter((id) => !chain.includes(id));
     const lead = r.lead_worker || "";
+    const llms = (await loadLocalLlms()).filter((x) => x.up && x.models.length);
+    const probed = (state.status && state.status.probed_routers) || {};
+    const apiModels = [];
+    for (const [rid, rec] of Object.entries(probed)) {
+      for (const m of (rec.models || []).slice(0, 12)) apiModels.push([`${rid}|${m}`, `${m} · ${rid}`]);
+    }
     return `${section("Quem faz o quê", "Fale com um app só. O que não é com ele vai para o app que você escolher, e o resultado volta na mesma conversa.")}
       <div class="modal-card">
         <div class="row-2">${field("Quem conversa com você", `<select data-change="routing-role" data-role="lead_worker">${workerOptions(lead, "Automático (escolhe pelo tipo da tarefa)")}</select>`, lead ? "Recebe todos os pedidos e repassa as tarefas dos papéis abaixo." : "Escolha um app para ele receber tudo e repassar as tarefas dos papéis abaixo.")}
@@ -220,7 +227,9 @@ const PANES = {
         <span class="item-actions"><button class="icon-btn" data-act="chain-move" data-i="${i}" data-d="-1" ${i ? "" : "disabled"} title="Subir" aria-label="Subir ${esc(id)}">↑</button>
         <button class="icon-btn" data-act="chain-move" data-i="${i}" data-d="1" ${i < chain.length - 1 ? "" : "disabled"} title="Descer" aria-label="Descer ${esc(id)}">↓</button>
         <button class="icon-btn" data-act="chain-remove" data-i="${i}" title="Tirar da cadeia" aria-label="Tirar ${esc(id)}">✕</button></span></div>`).join("") || empty("Cadeia vazia: todos os workers ativos são usados, em ordem alfabética.")}
-        ${rest.length ? `<select class="mini-input" data-change="chain-add" aria-label="Adicionar à cadeia">${options([["", "+ Adicionar worker à cadeia"], ...rest.map((w) => [w, w])])}</select>` : ""}
+        ${rest.length ? `<select class="mini-input" data-change="chain-add" aria-label="Adicionar à cadeia">${options([["", "+ Adicionar worker existente à cadeia"], ...rest.map((w) => [w, w])])}</select>` : ""}
+        ${llms.length ? `<div class="group-label">LLM local (sem custo, roda na sua máquina)</div>${llms.map((srv) => `<div class="chain-row"><span class="mono strong">${esc(srv.label)}</span><select class="mini-input" data-llm-model="${esc(srv.kind)}" aria-label="Modelo">${srv.models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("")}</select><button class="btn btn-ghost sm" data-act="add-local-llm" data-kind="${esc(srv.kind)}" data-url="${esc(srv.base_url)}">Adicionar ao failover</button></div>`).join("")}` : ""}
+        ${apiModels.length ? `<div class="group-label">Modelo via API key (pago, usa a chave do router)</div><div class="mini-list">${apiModels.slice(0, 24).map(([v, label]) => `<button class="file-row mono" data-act="add-model-to-chain" data-pick="${encodeURIComponent(v)}" title="Criar worker e adicionar ao failover">+ ${esc(label)}</button>`).join("")}</div>` : ""}
         ${check("include_git_diff", "Enviar o git diff atual ao próximo worker", f.include_git_diff !== false, 'data-change="routing-flag"')}
         <label class="inline-field">Tentativas extras por worker de API <input type="number" min="0" max="10" value="${f.max_retries ?? 1}" data-change="routing-retries" /></label>
       </div>`;
@@ -287,7 +296,9 @@ const PANES = {
     return `${section(`Sweat Harness ${esc(st.version)}`, "")}
       <div class="modal-card">${row("Projeto", st.workdir)}${row("Configuração em uso", st.manifest_path)}${row("Vale para", st.manifest_scope === "project" ? "este projeto (herda a global)" : "todos os projetos")}
         ${row("Proxy OpenAI", `${st.bind_url}/v1`)}${row("Proxy Anthropic", st.bind_url)}${row("Cofre", st.vault_path)}</div>
-      <div class="btn-row">${st.manifest_scope === "project" ? "" : btn("init-project", "Criar sweat.yaml neste projeto")}${btn("reload-config", "Recarregar configuração")}</div>`;
+      <div class="btn-row"><button type="button" class="btn btn-secondary" data-act="open-setup">Rodar o Setup novamente</button>${st.manifest_scope === "project" ? "" : btn("init-project", "Criar sweat.yaml neste projeto")}${btn("reload-config", "Recarregar configuração")}</div>
+      ${section("Atualizações", "Baixa a última versão do GitHub, confere o SHA-256 e substitui o executável e a interface.")}
+      <div class="modal-card">${updateBlock(st.version)}</div>`;
   },
 };
 
@@ -558,6 +569,29 @@ Object.assign(actions, {
     const suggested = model.split("/").pop().replace(/[^\w.-]/g, "-").slice(0, 64);
     return render().then(() => editWorker("", false, { type: "api", router, model, suggested }));
   },
+  "detect-local-llms": async () => {
+    localLlms = null;
+    await loadLocalLlms(true);
+    await refreshSettings();
+  },
+  "add-local-llm": async (el) => {
+    const kind = el.dataset.kind;
+    const sel = document.querySelector(`[data-llm-model="${kind}"]`);
+    const model = (sel && sel.value) || (sel && sel.options[0] && sel.options[0].value) || "";
+    if (!model) return toast("Escolha um modelo", "Baixe um modelo no servidor local primeiro", false);
+    const { worker_id } = await api("/api/config/local-worker", { body: { kind, base_url: el.dataset.url, model } });
+    await loadStatus();
+    await refreshSettings();
+    toast(`${worker_id} adicionado ao failover`, model);
+  },
+  "add-model-to-chain": async (el) => {
+    const [router, ...rest] = decodeURIComponent(el.dataset.pick).split("|");
+    const model = rest.join("|");
+    const { worker_id } = await api("/api/config/model-worker", { body: { router, model } });
+    await loadStatus();
+    await refreshSettings();
+    toast(`${worker_id} adicionado ao failover`, model);
+  },
   "probe-all": async () => {
     await probeAll();
     await refreshSettings();
@@ -627,6 +661,28 @@ Object.assign(actions, {
     }
   },
   "init-project": () => commit("/api/config/init-project", {}, "sweat.yaml criado"),
+  "check-update": async () => {
+    updateInfo = null;
+    updateInfo = (await api("/api/update/check")).update;
+    await refreshSettings();
+  },
+  "apply-update": async () => {
+    if (updateBusy) return;
+    updateBusy = true;
+    await refreshSettings();
+    try {
+      const res = await api("/api/update/apply", { body: {} });
+      updateBusy = false;
+      updateInfo = null;
+      toast(`Atualizado para ${res.version}`, "Feche e abra o Sweat Harness de novo para usar a nova versão.");
+      await refreshSettings();
+    } catch (err) {
+      updateBusy = false;
+      toast("Falha ao atualizar", err.message || "tente de novo", false);
+      await refreshSettings();
+    }
+  },
+  "open-setup": async () => { const m = await import("/setup.js"); m.openSetup(); },
   "reload-config": () => commit("/api/config/reload", {}, "Configuração recarregada"),
 });
 
@@ -634,9 +690,62 @@ Object.assign(actions, {
 
 let draft = null;
 
-export function openForge() {
+let forgePrefill = null;
+
+export function openForge(prefill = null) {
   draft = null;
+  forgePrefill = prefill;
   renderForge();
+}
+
+// ---- Self-update ----
+
+let updateInfo = null;
+let updateBusy = false;
+
+function updateBlock(version) {
+  if (!updateInfo) {
+    return `<div class="item-row flat"><div class="item-main"><div><span class="strong">Sweat Harness</span> <span class="badge">v${esc(version)}</span></div><div class="muted-xs">Verifica no GitHub se saiu uma versão nova.</div></div><div class="item-actions">${btn("check-update", "Verificar atualizações", {}, "btn btn-secondary sm")}</div></div>`;
+  }
+  const i = updateInfo;
+  if (i.error) {
+    return `<div class="item-row flat"><div class="item-main"><div><span class="strong">Sweat Harness</span> <span class="badge">v${esc(version)}</span></div><div class="muted-xs bad">${esc(i.error)}</div></div><div class="item-actions">${btn("check-update", "Tentar de novo", {}, "btn btn-ghost sm")}</div></div>`;
+  }
+  if (!i.available) {
+    return `<div class="item-row flat"><div class="item-main"><div><span class="strong">Sweat Harness</span> <span class="badge ok">v${esc(i.current)} é a mais recente</span></div><div class="muted-xs">Última versão publicada: ${esc(i.latest)}</div></div><div class="item-actions">${btn("check-update", "Verificar de novo", {}, "btn btn-ghost sm")}</div></div>`;
+  }
+  return `<div class="item-row flat"><div class="item-main"><div><span class="strong">Sweat Harness</span> <span class="badge ok">nova versão ${esc(i.latest)}</span> <span class="muted-xs">(você tem v${esc(i.current)})</span></div>
+      <div class="muted-xs">Pacote: <span class="mono">${esc(i.asset_name)}</span>${i.size ? ` · ${(i.size / 1048576).toFixed(1)} MB` : ""}</div>
+      ${i.notes ? `<div class="muted-xs" style="white-space:pre-wrap">${esc(i.notes.slice(0, 600))}</div>` : ""}</div>
+      <div class="item-actions"><button type="button" class="btn btn-primary sm" data-act="apply-update" ${updateBusy ? "disabled" : ""}>${updateBusy ? "Atualizando…" : "Atualizar agora"}</button></div></div>`;
+}
+
+// ---- Local LLMs (Ollama, LM Studio, llama.cpp, vLLM…) ----
+
+let localLlms = null;
+async function loadLocalLlms(force = false) {
+  if (localLlms && !force) return localLlms;
+  try {
+    localLlms = (await api("/api/local-llms")).servers || [];
+  } catch {
+    localLlms = [];
+  }
+  return localLlms;
+}
+
+function localLlmBlock() {
+  if (!localLlms) {
+    return `<div class="modal-card"><div class="item-row flat"><div class="item-main"><div><span class="strong">LLM local</span></div><div class="muted-xs">Ollama, LM Studio, llama.cpp, vLLM e outros servidores locais</div></div><div class="item-actions"><button type="button" class="btn btn-ghost sm" data-act="detect-local-llms">Detectar</button></div></div></div>`;
+  }
+  const up = localLlms.filter((x) => x.up);
+  const down = localLlms.filter((x) => !x.up);
+  return `<div class="modal-card"><div class="item-row flat"><div class="item-main"><div><span class="strong">LLM local</span> ${up.length ? `<span class="badge ok">${up.length} rodando</span>` : `<span class="badge">nenhum rodando</span>`}</div>
+      <div class="muted-xs">Servidores locais compatíveis com OpenAI, nas portas padrão. Nada é instalado.</div></div>
+      <div class="item-actions"><button type="button" class="btn btn-ghost sm" data-act="detect-local-llms">Procurar de novo</button></div></div>
+    ${up.map((srv) => `<div class="item-row"><div class="item-main"><div><span class="mono strong">${esc(srv.label)}</span> <span class="muted-xs mono">${esc(srv.base_url)}</span> ${srv.models.length ? `<span class="badge ok">${srv.models.length} modelo(s)</span>` : `<span class="badge warn">sem modelos</span>`}</div>
+      ${srv.models.length ? `<div class="muted-xs">${srv.models.slice(0, 6).map(esc).join(", ")}${srv.models.length > 6 ? "…" : ""}</div>` : `<div class="muted-xs">Baixe um modelo no servidor para usá-lo.</div>`}</div>
+      <div class="item-actions">${srv.models.length ? `<select class="mini-input" data-llm-model="${esc(srv.kind)}" aria-label="Modelo"><option value="">${esc(srv.models[0])}</option>${srv.models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("")}</select>${btn("add-local-llm", "Usar como worker", { kind: srv.kind, url: srv.base_url })} ` : ""}</div></div>`).join("")}
+    ${down.length ? `<div class="muted-xs">Não encontrados: ${down.map((x) => `${esc(x.label)} (${esc(x.base_url)}) ${x.error ? "— " + esc(x.error) : ""}`).join(" · ")}</div>` : ""}</div>`;
 }
 
 function renderForge() {
@@ -657,7 +766,7 @@ function renderForge() {
         </form>`
       : `<div class="modal-card" id="forge-ask">
           <div class="row-2">${field("Área", `<select name="area">${options(areas.map((a) => [a, a]))}</select>`)}${field("Escrito por", `<select name="worker">${workerOptions("", "Auto-Failover")}</select>`)}</div>
-          ${field("O que este especialista deve fazer?", `<textarea name="goal" rows="3" placeholder="Ex.: revisar migrações Postgres procurando locks longos e índices ausentes"></textarea>`)}
+          ${field("O que este especialista deve fazer?", `<textarea name="goal" rows="3" placeholder="Ex.: revisar migrações Postgres procurando locks longos e índices ausentes">${esc(forgePrefill || "")}</textarea>`)}
           <div class="btn-row"><button class="btn btn-ghost" data-act="forge-blank">Escrever eu mesmo</button><button class="btn btn-primary" data-act="forge-generate">Gerar com IA</button></div>
         </div>
         <div class="group-label">Perfis</div>

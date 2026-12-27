@@ -1141,9 +1141,138 @@ async fn execute_api_worker(
     }
 }
 
+/// Well-known local LLM servers, in the order they are probed. A running server is enough:
+/// no CLI has to be installed for the app to offer it as a worker.
+pub const LOCAL_LLM_SERVERS: &[(&str, &str, &str)] = &[
+    ("ollama", "Ollama", "http://127.0.0.1:11434/v1"),
+    ("lmstudio", "LM Studio", "http://127.0.0.1:1234/v1"),
+    ("llamacpp", "llama.cpp server", "http://127.0.0.1:8080/v1"),
+    ("vllm", "vLLM", "http://127.0.0.1:8000/v1"),
+    ("textgen", "text-generation-webui", "http://127.0.0.1:5000/v1"),
+    ("kobold", "KoboldCpp", "http://127.0.0.1:5001/v1"),
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LocalLlm {
+    pub kind: String,
+    pub label: String,
+    pub base_url: String,
+    pub up: bool,
+    pub models: Vec<String>,
+    pub error: String,
+}
+
+/// Probes the well-known local LLM servers (Ollama, LM Studio, llama.cpp, vLLM…) on the default
+/// ports. Nothing is installed: a server that is not listening simply reports `up: false`.
+pub async fn detect_local_llms() -> Vec<LocalLlm> {
+    let client = match build_http_client() {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let checks = LOCAL_LLM_SERVERS.iter().map(|(kind, label, url)| {
+        let client = client.clone();
+        let (kind, label, url) = (kind.to_string(), label.to_string(), url.to_string());
+        async move { probe_local_llm(&client, &kind, &label, &url).await }
+    });
+    futures_join_all(checks).await
+}
+
+async fn futures_join_all<F: std::future::Future<Output = LocalLlm> + Send + 'static>(
+    futures: impl IntoIterator<Item = F>,
+) -> Vec<LocalLlm> {
+    let mut set = Vec::new();
+    for f in futures {
+        set.push(tokio::spawn(f));
+    }
+    let mut out = Vec::new();
+    for h in set {
+        if let Ok(v) = h.await {
+            out.push(v);
+        }
+    }
+    out
+}
+
+async fn probe_local_llm(client: &Client, kind: &str, label: &str, base_url: &str) -> LocalLlm {
+    let mut result = LocalLlm {
+        kind: kind.to_string(),
+        label: label.to_string(),
+        base_url: base_url.to_string(),
+        up: false,
+        models: Vec::new(),
+        error: String::new(),
+    };
+    let base_no_v1 = base_url.trim_end_matches("/v1");
+    // Ollama's own tag list is the canonical one; other servers speak OpenAI's /v1/models.
+    let urls = if kind == "ollama" {
+        vec![format!("{}/api/tags", base_no_v1), format!("{}/v1/models", base_no_v1)]
+    } else {
+        vec![format!("{}/v1/models", base_no_v1)]
+    };
+    for url in urls {
+        match client.get(&url).timeout(Duration::from_millis(900)).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(v) = resp.json::<Value>().await {
+                    let models = extract_model_ids(&v);
+                    result.up = true;
+                    if !models.is_empty() {
+                        result.models = models;
+                        result.error.clear();
+                        return result;
+                    }
+                }
+            }
+            Ok(resp) => {
+                if result.error.is_empty() {
+                    result.error = format!("HTTP {}", resp.status().as_u16());
+                }
+            }
+            Err(e) => {
+                if result.error.is_empty() {
+                    result.error = if e.is_connect() { "não está rodando".into() } else { e.to_string() };
+                }
+            }
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_llm_probe_reads_openai_and_ollama_model_lists() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if req.contains("/api/tags") {
+                    r#"{"models":[{"name":"llama3.2:3b"}]}"#
+                } else if req.contains("/v1/models") {
+                    r#"{"data":[{"id":"qwen2.5-7b-instruct"}]}"#
+                } else {
+                    "{}"
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = build_http_client().unwrap();
+        let openai = probe_local_llm(&client, "lmstudio", "LM Studio", &format!("http://{}/v1", addr)).await;
+        assert!(openai.up && openai.models == vec!["qwen2.5-7b-instruct".to_string()], "{:?}", openai);
+        let ollama = probe_local_llm(&client, "ollama", "Ollama", &format!("http://{}/v1", addr)).await;
+        assert!(ollama.up && ollama.models == vec!["llama3.2:3b".to_string()], "{:?}", ollama);
+        // A port nobody listens on is simply "down", never an error surfaced to the user.
+        let dead = probe_local_llm(&client, "vllm", "vLLM", "http://127.0.0.1:9/v1").await;
+        assert!(!dead.up);
+        assert_eq!(LOCAL_LLM_SERVERS.len(), 6);
+    }
 
     #[test]
     fn extracts_openai_and_ollama_models() {

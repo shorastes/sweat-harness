@@ -3,6 +3,7 @@ import {
   imageUrl, options, actions, busy, openModal, closeModal, modalOpen,
 } from "/core.js";
 import { openSettings, openForge, openSwarm, openImages, drawGallery, refreshSettings } from "/settings.js";
+import { openSetup } from "/setup.js";
 
 const SLASH_COMMANDS = [
   { name: "/new", desc: "Iniciar uma nova conversa limpa" },
@@ -61,6 +62,16 @@ export async function loadProfiles() {
   renderComposerSelects();
 }
 
+export async function loadModels() {
+  try {
+    const { routers: probed, local } = await api("/api/models");
+    state.models = { routers: probed || {}, local: local || [] };
+  } catch {
+    state.models = { routers: {}, local: [] };
+  }
+  renderComposerSelects();
+}
+
 export async function loadImages() {
   state.images = (await api("/api/images")).images || [];
   $("left-images-count").textContent = state.images.length;
@@ -92,7 +103,7 @@ async function loadFilesAndDiff() {
 
 async function loadAll() {
   try {
-    await Promise.all([loadStatus(), loadSessions(), loadProfiles(), loadTelemetry(), loadImages(), loadSwarms()]);
+    await Promise.all([loadStatus(), loadSessions(), loadProfiles(), loadModels(), loadTelemetry(), loadImages(), loadSwarms()]);
     if (!state.activeSessionId) {
       const here = state.sessions.find((s) => s.workdir === state.status.workdir);
       if (here) state.activeSessionId = here.id;
@@ -296,15 +307,48 @@ function renderComposerSelects() {
   const lead = manifest().routing && manifest().routing.lead_worker;
   sel.innerHTML = options(
     [["", list.some(([id]) => id === lead) ? `${lead} + equipe` : `Auto-Failover (${chain.slice(0, 2).join(" → ") || "vazio"}${chain.length > 2 ? "…" : ""})`]].concat(
-      list.map(([id, w]) => [id, `${id} · ${w.model || w.preset || w.command || w.type}`])
+      list.map(([id, w]) => [id, `${id} · ${w.model || w.preset || w.command || w.type}`]),
+      [["forger", "Forger · criar agente personalizado"]]
     ),
-    list.some(([id]) => id === current) ? current : ""
+    list.some(([id]) => id === current) || current === "forger" ? current : ""
   );
   if (state.status) sel.dataset.ready = "1";
   const prof = $("composer-profile");
   const wanted = prof.value || prefs.get("profile", "default-coder");
   prof.innerHTML = options(state.profiles.map((p) => [p.id, p.name || p.id]), wanted);
   $("left-profiles-count").textContent = state.profiles.length;
+
+  // Models found on the user's keys + local LLMs, so a model can be picked right in the chat.
+  const mdl = $("composer-model");
+  if (mdl) {
+    const saved = mdl.dataset.ready ? mdl.value : prefs.get("model", "");
+    const groups = [];
+    for (const [rid, rec] of Object.entries(state.models.routers || {})) {
+      for (const m of rec.models || []) groups.push([`api|${rid}|${m}`, `${m} · ${rid}`]);
+    }
+    for (const l of state.models.local || []) {
+      if (l.model) groups.push([`local|${l.worker}|${l.model}`, `${l.model} · ${l.worker}`]);
+    }
+    mdl.innerHTML = options([["", "Modelo: automático (worker)"], ...groups], groups.some(([v]) => v === saved) ? saved : "");
+    mdl.dataset.ready = "1";
+  }
+}
+
+/** Turns the picked model into a worker id (creating the api/local worker when needed). */
+async function resolvePickedModel() {
+  const mdl = $("composer-model");
+  const v = mdl && mdl.value ? mdl.value : "";
+  if (!v) return "";
+  const [kind, a, b] = v.split("|");
+  if (kind === "local") return a;
+  try {
+    const { worker_id } = await api("/api/config/model-worker", { body: { router: a, model: b } });
+    await loadStatus();
+    return worker_id;
+  } catch (err) {
+    toast("Não foi possível usar esse modelo", err.message, false);
+    return "";
+  }
 }
 
 function renderRunState() {
@@ -796,7 +840,13 @@ async function sendComposer() {
     return busy(null, () => runCommand(cmd[1].toLowerCase(), (cmd[2] || "").trim()));
   }
   if (state.swarmMode) return busy(null, () => launchSwarm(raw, false));
-  submitChat(chatJob(raw));
+  if ($("composer-worker").value === "forger") {
+    // The Forger turns the message into a draft of a new custom agent (an instruction profile).
+    openForge(raw);
+    return;
+  }
+  const picked = await resolvePickedModel();
+  submitChat(chatJob(raw, picked ? { worker: picked } : {}));
 }
 
 async function stopRun() {
@@ -1003,6 +1053,7 @@ $("modal-backdrop").addEventListener("mousedown", (e) => {
 $("files-filter").addEventListener("input", renderFilesTree);
 $("composer-worker").addEventListener("change", (e) => prefs.set("worker", e.target.value));
 $("composer-profile").addEventListener("change", (e) => prefs.set("profile", e.target.value));
+$("composer-model").addEventListener("change", (e) => prefs.set("model", e.target.value));
 $("composer-mode").value = prefs.get("mode", "ask");
 $("composer-mode").addEventListener("change", (e) => prefs.set("mode", e.target.value));
 document.querySelectorAll(".quick-chip").forEach((el) => (el.dataset.act = "quick"));
@@ -1079,4 +1130,13 @@ window.addEventListener("keydown", (e) => {
 });
 
 connectEvents();
-loadAll().then(() => refreshSettings());
+let setupOffered = false;
+loadAll()
+  .then(() => refreshSettings())
+  .then(() => {
+    // First run: route the user through agents, failover order, keys and profile.
+    if (!setupOffered && state.status && state.status.needs_setup) {
+      setupOffered = true;
+      openSetup();
+    }
+  });

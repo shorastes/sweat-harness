@@ -30,7 +30,7 @@ use crate::image_bridge::{
     generate_image_from_manifest, mcp_configure, mcp_targets, sniff_image, ImageGenerateRequest,
 };
 use crate::proc::{atomic_write, std_command, tokio_command};
-use crate::providers::{execute_chain_with_failover, probe_router, ChainRequest};
+use crate::providers::{detect_local_llms, execute_chain_with_failover, probe_router, ChainRequest};
 use crate::proxy::{handle_anthropic_messages, handle_openai_chat_completions, ProxyResponse};
 use crate::run_ctx::{Approver, Decision, RunCtx, RunManager};
 use crate::secrets;
@@ -99,6 +99,7 @@ pub async fn start_http_server(
     manager: RunManager,
     opts: ServerOptions,
 ) -> Result<(), String> {
+    crate::updater::cleanup_old();
     let mut workdir = clean_dir(&opts.workdir);
     if opts.restore_workdir {
         if let Some(last) = load_recents(&store).into_iter().map(PathBuf::from).find(|p| p.is_dir()) {
@@ -771,7 +772,28 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
         })).collect::<Vec<_>>() }),
         ("POST", "/api/workers/test") => test_worker(state, manifest, body).await?,
         ("POST", "/api/probe") => probe(state, &manifest, body).await?,
-        ("GET", "/api/models") => json!({ "ok": true, "routers": store.load_probed_routers() }),
+        ("GET", "/api/models") => json!({
+            "ok": true,
+            "routers": store.load_probed_routers(),
+            "local": manifest.workers.iter().filter(|(_, w)| w.worker_type == "local").map(|(id, w)| json!({
+                "worker": id, "router": w.router, "model": w.model, "enabled": w.enabled
+            })).collect::<Vec<_>>(),
+        }),
+        ("GET", "/api/local-llms") => json!({ "ok": true, "servers": detect_local_llms().await }),
+        ("POST", "/api/config/local-worker") => add_local_worker(state, body).await?,
+        ("POST", "/api/config/model-worker") => add_model_worker(state, body).await?,
+        ("GET", "/api/setup") => json!({ "ok": true, "needs_setup": needs_setup(&manifest) }),
+        ("GET", "/api/update/check") => { let info = crate::updater::check().await; json!({ "ok": true, "update": info }) }
+        ("POST", "/api/update/apply") => {
+            let info = crate::updater::check().await;
+            if !info.error.is_empty() {
+                return Err((502, info.error));
+            }
+            let version = crate::updater::apply(&info).await.map_err(bad)?;
+            state.store.emit("update.applied", None, json!({ "version": version }));
+            json!({ "ok": true, "version": version, "restart_required": true })
+        }
+        ("POST", "/api/setup") => run_setup(state, body).await?,
 
         // ---- Swarm ----
         ("POST", "/api/swarm") => {
@@ -941,6 +963,7 @@ async fn status(state: &ServerState, manifest: &HarnessManifest, workdir: &Path)
             "mcp_servers": manifest.mcp_servers.iter().filter(|s| s.enabled).count()
         },
         "runs": state.manager.list(),
+        "needs_setup": needs_setup(manifest),
         "vault_path": secrets::vault_path().to_string_lossy()
     })
 }
@@ -1041,6 +1064,152 @@ async fn test_worker(state: &ServerState, mut manifest: HarnessManifest, body: &
         "rate_limited": out.saw_rate_limit, "elapsed_ms": started.elapsed().as_millis() as u64,
         "prompt_tokens": out.prompt_tokens, "completion_tokens": out.completion_tokens
     }))
+}
+
+/// A fresh install has no routing decision yet: that is when the Setup wizard opens.
+fn needs_setup(m: &HarnessManifest) -> bool {
+    !m.routing.configured
+}
+
+/// Adds (or updates) a `local` worker on a router that points at a running local LLM server.
+/// The model is required: a local worker without a model cannot answer anything.
+async fn add_local_worker(state: &ServerState, body: &Value) -> Outcome {
+    let kind = required(body, "kind")?;
+    let base_url = required(body, "base_url")?;
+    let model = required(body, "model")?;
+    let router_id = opt_text(body, "router").unwrap_or_else(|| format!("local-{}", kind));
+    let worker_id = opt_text(body, "id").unwrap_or_else(|| format!("local-{}", kind));
+    valid_id(&router_id)?;
+    valid_id(&worker_id)?;
+    clean_url(&base_url)?;
+    let router = RouterConfig {
+        base_url,
+        auto_discover_models: true,
+        ..Default::default()
+    };
+    let worker = WorkerConfig {
+        worker_type: "local".into(),
+        enabled: true,
+        router: Some(router_id.clone()),
+        model: Some(model.clone()),
+        role: Some("mechanical".into()),
+        context_window: Some(32_768),
+        ..Default::default()
+    };
+    let path = state.owner_of(|m| m.workers.contains_key(&worker_id)).await;
+    state
+        .edit(&path, |own, merged| {
+            own.routers.entry(router_id.clone()).or_insert(router);
+            own.workers.insert(worker_id.clone(), worker);
+            append_to_chain(own, merged, &worker_id);
+            Ok(())
+        })
+        .await?;
+    Ok(json!({ "ok": true, "worker_id": worker_id, "router": router_id, "model": model }))
+}
+
+/// Adds (or reuses) an `api` worker for one model of a router the user already has. Used by the
+/// composer model picker and by the failover editor's "modelo via API key" option.
+async fn add_model_worker(state: &ServerState, body: &Value) -> Outcome {
+    let router_id = required(body, "router")?;
+    let model = required(body, "model")?;
+    let manifest = state.manifest.read().await.clone();
+    let router = manifest
+        .routers
+        .get(&router_id)
+        .ok_or_else(|| (404, format!("router '{}' não existe", router_id)))?;
+    let slug: String = model
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let id = format!("api-{}-{}", router_id, &slug[..slug.len().min(40)]);
+    // An existing worker that already targets this exact router+model is reused as is.
+    if let Some((wid, _)) = manifest
+        .workers
+        .iter()
+        .find(|(_, w)| w.worker_type == "api" && w.router.as_deref() == Some(router_id.as_str()) && w.model.as_deref() == Some(model.as_str()))
+    {
+        let path = state.owner_of(|m| m.workers.contains_key(wid)).await;
+        let wid = wid.clone();
+        state
+            .edit(&path, |own, merged| {
+                append_to_chain(own, merged, &wid);
+                Ok(())
+            })
+            .await?;
+        return Ok(json!({ "ok": true, "worker_id": wid, "router": router_id, "model": model, "created": false }));
+    }
+    let worker = WorkerConfig {
+        worker_type: "api".into(),
+        enabled: true,
+        router: Some(router_id.clone()),
+        model: Some(model.clone()),
+        context_window: Some(128_000),
+        ..Default::default()
+    };
+    let _ = router;
+    let path = state.owner_of(|m| m.workers.contains_key(&id)).await;
+    state
+        .edit(&path, |own, merged| {
+            own.workers.insert(id.clone(), worker);
+            append_to_chain(own, merged, &id);
+            Ok(())
+        })
+        .await?;
+    Ok(json!({ "ok": true, "worker_id": id, "router": router_id, "model": model, "created": true }))
+}
+
+/// Applies the whole first-run wizard in one manifest edit: which agents to connect, the failover
+/// order, the default profile and the Ask/Turbo mode. Keys go through `/api/secrets` beforehand.
+async fn run_setup(state: &ServerState, body: &Value) -> Outcome {
+    let chain: Vec<String> = string_list(&body["chain"]);
+    let profile = opt_text(body, "profile");
+    let mode = opt_text(body, "mode");
+    let lead = opt_text(body, "lead_worker");
+    let path = state.manifest_path.read().await.clone();
+    state
+        .edit(&path, |own, merged| {
+            // Enable exactly what the wizard picked; a CLI that was detected but not chosen stays off.
+            for (id, w) in own.workers.iter_mut() {
+                if w.worker_type == "cli-bridge" {
+                    w.enabled = chain.iter().any(|c| c == id);
+                }
+            }
+            for id in &chain {
+                if let Some(w) = own.workers.get_mut(id) {
+                    w.enabled = true;
+                }
+            }
+            own.routing.default_chain = chain.clone();
+            own.routing.configured = true;
+            if let Some(p) = profile.clone() {
+                own.routing.default_profile = Some(p);
+            }
+            if let Some(m) = mode.clone() {
+                own.routing.default_mode = Some(m);
+            }
+            if let Some(l) = lead.clone() {
+                own.routing.lead_worker = Some(l);
+            }
+            if own.swarm.orchestrator.is_empty() {
+                own.swarm.orchestrator = chain
+                    .iter()
+                    .find(|id| merged.workers.get(*id).is_some_and(|w| w.worker_type == "cli-bridge"))
+                    .cloned()
+                    .or_else(|| chain.first().cloned())
+                    .unwrap_or_default();
+            }
+            if own.swarm.workers.is_empty() {
+                own.swarm.workers = chain.iter().take(3).cloned().collect();
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(json!({ "ok": true, "chain": chain, "needs_setup": false }))
 }
 
 async fn probe(state: &ServerState, manifest: &HarnessManifest, body: &Value) -> Outcome {
@@ -1222,6 +1391,8 @@ async fn config_api(state: &ServerState, req: &Request, body: &Value) -> Result<
     let manifest = state.manifest.read().await.clone();
     let active = state.manifest_path.read().await.clone();
     let out = match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/config/local-worker") => return Ok(Some(add_local_worker(state, body).await?)),
+        ("POST", "/api/config/model-worker") => return Ok(Some(add_model_worker(state, body).await?)),
         // ---- Vault ----
         ("GET", "/api/secrets") => json!({
             "ok": true, "secrets": secrets::list(&manifest).map_err(bad)?,
@@ -1922,6 +2093,63 @@ mod tests {
             Ok(r) => (r.status, serde_json::from_slice(&r.body).unwrap_or_default()),
             Err((s, m)) => (s, json!({ "error": m })),
         }
+    }
+
+    #[test]
+    fn setup_model_worker_and_local_worker_work() {
+        let _home = test_home();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(new_id("sweat_srv_setup"));
+            fs::create_dir_all(&dir).unwrap();
+            let global = global_manifest_path();
+            fs::create_dir_all(global.parent().unwrap()).unwrap();
+            fs::write(
+                &global,
+                "workers:\n  a: {type: cli-bridge, command: hermes}\n  b: {type: cli-bridge, command: codex}\nrouting:\n  default_chain: [a, b]\n",
+            )
+            .unwrap();
+            let st = state(&dir);
+            let (s, v) = call(&st, "GET", "/api/setup", json!({})).await;
+            assert_eq!(s, 200);
+            assert_eq!(v["needs_setup"], true);
+
+            // Wizard: connect only "b", choose order [b, a], set profile/mode.
+            let (s, v) = call(&st, "POST", "/api/setup", json!({ "chain": ["b"], "profile": "blood-rust", "mode": "turbo" })).await;
+            assert_eq!(s, 200, "{}", v);
+            let m = st.manifest.read().await.clone();
+            assert!(m.workers["b"].enabled && !m.workers["a"].enabled);
+            assert_eq!(m.routing.default_chain, ["b"]);
+            assert!(m.routing.configured);
+            assert_eq!(m.routing.default_profile.as_deref(), Some("blood-rust"));
+            assert_eq!(m.routing.default_mode.as_deref(), Some("turbo"));
+            let (_, v) = call(&st, "GET", "/api/setup", json!({})).await;
+            assert_eq!(v["needs_setup"], false);
+
+            // A model via API key becomes an api worker on that router and joins the chain.
+            assert_eq!(call(&st, "POST", "/api/config/router", json!({ "id": "r1", "base_url": "http://127.0.0.1:9/v1" })).await.0, 200);
+            let (s, v) = call(&st, "POST", "/api/config/model-worker", json!({ "router": "r1", "model": "gpt-x" })).await;
+            assert_eq!(s, 200, "{}", v);
+            let wid = v["worker_id"].as_str().unwrap().to_string();
+            assert!(wid.starts_with("api-r1-"));
+            let m = st.manifest.read().await.clone();
+            assert_eq!(m.workers[&wid].worker_type, "api");
+            assert_eq!(m.workers[&wid].model.as_deref(), Some("gpt-x"));
+            assert!(m.routing.default_chain.contains(&wid));
+            // Asking again reuses the same worker instead of duplicating it.
+            let (_, v2) = call(&st, "POST", "/api/config/model-worker", json!({ "router": "r1", "model": "gpt-x" })).await;
+            assert_eq!(v2["worker_id"], wid);
+            assert_eq!(v2["created"], false);
+
+            // A local LLM worker is created with the router it points at.
+            let (s, v) = call(&st, "POST", "/api/config/local-worker", json!({ "kind": "lmstudio", "base_url": "http://127.0.0.1:1234/v1", "model": "llama-3" })).await;
+            assert_eq!(s, 200, "{}", v);
+            let m = st.manifest.read().await.clone();
+            assert_eq!(m.workers["local-lmstudio"].worker_type, "local");
+            assert_eq!(m.workers["local-lmstudio"].router.as_deref(), Some("local-lmstudio"));
+            assert!(m.routers.contains_key("local-lmstudio"));
+            assert!(m.routing.default_chain.contains(&"local-lmstudio".to_string()));
+        });
     }
 
     #[test]

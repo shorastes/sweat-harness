@@ -25,6 +25,7 @@ It operates as an **independent program** alongside [Sweat Hub](https://github.c
 - **Context Usage X-Ray & Auto-Compaction:** Per-bucket token breakdown (`System`, `Instructions`, `Skills`, `Tools`, `Conversation`) with `15% / 16k` reserve and progressive transcript compaction.
 - **Instruction Forge (`/harness`) & Multimodal Bridge (`sweat-mcp-image`):** Built-in MIT-credited OpenCode-inspired system prompt templates, profiles drafted by the worker you choose and edited before being saved to `~/.sweat/profiles/`, `sweat-registry` search, and a `generate_image` MCP bridge (Gemini `generateContent` and Imagen `:predict`, OpenAI Images, fal.ai Flux, ComfyUI or your own script) with one-click install into Codex, Claude Code and OpenCode.
 - **Agent-Friendly CLI:** `--json`, `--yes`, `--no-tty`, and standardized exit codes (`0` success, `1` error, `2` rate limit exhausted).
+- **Built-in Self-Update:** Checks `shorastes/sweat-harness` GitHub Releases for this OS/arch, verifies the asset against `SHA256SUMS.txt`, and replaces the running binary plus `ui/` from the Settings → System tab (or `GET /api/update/check` and `POST /api/update/apply`). Restart the app to switch versions.
 
 ## Quick Start
 

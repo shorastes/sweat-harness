@@ -17,6 +17,7 @@ mod snapshot;
 mod store;
 mod swarm;
 mod tools;
+mod updater;
 
 use serde_json::json;
 use std::io::{IsTerminal, Read};

@@ -135,6 +135,23 @@ pub fn builtin_templates() -> Vec<ForgeProfile> {
             file_path: None,
         },
         ForgeProfile {
+            id: "forger".into(),
+            name: "Forger — cria agentes personalizados".into(),
+            area: "Agentes".into(),
+            description: "Recebe um pedido em linguagem natural e escreve o perfil de um especialista: objetivo, regras, skills e MCPs recomendados.".into(),
+            source: "builtin".into(),
+            attribution: oc_credit.clone(),
+            recommended_skills: vec![],
+            recommended_mcps: vec![],
+            system_prompt: concat!(
+                "You are the Forger inside Sweat Harness: you turn a plain request into a reusable specialist agent profile.\n",
+                "- Ask only when the goal is too vague to be actionable; otherwise decide the details and state them.\n",
+                "- The profile is a system prompt (role, workflow, guardrails, how to verify the work, output format) plus recommended skills and MCPs from the catalog.\n",
+                "- Do not create files or tools; reply with the profile content only."
+            ).into(),
+            file_path: None,
+        },
+        ForgeProfile {
             id: "blood-rust".into(),
             name: "Blood + Rust Hybrid Specialist".into(),
             area: "Blood & Rust".into(),
@@ -145,7 +162,7 @@ pub fn builtin_templates() -> Vec<ForgeProfile> {
             recommended_mcps: vec![],
             system_prompt: concat!(
                 "You are a Systems Engineer specializing in hybrid Blood + Rust architectures inside Sweat Harness.\n",
-                "- Never invent Blood syntax; verify against `blood guide` and `skills/blood/SKILL.md`.\n",
+                "- Never invent Blood syntax. If the `blood` skill is available in your context (injected by Sweat Harness or Sweat Hub), follow it; otherwise run `blood guide` only when the `blood` CLI is on PATH, and say plainly when you cannot validate.\n",
                 "- Keep Rust modules pure-Rust (zero C dependencies) so Windows GNU, Windows MSVC, Linux, and macOS build cleanly.\n",
                 "- Keep JSON IPC and CLI flags (`--json`, `--yes`, `--no-tty`, exit codes 0/1/2) strictly backward-compatible."
             ).into(),
@@ -536,6 +553,11 @@ mod tests {
         assert!(templates
             .iter()
             .any(|t| t.id == "default-coder" && t.attribution.as_deref().unwrap_or("").contains("OpenCode")));
+        // The Forger is the agent that writes new custom agents.
+        assert!(templates.iter().any(|t| t.id == "forger"));
+        // blood-rust must not point at repository-relative files the user does not have.
+        let br = templates.iter().find(|t| t.id == "blood-rust").unwrap();
+        assert!(!br.system_prompt.contains("skills/blood/SKILL.md"), "{}", br.system_prompt);
     }
 
     #[test]

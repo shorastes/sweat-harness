@@ -251,6 +251,12 @@ pub struct RoutingConfig {
     /// detected on this machine.
     #[serde(default, skip_serializing_if = "is_false")]
     pub configured: bool,
+    /// Instruction profile every new conversation starts with (chosen in the Setup).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<String>,
+    /// "ask" | "turbo": the composer mode the app opens with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<String>,
     /// Keys written by other Sweat tools; kept verbatim when the file is saved.
     #[serde(flatten)]
     pub extra: Extra,
@@ -268,6 +274,8 @@ impl Default for RoutingConfig {
             default_chain: Vec::new(),
             failover: FailoverConfig::default(),
             configured: false,
+            default_profile: None,
+            default_mode: None,
             extra: Extra::new(),
         }
     }
