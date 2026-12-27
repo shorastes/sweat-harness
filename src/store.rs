@@ -217,6 +217,14 @@ impl HarnessStore {
         serde_json::from_str(&raw).map_err(|e| format!("corrupt session {}: {}", id, e))
     }
 
+    pub fn delete_session(&self, id: &str) -> Result<(), String> {
+        let path = self.session_path(id);
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("failed to delete session {}: {}", id, e))?;
+        }
+        Ok(())
+    }
+
     pub fn list_sessions(&self, limit: usize) -> Vec<SessionRecord> {
         let dir = self.root.join("sessions");
         let mut out = Vec::new();
