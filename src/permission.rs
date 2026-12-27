@@ -46,7 +46,7 @@ pub enum Policy {
 }
 
 /// Actions that require an explicit rule naming the action rather than a wildcard `*` allow.
-const EXPLICIT_ACTIONS: &[&str] = &["artifact_publish", "snapshot_rollback", "swarm_merge"];
+const EXPLICIT_ACTIONS: &[&str] = &["artifact_publish", "snapshot_rollback", "swarm_merge", "cli_worker"];
 
 const PATH_ACTIONS: &[&str] = &["read", "edit", "write", "external_directory"];
 
@@ -100,6 +100,7 @@ impl Policy {
             .unwrap_or(Effect::Ask)
     }
 
+    #[cfg(test)]
     /// Combines multiple resources under the strict lattice `Deny > Ask > Allow`.
     pub fn evaluate_all(&self, action: &str, resources: &[&str]) -> Effect {
         if resources.is_empty() {

@@ -64,7 +64,34 @@ impl Drop for SidecarState {
     }
 }
 
+/// Stops the sidecar together with the CLIs it is running; killing only the sidecar would leave
+/// an agent editing files after the window is gone.
 fn terminate_child(child: &mut Child) {
+    if !matches!(child.try_wait(), Ok(None)) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        // The sidecar cancels its runs on SIGINT, which takes down each CLI process group.
+        let _ = Command::new("kill").args(["-INT", &child.id().to_string()]).status();
+        for _ in 0..30 {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -276,6 +303,7 @@ fn spawn_sidecar(app: &AppHandle, port: u16) -> Result<Child, String> {
         .arg(port.to_string())
         .arg("--workdir")
         .arg(&workdir)
+        .arg("--restore-workdir")
         .current_dir(&workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -443,6 +471,29 @@ mod tests {
     fn strips_windows_verbatim_prefix() {
         assert_eq!(strip_verbatim_prefix_str(r"\\?\C:\Sweat\bin"), r"C:\Sweat\bin");
         assert_eq!(strip_verbatim_prefix_str(r"\\?\UNC\srv\share"), r"\\srv\share");
+    }
+
+    #[test]
+    fn terminate_takes_down_the_whole_process_tree() {
+        // The launcher starts a grandchild that would write the marker a moment later.
+        let marker = env::temp_dir().join(format!("sweat-tree-{}.txt", std::process::id()));
+        let _ = fs::remove_file(&marker);
+        #[cfg(windows)]
+        let mut child = {
+            use std::os::windows::process::CommandExt;
+            Command::new("cmd")
+                .raw_arg(format!("/C cmd /C \"ping -n 3 127.0.0.1 >nul & echo x > {}\"", marker.display()))
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        #[cfg(unix)]
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        terminate_child(&mut child);
+        assert!(matches!(child.try_wait(), Ok(Some(_))));
+        std::thread::sleep(Duration::from_millis(3000));
+        assert!(!marker.exists());
     }
 
     #[test]

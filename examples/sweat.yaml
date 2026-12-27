@@ -1,4 +1,8 @@
 # Sweat Harness Unified Configuration Example (Part 2.9 compatible with Sweat Hub)
+#
+# Everything here can also be edited in the Studio (Configurações). `api_key_env` is always the
+# NAME of a key: the value lives in the vault (`sweat-harness secrets set NAME`) or in an
+# environment variable, never in this file.
 project: sweat-harness-demo
 version: "0.1"
 
@@ -28,30 +32,49 @@ workers:
 
   claude-sub:
     type: "cli-bridge"
+    preset: "claude"             # arguments, prompt delivery and parser come from the preset
     command: "claude"
-    args: ["-p", "{prompt}", "--output-format", "json"]
     role: "architect"
 
   codex-sub:
     type: "cli-bridge"
+    preset: "codex"
     command: "codex"
-    args: ["exec", "{prompt}"]
+    # model: "..."               # empty = the CLI default
+    # sandbox: "workspace-write" # empty = follows Ask/Turbo
+    # use_local_proxy: false     # false keeps the CLI's own login
     role: "general"
 
   opencode-sub:
     type: "cli-bridge"
+    preset: "opencode"
     command: "opencode"
-    args: ["run", "{prompt}"]
     role: "general"
+
+  # Any other program works too. Without {prompt} in args, the prompt goes through stdin.
+  my-script:
+    type: "cli-bridge"
+    enabled: false
+    command: "python"
+    args: ["agent.py", "--dir", "{workdir}", "{prompt}"]
+    prompt_mode: "arg"           # "stdin" | "arg"
+    parser: "text"
+    env: { MY_FLAG: "1" }
+    timeout_secs: 900
 
 swarm:
   orchestrator: "claude-sub"     # User-chosen model to coordinate
   isolation: "git-worktree"      # Prevents concurrent file conflicts
   workers: ["codex-sub", "my-api", "local-fast"]
+  max_parallel: 3
+  review_diffs: true             # the reviewer worker checks each diff before the merge
 
 routing:
   smart_routing: true
   mechanical_worker: "local-fast"
+  code_worker: "codex-sub"
+  architect_worker: "claude-sub"
+  reviewer_worker: "claude-sub"
   default_chain:
     - "claude-sub"   # 1st: existing Claude subscription (no double billing)
     - "codex-sub"    # 2nd: failover to Codex subscription
@@ -95,17 +118,24 @@ mcp_gateway:
 image_workers:
   default: "gemini-imagen"
 
-  gemini-imagen:
+  gemini-image:                  # generateContent ("Nano Banana")
+    type: "api"
+    provider: "gemini"
+    model: "gemini-2.5-flash-image"
+    api_key_env: "GEMINI_API_KEY"
+    output_dir: "./assets/images"
+
+  gemini-imagen:                 # :predict
     type: "api"
     provider: "gemini"
     model: "imagen-3.0-generate-002"
     api_key_env: "GEMINI_API_KEY"
     output_dir: "./assets/images"
 
-  dall-e:
+  openai-image:
     type: "api"
     provider: "openai"
-    model: "dall-e-3"
+    model: "gpt-image-1"
     api_key_env: "OPENAI_API_KEY"
     output_dir: "./assets/images"
 

@@ -374,10 +374,8 @@ pub fn compact_messages(messages: &[SessionMessage], target_tokens: u64) -> Vec<
             id: format!("compact_lvl{}", level),
             role: "system".into(),
             content: summary_text,
-            tool_name: None,
-            tool_call_id: None,
-            tokens_est: 0,
             created_at_ms: older.last().map(|m| m.created_at_ms).unwrap_or(0),
+            ..Default::default()
         };
         let mut out = vec![summary_msg];
         out.extend_from_slice(tail);
@@ -434,9 +432,9 @@ mod tests {
                 role: if i % 2 == 0 { "user".into() } else { "tool".into() },
                 content: "x".repeat(4000),
                 tool_name: Some("shell".into()),
-                tool_call_id: None,
                 tokens_est: 1000,
                 created_at_ms: i as u64,
+                ..Default::default()
             });
         }
         let compacted = compact_messages(&msgs, 5000);

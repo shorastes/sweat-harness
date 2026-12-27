@@ -58,7 +58,7 @@
           <div class="rail-shortcuts">
             <button class="rail-link" id="btn-open-swarm-modal">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-              <span>Swarm Universal</span>
+              <span>Swarm</span>
               <span class="rail-meta mono" id="left-swarm-badge">WT</span>
             </button>
             <button class="rail-link" id="btn-open-forge-modal">
@@ -68,12 +68,12 @@
             </button>
             <button class="rail-link" id="btn-open-workers-modal">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
-              <span>Workers &amp; Routers</span>
+              <span>Agentes e APIs</span>
               <span class="rail-meta mono" id="left-workers-count">0</span>
             </button>
             <button class="rail-link" id="btn-open-images-modal">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
-              <span>Imagens (MCP)</span>
+              <span>Imagens</span>
               <span class="rail-meta mono" id="left-images-count">0</span>
             </button>
           </div>
@@ -101,10 +101,8 @@
 
       <!-- CENTER STAGE: CONVERSATIONAL TIMELINE + FLOATING COMPOSER -->
       <main class="center-stage">
-        <!-- Subtle Obsidian & Crimson Eclipse Ambient Backdrop -->
-        <div class="ambient-eclipse" aria-hidden="true"></div>
 
-        <!-- Subtle vertical turn indicator dots on left edge (matching Antigravity print) -->
+        <!-- Subtle vertical turn indicator dots on left edge -->
         <div class="turn-dots" id="turn-dots"></div>
 
         <!-- Scrollable Timeline -->
@@ -113,30 +111,14 @@
             <!-- Empty state when thread has no messages -->
             <div class="empty-stage" id="empty-stage">
               <img src="/assets/logo.svg" alt="Sweat Harness" class="empty-logo" />
-              <h1>Sweat Harness</h1>
-              <p class="empty-sub">Meta-Harness universal — orquestre Claude, Codex, OpenCode, APIs e Ollama local em um só lugar.</p>
-              <div class="quick-prompts">
-                <button class="quick-chip" data-quick="/probe">
-                  <span class="mono chip-cmd">/probe</span>
-                  <span>Descobrir modelos (0 tokens)</span>
-                </button>
-                <button class="quick-chip" data-quick="/swarm ">
-                  <span class="mono chip-cmd">/swarm</span>
-                  <span>Executar multi-agentes em worktrees</span>
-                </button>
-                <button class="quick-chip" data-quick="/harness">
-                  <span class="mono chip-cmd">/harness</span>
-                  <span>Forjar perfil de instruções</span>
-                </button>
-                <button class="quick-chip" data-quick="Analise a arquitetura deste projeto e liste melhorias prioritárias.">
-                  <span class="mono chip-cmd">✦</span>
-                  <span>Analisar este repositório</span>
-                </button>
-              </div>
+              <h1>O que vamos criar em <span class="empty-project" id="empty-project">workspace</span>?</h1>
+              <div id="setup-hint" class="setup-hint" hidden></div>
             </div>
 
             <!-- Messages rendered here -->
             <div class="messages-list" id="messages-list"></div>
+            <div class="messages-list live-block" id="live-run"></div>
+            <div class="messages-list" id="live-approvals"></div>
           </div>
         </div>
 
@@ -150,7 +132,7 @@
             <textarea
               id="composer-input"
               rows="1"
-              placeholder="Peça qualquer coisa, digite / para comandos ou @ para mencionar arquivos..."
+              placeholder="Peça qualquer coisa, / para comandos, @ para arquivos"
               autocomplete="off"
             ></textarea>
 
@@ -161,7 +143,6 @@
                 </button>
 
                 <div class="select-pill-wrap" title="Worker ou Cadeia de Auto-Failover">
-                  <span class="pill-spark">✦</span>
                   <select id="composer-worker" class="pill-select"></select>
                 </div>
 
@@ -172,62 +153,67 @@
 
               <div class="composer-right">
                 <button class="mode-pill" id="btn-toggle-swarm-mode" title="Ativar execução paralela em Universal Swarm (git worktree)">
-                  <span>⚡ Swarm</span>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  <span>Swarm</span>
                 </button>
 
-                <div class="select-pill-wrap" title="Política de Permissões (OpenCode Lattice)">
+                <div class="select-pill-wrap" title="Ask pede aprovação antes de agir; Turbo executa sem perguntar (regras deny continuam valendo)">
                   <select id="composer-mode" class="pill-select">
-                    <option value="ask">Ask</option>
-                    <option value="turbo" selected>Turbo</option>
+                    <option value="ask" selected>Ask</option>
+                    <option value="turbo">Turbo</option>
                   </select>
                 </div>
 
+                <button class="send-btn stop-btn" id="btn-stop" title="Parar execução (Esc)" hidden>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+                </button>
                 <button class="send-btn" id="btn-send" title="Enviar (Enter)">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
                 </button>
               </div>
             </div>
           </div>
+
+          <!-- Shown only while the conversation is empty -->
+          <div class="quick-prompts">
+            <button class="quick-chip" data-quick="Analise a arquitetura deste projeto e liste melhorias prioritárias.">Analisar este projeto</button>
+            <button class="quick-chip" data-quick="/image ">Gerar imagem</button>
+            <button class="quick-chip" data-quick="/swarm ">Dividir entre agentes</button>
+            <button class="quick-chip" data-quick="/harness">Criar perfil</button>
+          </div>
         </div>
       </main>
 
-      <!-- RIGHT INSPECTOR RAIL (Matching Antigravity print's right dock!) -->
+      <!-- RIGHT INSPECTOR RAIL -->
       <aside class="right-rail" id="right-rail">
         <div class="inspector-nav-card">
-          <div class="inspector-nav-header">
-            <span>Visão geral</span>
-            <button class="icon-btn-xs" id="btn-capture-snap-mini" title="Capturar shadow snapshot agora">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
-            </button>
-          </div>
-          <button class="insp-row active" data-panel="overview">
+          <button class="insp-row active" data-panel="overview" title="Raio-X &amp; Contexto" aria-label="Raio-X &amp; Contexto">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
-            <span>Raio-X &amp; Contexto</span>
+            <span class="insp-label">Contexto</span>
             <span class="insp-badge mono" id="insp-tokens-badge">0</span>
           </button>
-          <button class="insp-row" data-panel="review">
+          <button class="insp-row" data-panel="review" title="Revisão" aria-label="Revisão">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
-            <span>Revisão</span>
+            <span class="insp-label">Revisão</span>
             <span class="insp-badge mono" id="insp-diff-badge">0</span>
           </button>
-          <button class="insp-row" data-panel="files">
+          <button class="insp-row" data-panel="files" title="Arquivos" aria-label="Arquivos">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-            <span>Arquivos</span>
+            <span class="insp-label">Arquivos</span>
             <span class="insp-badge mono" id="insp-files-badge">0</span>
           </button>
-          <button class="insp-row" data-panel="terminal">
+          <button class="insp-row" data-panel="terminal" title="Terminal" aria-label="Terminal">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-            <span>Terminal</span>
+            <span class="insp-label">Terminal</span>
           </button>
-          <div class="insp-divider"></div>
-          <button class="insp-row" data-panel="swarm">
+          <button class="insp-row" data-panel="swarm" title="Subagentes" aria-label="Subagentes">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
-            <span>Subagentes</span>
+            <span class="insp-label">Subagentes</span>
             <span class="insp-badge mono" id="insp-swarm-badge">0</span>
           </button>
-          <button class="insp-row" data-panel="tasks">
+          <button class="insp-row" data-panel="tasks" title="Tarefas em segundo plano" aria-label="Tarefas em segundo plano">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-            <span>Tarefas em segundo plano</span>
+            <span class="insp-label">Atividade</span>
             <span class="insp-badge mono" id="insp-tasks-badge">0</span>
           </button>
         </div>
@@ -256,7 +242,7 @@
             <div class="panel-section">
               <div class="panel-title">
                 <span>Shadow Snapshots</span>
-                <button class="link-btn" id="btn-undo-latest">Rollback</button>
+                <span><button class="link-btn" id="btn-capture-snap-mini" title="Guardar o estado atual dos arquivos">Capturar</button> &nbsp;<button class="link-btn" id="btn-undo-latest">Rollback</button></span>
               </div>
               <div id="overview-snapshots" class="mono muted-xs">Nenhum snapshot capturado ainda.</div>
             </div>
@@ -338,6 +324,6 @@
   </div>
 
   <div id="toast-root" class="toast-root"></div>
-  <script src="/app.js"></script>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

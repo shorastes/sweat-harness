@@ -3,13 +3,21 @@ use std::path::Path;
 
 use crate::config::HarnessManifest;
 use crate::context::load_dynamic_context;
-use crate::providers::execute_chain_with_failover;
+use crate::providers::{execute_chain_with_failover, ChainRequest};
+use crate::run_ctx::RunCtx;
 use crate::store::{new_id, now_epoch_ms, HarnessStore, TelemetryEntry};
 
 pub struct ProxyResponse {
     pub status: u16,
     pub content_type: &'static str,
     pub body: String,
+}
+
+/// Workers that talk to this very proxy cannot serve it, or the request would loop forever.
+fn without_proxy_clients(manifest: &HarnessManifest) -> HarnessManifest {
+    let mut m = manifest.clone();
+    m.workers.retain(|_, w| !w.use_local_proxy);
+    m
 }
 
 /// Handles `POST /v1/chat/completions` (OpenAI format) with Hybrid Smart Routing,
@@ -57,16 +65,17 @@ pub async fn handle_openai_chat_completions(
     };
 
     let outcome = execute_chain_with_failover(
-        store,
-        manifest,
+        &RunCtx::detached(store),
+        &without_proxy_clients(manifest),
         workdir,
-        None,
-        &full_system,
-        &user_messages,
-        &[],
-        explicit_worker,
-        true,
-        None,
+        &ChainRequest {
+            system_prompt: &full_system,
+            messages: &user_messages,
+            tools: &[],
+            explicit_worker,
+            smart_route: true,
+            handoffs: false,
+        },
     )
     .await;
 
@@ -233,16 +242,20 @@ pub async fn handle_anthropic_messages(
     };
 
     let outcome = execute_chain_with_failover(
-        store,
-        manifest,
+        &RunCtx::detached(store),
+        &without_proxy_clients(manifest),
         workdir,
-        None,
-        &full_system,
-        &translated,
-        &[],
-        None,
-        true,
-        None,
+        &ChainRequest {
+            system_prompt: &full_system,
+            messages: &translated,
+            tools: &[],
+            explicit_worker: manifest
+                .workers
+                .contains_key(requested_model)
+                .then_some(requested_model),
+            smart_route: true,
+            handoffs: false,
+        },
     )
     .await;
 
@@ -349,7 +362,13 @@ fn split_system_and_messages(raw: &[Value]) -> (String, Vec<Value>) {
                 sys.push(c.to_string());
             }
         } else {
-            rest.push(m.clone());
+            // OpenAI clients may send content as an array of parts.
+            let mut m = m.clone();
+            if let Some(parts) = m["content"].as_array() {
+                let text: Vec<&str> = parts.iter().filter_map(|p| p["text"].as_str()).collect();
+                m["content"] = json!(text.join("\n"));
+            }
+            rest.push(m);
         }
     }
     (sys.join("\n\n"), rest)

@@ -1,6 +1,6 @@
 [package]
 name = "sweat-harness-desktop"
-version = "0.2.0"
+version = "0.3.0"
 description = "Sweat Harness Desktop App — Standalone Meta-Harness & Universal Agent Orchestrator"
 authors = ["Sweat Contributors"]
 license = "MIT"

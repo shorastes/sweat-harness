@@ -9,5 +9,5 @@ if not exist "%BIN%" (
   exit /b 1
 )
 echo Starting Sweat Harness Studio on http://127.0.0.1:3444 ...
-"%BIN%" ui --port 3444 --manifest "%~dp0examples\sweat.yaml" --ui-dir "%~dp0ui" --open
+"%BIN%" ui --port 3444 --restore-workdir --ui-dir "%~dp0ui" --open
 pause

@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::config::HarnessManifest;
-use crate::image_bridge::{generate_image_from_manifest, ImageGenerateRequest};
+use crate::image_bridge::{generate_image_from_manifest, image_worker_id, ImageGenerateRequest};
 use crate::permission::{wildcard_match, Effect, Policy};
 use crate::snapshot::{capture_workspace_git_diff, rollback_snapshot};
+use crate::run_ctx::{Decision, RunCtx};
 use crate::store::{new_id, now_epoch_ms, HarnessStore, TelemetryEntry};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +22,75 @@ pub struct ToolCallResult {
     pub needs_approval: bool,
     pub output: String,
     pub elapsed_ms: u64,
+}
+
+/// Resolves `..` and symlinks through the nearest existing ancestor, so a path cannot claim to be
+/// inside the workspace while pointing elsewhere.
+fn real_path(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => clean.push(other),
+        }
+    }
+    let mut existing = clean.clone();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        match (existing.file_name().map(|n| n.to_os_string()), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name);
+                existing = parent.to_path_buf();
+            }
+            _ => return clean,
+        }
+    }
+    let mut out = fs::canonicalize(&existing).unwrap_or(existing);
+    out.extend(tail.iter().rev());
+    out
+}
+
+/// Paths inside the workspace are judged by their relative and absolute forms: any `deny` wins, and
+/// a rule written in either form is enough to allow. Paths outside also need `external_directory`.
+fn evaluate_path(policy: &Policy, action: &str, workdir: &Path, raw: &str) -> (Effect, String) {
+    let real = real_path(&resolve_workspace_path(workdir, raw));
+    let abs = strip_verbatim(&real.to_string_lossy());
+    let root = fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    match real.strip_prefix(&root) {
+        Ok(rel) => {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            let effects = [policy.evaluate(action, &rel), policy.evaluate(action, &abs)];
+            let effect = if effects.contains(&Effect::Deny) {
+                Effect::Deny
+            } else if effects.contains(&Effect::Allow) {
+                Effect::Allow
+            } else {
+                Effect::Ask
+            };
+            (effect, rel)
+        }
+        Err(_) => {
+            let effects = [
+                policy.evaluate(action, &abs),
+                policy.evaluate("external_directory", &abs),
+            ];
+            let effect = if effects.contains(&Effect::Deny) {
+                Effect::Deny
+            } else if effects.contains(&Effect::Ask) {
+                Effect::Ask
+            } else {
+                Effect::Allow
+            };
+            (effect, abs)
+        }
+    }
+}
+
+fn strip_verbatim(p: &str) -> String {
+    p.strip_prefix(r"\\?\").unwrap_or(p).to_string()
 }
 
 /// Returns OpenAI-compatible JSON schemas for all built-in Sweat Harness tools.
@@ -159,61 +229,98 @@ fn resolve_workspace_path(workdir: &Path, raw: &str) -> PathBuf {
     }
 }
 
+/// What the user sees on the approval card.
+fn describe_call(tool: &str, args: &Value) -> String {
+    let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+    match tool {
+        "shell" => s("command").to_string(),
+        "edit" => format!("- {}\n+ {}", s("old_string"), s("new_string")),
+        "write" => s("content").to_string(),
+        "generate_image" => s("prompt").to_string(),
+        _ => args.to_string(),
+    }
+}
+
 pub async fn dispatch_tool(
-    store: &HarnessStore,
+    ctx: &RunCtx,
     manifest: &HarnessManifest,
-    policy: &Policy,
     workdir: &Path,
-    session_id: Option<&str>,
+    call_id: &str,
     tool_name: &str,
     args: &Value,
-    auto_approve: bool,
     extra_env: &[(String, String)],
 ) -> ToolCallResult {
     let started = Instant::now();
-    let resource = args
-        .get("path")
-        .or_else(|| args.get("command"))
-        .or_else(|| args.get("output_path"))
-        .or_else(|| args.get("tree_id"))
-        .or_else(|| args.get("pattern"))
-        .or_else(|| args.get("query"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("*");
-
-    let resolved_res = resolve_workspace_path(workdir, resource);
-    let resolved_str = resolved_res.to_string_lossy();
-    let effect = if matches!(tool_name, "read" | "edit" | "write") {
-        policy.evaluate_all(tool_name, &[resource, resolved_str.as_ref()])
-    } else {
-        policy.evaluate(tool_name, resource)
+    let store = &ctx.store;
+    let session_id = ctx.session_id.as_deref();
+    // Reloaded per call so "always allow" takes effect within the same turn.
+    let policy = Policy::from_config(&manifest.permissions, &store.load_approvals());
+    // Handoffs are identified by who receives them.
+    let target = match tool_name {
+        "delegate" => crate::handoff::worker_for(manifest, args["to"].as_str().unwrap_or("")),
+        "generate_image" => image_worker_id(manifest, args["worker"].as_str()),
+        _ => None,
     };
-    if effect == Effect::Deny {
+    let raw_resource = ["path", "command", "output_path", "tree_id", "pattern", "query"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+        .or(target.as_deref())
+        .unwrap_or("*");
+    let is_path = matches!(tool_name, "read" | "edit" | "write")
+        || (matches!(tool_name, "grep" | "generate_image")
+            && (args["path"].is_string() || args["output_path"].is_string()));
+    let (effect, resource) = if is_path {
+        evaluate_path(&policy, tool_name, workdir, raw_resource)
+    } else {
+        (
+            policy.evaluate(tool_name, raw_resource),
+            raw_resource.to_string(),
+        )
+    };
+    let resource = resource.as_str();
+    ctx.tool_started(call_id, tool_name, resource);
+
+    let blocked = |denied: bool, output: String| {
         let res = ToolCallResult {
             tool: tool_name.into(),
             ok: false,
-            denied: true,
-            needs_approval: false,
-            output: format!("Permission denied by policy for {} ({})", tool_name, resource),
+            denied,
+            needs_approval: !denied,
+            output,
             elapsed_ms: started.elapsed().as_millis() as u64,
         };
         log_tool(store, session_id, &res, resource);
-        return res;
+        ctx.tool_finished(call_id, false, &res.output);
+        res
+    };
+    let mutates = matches!(tool_name, "edit" | "write" | "shell" | "snapshot_rollback" | "generate_image" | "delegate");
+    if ctx.read_only && mutates {
+        return blocked(true, format!("{} is not available: this is a read-only turn (review). Answer with text.", tool_name));
     }
-    if effect == Effect::Ask && !auto_approve {
-        let res = ToolCallResult {
-            tool: tool_name.into(),
-            ok: false,
-            denied: false,
-            needs_approval: true,
-            output: format!(
-                "Approval required for {} ({}). Re-run with --yes or approve in Sweat Harness UI.",
-                tool_name, resource
-            ),
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        };
-        log_tool(store, session_id, &res, resource);
-        return res;
+    if effect == Effect::Deny {
+        return blocked(
+            true,
+            format!("Permission denied by policy for {} ({})", tool_name, resource),
+        );
+    }
+    // Delegating is not asked about by itself: starting the other CLI is, and so is each tool of an
+    // API worker.
+    if effect == Effect::Ask && !ctx.turbo && tool_name != "delegate" {
+        if matches!(ctx.approver, crate::run_ctx::Approver::None) {
+            return blocked(
+                false,
+                format!(
+                    "Approval required for {} ({}). Re-run with --yes or approve in Sweat Harness UI.",
+                    tool_name, resource
+                ),
+            );
+        }
+        if ctx.ask(tool_name, resource, &describe_call(tool_name, args)).await == Decision::Deny {
+            return blocked(
+                true,
+                format!("The user denied {} ({}). Do not retry it; ask or choose another approach.", tool_name, resource),
+            );
+        }
     }
 
     let result: Result<String, String> = match tool_name {
@@ -320,7 +427,7 @@ pub async fn dispatch_tool(
         "shell" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
             let timeout = args.get("timeout_ms").and_then(|v| v.as_u64());
-            shell::run_shell_command(store, cmd, workdir, timeout, extra_env)
+            shell::run_shell_command(store, cmd, workdir, timeout, extra_env, &ctx.cancel)
                 .await
                 .map(|o| serde_json::to_string_pretty(&o).unwrap_or(o.output))
         }
@@ -360,9 +467,15 @@ pub async fn dispatch_tool(
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
             };
-            generate_image_from_manifest(store, manifest, workdir, &req)
+            let mut ctx = ctx.clone();
+            ctx.lane.get_or_insert_with(|| call_id.to_string());
+            generate_image_from_manifest(&ctx, manifest, workdir, &req)
                 .await
                 .map(|rec| serde_json::to_string_pretty(&rec).unwrap_or(rec.output_path))
+        }
+        "delegate" => {
+            let arg = |k: &str| args[k].as_str().unwrap_or("");
+            crate::handoff::run_delegate(ctx, manifest, workdir, call_id, arg("to"), arg("task")).await
         }
         other => Err(format!("unknown tool: {}", other)),
     };
@@ -387,6 +500,7 @@ pub async fn dispatch_tool(
         },
     };
     log_tool(store, session_id, &out, resource);
+    ctx.tool_finished(call_id, out.ok, &out.output);
     out
 }
 
@@ -439,5 +553,35 @@ fn walk_files(dir: &Path, root: &Path, visit: &mut impl FnMut(&str)) {
                 visit(&norm);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{PermissionConfig, PermissionRuleConfig};
+
+    #[test]
+    fn relative_allow_rules_work_and_escapes_do_not() {
+        let dir = std::env::temp_dir().join(new_id("sweat_perm"));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let rule = |r: &str, e: &str| PermissionRuleConfig {
+            action: "edit".into(),
+            resource: r.into(),
+            effect: e.into(),
+        };
+        let policy = Policy::from_config(
+            &PermissionConfig {
+                default: "ask".into(),
+                rules: vec![rule("src/*", "allow"), rule("*.env", "deny")],
+            },
+            &[],
+        );
+        let eval = |p: &str| evaluate_path(&policy, "edit", &dir, p).0;
+        assert_eq!(eval("src/a.rs"), Effect::Allow);
+        assert_eq!(eval("docs/a.md"), Effect::Ask);
+        assert_eq!(eval("src/../../fora.rs"), Effect::Ask);
+        assert_eq!(eval("src/x.env"), Effect::Deny);
+        let _ = fs::remove_dir_all(dir);
     }
 }

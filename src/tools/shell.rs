@@ -3,8 +3,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 
+use crate::proc::{kill_tree, tokio_command};
+use crate::run_ctx::CancelToken;
 use crate::store::{new_id, HarnessStore};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -29,24 +30,30 @@ pub async fn run_shell_command(
     workdir: &Path,
     timeout_ms: Option<u64>,
     extra_env: &[(String, String)],
+    cancel: &CancelToken,
 ) -> Result<ShellOutput, String> {
     let limit = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS);
     let started = Instant::now();
 
     let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        let mut c = tokio_command("powershell");
+        // Without this, Windows PowerShell writes pipes in the OEM code page and mangles accents.
+        let script = format!(
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; {}\nif ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}",
+            command
+        );
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
         c
     } else {
-        let mut c = Command::new("sh");
+        let mut c = tokio_command("sh");
         c.args(["-lc", command]);
         c
     };
 
     cmd.current_dir(workdir)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
 
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -56,11 +63,23 @@ pub async fn run_shell_command(
         .spawn()
         .map_err(|e| format!("failed to spawn shell command: {}", e))?;
 
-    let waited = tokio::time::timeout(Duration::from_millis(limit), child.wait_with_output()).await;
+    let pid = child.id();
+    let waiting = child.wait_with_output();
+    tokio::pin!(waiting);
+    let waited = tokio::select! {
+        r = &mut waiting => Some(r),
+        _ = tokio::time::sleep(Duration::from_millis(limit)) => None,
+        _ = cancel.cancelled() => None,
+    };
+    if waited.is_none() {
+        if let Some(pid) = pid {
+            kill_tree(pid).await;
+        }
+    }
     let wall_time_ms = started.elapsed().as_millis() as u64;
 
     match waited {
-        Ok(Ok(out)) => {
+        Some(Ok(out)) => {
             let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
             let err_str = String::from_utf8_lossy(&out.stderr);
             if !err_str.is_empty() {
@@ -110,8 +129,9 @@ pub async fn run_shell_command(
                 output,
             })
         }
-        Ok(Err(e)) => Err(format!("shell execution failed: {}", e)),
-        Err(_) => Ok(ShellOutput {
+        Some(Err(e)) => Err(format!("shell execution failed: {}", e)),
+        None if cancel.is_cancelled() => Err("comando cancelado pelo usuário".into()),
+        None => Ok(ShellOutput {
             exit_code: None,
             timed_out: true,
             truncated: false,

@@ -2,16 +2,23 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::Once;
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 
+use crate::cli_bridge::{is_read_only, run_cli_worker};
 use crate::config::{resolve_worker_endpoint, HarnessManifest, RouterConfig, WorkerConfig};
+use crate::permission::{Effect, Policy};
+use crate::run_ctx::{Approver, Decision, RunCtx};
 use crate::snapshot::capture_workspace_git_diff;
 use crate::store::{
     new_id, now_epoch_ms, HarnessStore, ProbedRouterRecord, TelemetryEntry, WorkerAttempt,
 };
+
+/// Longest gap between two chunks of a streamed answer (reasoning models can stay silent a while).
+const STREAM_IDLE: Duration = Duration::from_secs(300);
+const ANTHROPIC_MAX_TOKENS: u64 = 8192;
+/// Conversation text forwarded to a CLI worker, which has no memory of earlier turns.
+const CLI_HISTORY_CHARS: usize = 60_000;
 
 static CRYPTO_INIT: Once = Once::new();
 
@@ -20,24 +27,29 @@ pub fn build_http_client() -> Result<Client, String> {
         let _ = rustls_rustcrypto::provider().install_default();
     });
     Client::builder()
-        .timeout(Duration::from_secs(120))
+        .read_timeout(STREAM_IDLE)
         .connect_timeout(Duration::from_secs(12))
-        .user_agent("sweat-harness/0.1.0")
+        .user_agent(concat!("sweat-harness/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("failed to build HTTP client: {}", e))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(PartialEq)]
 pub struct ParsedToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkerCallResult {
     pub succeeded: bool,
     pub rate_limited: bool,
+    /// Stopped by the user; never retried and never handed to another worker.
+    pub cancelled: bool,
+    /// The user refused to let this worker run.
+    pub denied: bool,
     pub http_status: u16,
     pub exit_code: i32,
     pub output: String,
@@ -51,6 +63,8 @@ pub struct WorkerCallResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FailoverChainOutcome {
     pub succeeded: bool,
+    pub cancelled: bool,
+    pub denied: bool,
     pub saw_rate_limit: bool,
     pub winner_worker: String,
     pub winner_model: String,
@@ -73,13 +87,12 @@ pub async fn probe_router(
     router: &RouterConfig,
 ) -> ProbedRouterRecord {
     let started = Instant::now();
-    let base = router.base_url.trim_end_matches('/');
+    let normalized = normalize_base(&router.base_url);
+    let base = normalized.as_str();
     let api_key = if router.api_key_env.trim().is_empty() {
         None
     } else {
-        std::env::var(&router.api_key_env)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
+        crate::secrets::resolve(&router.api_key_env)
     };
 
     let client = match build_http_client() {
@@ -111,12 +124,20 @@ pub async fn probe_router(
     for (url, format_tag) in &candidates {
         let mut req = client.get(url).timeout(Duration::from_secs(6));
         if let Some(ref key) = api_key {
-            req = req.bearer_auth(key);
+            req = if base.contains("anthropic.com") {
+                req.header("x-api-key", key)
+                    .header("anthropic-version", "2023-06-01")
+            } else {
+                req.bearer_auth(key)
+            };
         }
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(json_val) = resp.json::<Value>().await {
                     let mut models = extract_model_ids(&json_val);
+                    if models.is_empty() && *format_tag != "ollama" {
+                        continue;
+                    }
                     for m in &router.manual_models {
                         if !models.contains(m) {
                             models.push(m.clone());
@@ -137,10 +158,16 @@ pub async fn probe_router(
                 }
             }
             Ok(resp) => {
-                last_err = format!("{} returned HTTP {}", url, resp.status().as_u16());
+                let status = resp.status().as_u16();
+                // An auth failure explains more than the 404s of the remaining guesses.
+                if !last_err.contains("HTTP 401") && !last_err.contains("HTTP 403") {
+                    last_err = format!("{} returned HTTP {}", url, status);
+                }
             }
             Err(e) => {
-                last_err = format!("{} failed: {}", url, e);
+                if last_err.is_empty() {
+                    last_err = format!("{} failed: {}", url, e.without_url());
+                }
             }
         }
     }
@@ -165,6 +192,39 @@ pub async fn probe_router(
     };
     let _ = store.save_probed_router(rec.clone());
     rec
+}
+
+fn has_version_segment(base: &str) -> bool {
+    base.split('/').skip(3).any(|seg| {
+        seg.len() >= 2 && seg.starts_with('v') && seg.as_bytes()[1].is_ascii_digit()
+    })
+}
+
+/// Accepts whatever people paste as "base URL" (including full endpoint URLs).
+pub fn normalize_base(url: &str) -> String {
+    let mut b = url.trim().trim_end_matches('/');
+    for suffix in ["/chat/completions", "/models", "/messages"] {
+        b = b.strip_suffix(suffix).unwrap_or(b).trim_end_matches('/');
+    }
+    b.to_string()
+}
+
+fn chat_url(base: &str) -> String {
+    let b = normalize_base(base);
+    if has_version_segment(&b) {
+        format!("{}/chat/completions", b)
+    } else {
+        format!("{}/v1/chat/completions", b)
+    }
+}
+
+pub fn models_url(base: &str) -> String {
+    let b = normalize_base(base);
+    if has_version_segment(&b) {
+        format!("{}/models", b)
+    } else {
+        format!("{}/v1/models", b)
+    }
 }
 
 pub fn extract_model_ids(val: &Value) -> Vec<String> {
@@ -244,10 +304,24 @@ pub fn is_mechanical_task(prompt: &str) -> bool {
     mechanical_signals.iter().any(|s| lower.contains(s))
 }
 
-pub fn detects_rate_limit_signal(http_status: u16, exit_code: i32, text: &str) -> bool {
-    if matches!(http_status, 429 | 402 | 529) || exit_code == 2 {
-        return true;
-    }
+/// Architecture, debugging and other tasks worth the strongest worker.
+pub fn is_architecture_task(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    [
+        "architect", "arquitet", "debug", "depur", "race condition", "deadlock", "root cause",
+        "causa raiz", "design ", "projete", "migra", "trade-off", "segurança", "security",
+        "por que falha", "why does", "refactor", "refator",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+}
+
+/// Only meaningful for failed calls: a successful answer may legitimately talk about HTTP 429.
+pub fn detects_rate_limit_signal(http_status: u16, text: &str) -> bool {
+    matches!(http_status, 429 | 402 | 529) || is_rate_limit_text(text)
+}
+
+pub fn is_rate_limit_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let patterns = [
         "rate limit",
@@ -259,10 +333,14 @@ pub fn detects_rate_limit_signal(http_status: u16, exit_code: i32, text: &str) -
         "payment required",
         "overloaded_error",
         "usage limit",
-        "429",
-        "529",
+        "hit your limit",
+        "out of credits",
+        "resource_exhausted",
     ];
     patterns.iter().any(|p| lower.contains(p))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| matches!(w, "429" | "529"))
 }
 
 /// Resolves the ordered worker chain respecting Hybrid Smart Routing and optional override.
@@ -277,126 +355,189 @@ pub fn resolve_worker_chain(
             return vec![w.to_string()];
         }
     }
+    let usable = |id: &String| manifest.workers.get(id).is_some_and(|w| w.enabled);
     let mut chain: Vec<String> = if manifest.routing.default_chain.is_empty() {
-        manifest.workers.keys().cloned().collect()
+        manifest.workers.keys().filter(|id| usable(id)).cloned().collect()
     } else {
         manifest
             .routing
             .default_chain
             .iter()
-            .filter(|id| manifest.workers.contains_key(*id))
+            .filter(|id| usable(id))
             .cloned()
             .collect()
     };
 
-    if smart_route && manifest.routing.smart_routing && is_mechanical_task(prompt) {
-        if let Some(ref mech) = manifest.routing.mechanical_worker {
-            if manifest.workers.contains_key(mech) {
-                chain.retain(|w| w != mech);
-                chain.insert(0, mech.clone());
-            }
+    if smart_route && manifest.routing.smart_routing {
+        let r = &manifest.routing;
+        let chosen = if is_mechanical_task(prompt) {
+            r.mechanical_worker.as_ref()
+        } else if is_architecture_task(prompt) {
+            r.architect_worker.as_ref()
+        } else {
+            r.code_worker.as_ref()
+        };
+        if let Some(id) = chosen.filter(|id| usable(id)) {
+            chain.retain(|w| w != id);
+            chain.insert(0, id.clone());
         }
     }
     chain
 }
 
+pub struct ChainRequest<'a> {
+    pub system_prompt: &'a str,
+    /// OpenAI wire format; converted per provider.
+    pub messages: &'a [Value],
+    pub tools: &'a [Value],
+    pub explicit_worker: Option<&'a str>,
+    pub smart_route: bool,
+    /// The worker talks to the user and may hand work over to other agents.
+    pub handoffs: bool,
+}
+
+/// Text appended after a failed attempt so the next worker continues instead of starting over.
+fn handoff_note(last_error: &str, partial: &str, diff: &str) -> String {
+    let mut note = format!(
+        "<system-update kind=\"failover-handoff\">\nA previous worker stopped before finishing ({}). Continue the user's request below without redoing work that is already done.\n",
+        last_error.chars().take(400).collect::<String>()
+    );
+    if !partial.trim().is_empty() {
+        note.push_str(&format!("## Partial output\n{}\n", partial.trim()));
+    }
+    if !diff.trim().is_empty() {
+        note.push_str(&format!("## Current workspace diff\n```diff\n{}\n```\n", diff));
+    }
+    note.push_str("</system-update>");
+    note
+}
+
+/// Prepends the handoff to the last user message. Sending it as its own message would make it "the
+/// prompt" for CLI workers, which would then never see the actual task.
+fn attach_handoff(messages: &mut Vec<Value>, note: &str) {
+    match messages.iter_mut().rev().find(|m| m["role"] == "user") {
+        Some(m) => {
+            let original = m["content"].as_str().unwrap_or("").to_string();
+            m["content"] = json!(format!("{}\n\n{}", note, original));
+        }
+        None => messages.push(json!({ "role": "user", "content": note })),
+    }
+}
+
 /// Executes a prompt across the configured worker chain with Auto-Failover & `git diff` Handoff (Part 2.4).
 pub async fn execute_chain_with_failover(
-    store: &HarnessStore,
+    ctx: &RunCtx,
     manifest: &HarnessManifest,
     workdir: &Path,
-    session_id: Option<&str>,
-    system_prompt: &str,
-    messages: &[Value],
-    tools: &[Value],
-    explicit_worker: Option<&str>,
-    smart_route: bool,
-    proxy_url: Option<&str>,
+    req: &ChainRequest<'_>,
 ) -> FailoverChainOutcome {
-    let last_user_prompt = messages
+    let store = &ctx.store;
+    let last_user_prompt = req
+        .messages
         .iter()
         .rev()
-        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-        .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
         .unwrap_or("");
 
-    let chain = resolve_worker_chain(manifest, last_user_prompt, explicit_worker, smart_route);
-    let mut attempts = Vec::new();
-    let mut saw_rate_limit = false;
-    let mut accumulated_partial = String::new();
-    let mut last_error = String::new();
-    let mut handoff_diff = String::new();
+    let lead = crate::handoff::lead(manifest).filter(|_| req.handoffs);
+    let mut chain =
+        resolve_worker_chain(manifest, last_user_prompt, req.explicit_worker, req.smart_route && lead.is_none());
+    if let Some(lead) = lead.filter(|_| req.explicit_worker.is_none_or(|w| w.trim().is_empty())) {
+        chain.retain(|w| w != lead);
+        chain.insert(0, lead.to_string());
+    }
+    let mut out = FailoverChainOutcome {
+        succeeded: false,
+        cancelled: false,
+        denied: false,
+        saw_rate_limit: false,
+        winner_worker: String::new(),
+        winner_model: String::new(),
+        output: String::new(),
+        tool_calls: Vec::new(),
+        attempts: Vec::new(),
+        timeline: String::new(),
+        git_diff: String::new(),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        last_error: String::new(),
+    };
+    if let Some(w) = req.explicit_worker.filter(|w| !w.trim().is_empty()) {
+        match manifest.workers.get(w) {
+            None => {
+                out.last_error = format!("worker '{}' não existe na configuração", w);
+                return out;
+            }
+            Some(cfg) if !cfg.enabled => {
+                out.last_error = format!("worker '{}' está desativado", w);
+                return out;
+            }
+            _ => {}
+        }
+    }
 
+    let mut partial = String::new();
     for (idx, worker_id) in chain.iter().enumerate() {
         let Some(worker) = manifest.workers.get(worker_id) else {
             continue;
         };
-        if !worker.enabled {
-            continue;
-        }
-
-        // If failing over from an earlier attempt, build a Handoff packet with partial output + git diff
-        let mut effective_messages = messages.to_vec();
+        let mut messages = req.messages.to_vec();
         if idx > 0 {
             if manifest.routing.failover.include_git_diff {
-                handoff_diff = capture_workspace_git_diff(workdir, 24_576);
+                out.git_diff = capture_workspace_git_diff(workdir, 24_576);
             }
-            let handoff_note = format!(
-                "<system-update kind=\"failover-handoff\">\nPrevious worker failed or hit quota ({}). Continue seamlessly without redoing completed work.\n{}\n{}\n</system-update>",
-                last_error,
-                if accumulated_partial.is_empty() {
-                    String::new()
-                } else {
-                    format!("## Partial Output Saved\n{}", accumulated_partial)
-                },
-                if handoff_diff.is_empty() {
-                    String::new()
-                } else {
-                    format!("## Current Workspace Git Diff\n```diff\n{}\n```", handoff_diff)
-                }
+            attach_handoff(
+                &mut messages,
+                &handoff_note(&out.last_error, &partial, &out.git_diff),
             );
-            effective_messages.push(json!({
-                "role": "user",
-                "content": handoff_note
-            }));
         }
 
-        let res = execute_single_worker(
-            manifest,
-            worker_id,
-            worker,
-            workdir,
-            system_prompt,
-            &effective_messages,
-            tools,
-            proxy_url,
-        )
-        .await;
+        ctx.attempt_started(worker_id, out.attempts.len() + 1);
+        let mut res =
+            execute_single_worker(ctx, manifest, worker_id, worker, workdir, req, &messages).await;
+        // Retry the same worker only for transient API failures; a CLI may already have changed
+        // files, so its failures go straight to the next worker with the diff attached.
+        let mut retry = 0;
+        while !res.succeeded
+            && !worker.is_cli()
+            && res.output.is_empty()
+            && !res.rate_limited
+            && (res.http_status >= 500 || res.http_status == 408 || res.is_transport_error())
+            && retry < manifest.routing.failover.max_retries
+            && !ctx.cancel.is_cancelled()
+        {
+            retry += 1;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(700 * u64::from(retry))) => {}
+                _ = ctx.cancel.cancelled() => break,
+            }
+            res = execute_single_worker(ctx, manifest, worker_id, worker, workdir, req, &messages)
+                .await;
+        }
 
         let model_label = worker
             .model
             .clone()
+            .filter(|m| !m.is_empty())
             .or_else(|| worker.command.clone())
             .unwrap_or_else(|| worker_id.clone());
-
-        let failover_triggered = !res.succeeded && idx + 1 < chain.len();
-        if res.rate_limited {
-            saw_rate_limit = true;
-        }
-        if !res.output.trim().is_empty() && !res.succeeded {
-            accumulated_partial.push_str(&format!("\n[{}]: {}", worker_id, res.output));
-        }
-
+        let next = chain.get(idx + 1);
+        let failover_triggered = !res.succeeded && !res.cancelled && next.is_some();
+        out.saw_rate_limit |= res.rate_limited;
         let status_label = if res.succeeded {
             "completed"
+        } else if res.cancelled {
+            "cancelled"
+        } else if res.denied {
+            "denied"
         } else if res.rate_limited {
             "limit"
         } else {
             "failed"
         };
-
-        let attempt = WorkerAttempt {
-            attempt_index: (idx + 1) as u32,
+        out.attempts.push(WorkerAttempt {
+            attempt_index: (out.attempts.len() + 1) as u32,
             worker_id: worker_id.clone(),
             worker_type: worker.worker_type.clone(),
             model: model_label.clone(),
@@ -413,63 +554,52 @@ pub async fn execute_chain_with_failover(
             elapsed_ms: res.elapsed_ms,
             prompt_tokens: res.prompt_tokens,
             completion_tokens: res.completion_tokens,
-        };
-        attempts.push(attempt.clone());
+        });
+        out.timeline = format_timeline(&out.attempts);
+        out.prompt_tokens += res.prompt_tokens;
+        out.completion_tokens += res.completion_tokens;
 
-        if failover_triggered {
+        if res.succeeded {
+            out.succeeded = true;
+            out.winner_worker = worker_id.clone();
+            out.winner_model = model_label;
+            out.output = res.output;
+            out.tool_calls = res.tool_calls;
+            out.last_error.clear();
+            return out;
+        }
+        out.last_error = res.error_message;
+        out.denied = res.denied;
+        if res.cancelled || ctx.cancel.is_cancelled() {
+            out.cancelled = true;
+            out.output = res.output;
+            return out;
+        }
+        if !res.output.trim().is_empty() {
+            partial.push_str(&format!("\n[{}]: {}", worker_id, res.output));
+        }
+        if let Some(next) = next {
             store.record_telemetry(TelemetryEntry {
                 id: new_id("tel"),
                 ts_ms: now_epoch_ms(),
-                session_id: session_id.map(|s| s.to_string()),
+                session_id: ctx.session_id.clone(),
                 category: "failover".into(),
                 name: worker_id.clone(),
                 status: status_label.into(),
                 elapsed_ms: res.elapsed_ms,
                 tokens: res.prompt_tokens + res.completion_tokens,
-                detail: format!("Handoff to next worker: {}", res.error_message),
+                detail: format!("Handoff to {}: {}", next, out.last_error),
             });
+            ctx.failover(worker_id, next, &out.last_error);
         }
-
-        if res.succeeded {
-            let timeline = format_timeline(&attempts);
-            return FailoverChainOutcome {
-                succeeded: true,
-                saw_rate_limit,
-                winner_worker: worker_id.clone(),
-                winner_model: model_label,
-                output: res.output,
-                tool_calls: res.tool_calls,
-                attempts,
-                timeline,
-                git_diff: handoff_diff,
-                prompt_tokens: res.prompt_tokens,
-                completion_tokens: res.completion_tokens,
-                last_error: String::new(),
-            };
-        }
-
-        last_error = res.error_message;
     }
 
-    let timeline = format_timeline(&attempts);
-    FailoverChainOutcome {
-        succeeded: false,
-        saw_rate_limit,
-        winner_worker: String::new(),
-        winner_model: String::new(),
-        output: accumulated_partial,
-        tool_calls: Vec::new(),
-        attempts,
-        timeline,
-        git_diff: handoff_diff,
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        last_error: if last_error.is_empty() {
-            "no enabled workers configured in sweat.yaml".into()
-        } else {
-            last_error
-        },
+    out.output = partial.trim().to_string();
+    if out.attempts.is_empty() && out.last_error.is_empty() {
+        out.last_error =
+            "nenhum worker ativo: ative um CLI ou configure uma API em Configurações".into();
     }
+    out
 }
 
 pub fn format_timeline(attempts: &[WorkerAttempt]) -> String {
@@ -480,397 +610,534 @@ pub fn format_timeline(attempts: &[WorkerAttempt]) -> String {
         .join(" -> ")
 }
 
+impl WorkerCallResult {
+    fn fail(message: impl Into<String>) -> Self {
+        Self {
+            exit_code: 1,
+            error_message: message.into(),
+            ..Default::default()
+        }
+    }
+
+    fn is_transport_error(&self) -> bool {
+        self.http_status == 0 && self.error_message.starts_with("falha de rede")
+    }
+}
+
+/// Flattens the conversation for a CLI, which starts every run without memory.
+fn render_cli_prompt(system_prompt: &str, messages: &[Value]) -> String {
+    let last_user = messages.iter().rposition(|m| m["role"] == "user");
+    let mut history: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let earlier = &messages[..last_user.unwrap_or(0)];
+    for m in earlier.iter().rev() {
+        let text = m["content"].as_str().unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        let clipped: String = text.chars().take(8_000).collect();
+        used += clipped.len();
+        if used > CLI_HISTORY_CHARS {
+            history.push("[earlier turns omitted]".into());
+            break;
+        }
+        history.push(format!("[{}]\n{}", m["role"].as_str().unwrap_or("user"), clipped));
+    }
+    history.reverse();
+    let mut out = String::new();
+    if !system_prompt.trim().is_empty() {
+        out.push_str(&format!("<system>\n{}\n</system>\n\n", system_prompt.trim()));
+    }
+    if !history.is_empty() {
+        out.push_str(&format!(
+            "<conversation-history>\n{}\n</conversation-history>\n\n",
+            history.join("\n\n")
+        ));
+    }
+    if let Some(i) = last_user {
+        out.push_str(messages[i]["content"].as_str().unwrap_or(""));
+        for m in &messages[i + 1..] {
+            if let Some(t) = m["content"].as_str().filter(|t| !t.trim().is_empty()) {
+                out.push_str(&format!("\n\n[{}]\n{}", m["role"].as_str().unwrap_or("tool"), t));
+            }
+        }
+        if messages.last().is_some_and(|m| m["role"] == "tool") {
+            out.push_str("\n\n[system]\nThe work you handed over is back (see [tool] above). Continue the request from there; do not hand the same task over again unless it failed for a reason you can fix.");
+        }
+    }
+    out
+}
+
 async fn execute_single_worker(
+    ctx: &RunCtx,
     manifest: &HarnessManifest,
     worker_id: &str,
     worker: &WorkerConfig,
     workdir: &Path,
-    system_prompt: &str,
+    req: &ChainRequest<'_>,
     messages: &[Value],
-    tools: &[Value],
-    proxy_url: Option<&str>,
 ) -> WorkerCallResult {
-    if worker.worker_type.eq_ignore_ascii_case("cli-bridge") {
-        execute_cli_bridge_worker(worker_id, worker, workdir, system_prompt, messages, proxy_url)
-            .await
+    if worker.is_cli() {
+        if let Err(denied) = approve_cli_launch(ctx, manifest, worker_id, worker, workdir).await {
+            return *denied;
+        }
+        let protocol = if req.handoffs { crate::handoff::protocol(manifest, worker_id) } else { None };
+        let Some(protocol) = protocol else {
+            let prompt = render_cli_prompt(req.system_prompt, messages);
+            return run_cli_worker(ctx, worker_id, worker, workdir, &prompt).await;
+        };
+        let system = format!("{}\n\n{}", req.system_prompt, protocol);
+        let mut res = run_cli_worker(ctx, worker_id, worker, workdir, &render_cli_prompt(&system, messages)).await;
+        if res.succeeded {
+            (res.output, res.tool_calls) = crate::handoff::extract(&res.output);
+        }
+        res
     } else {
-        execute_api_worker(manifest, worker_id, worker, system_prompt, messages, tools).await
+        tokio::select! {
+            r = execute_api_worker(ctx, manifest, worker_id, worker, req, messages) => r,
+            _ = ctx.cancel.cancelled() => WorkerCallResult {
+                cancelled: true,
+                ..WorkerCallResult::fail("cancelado pelo usuário")
+            },
+        }
     }
 }
 
-async fn execute_cli_bridge_worker(
+/// CLIs run their own tools, out of reach of the harness policy, so in "Ask" mode the launch
+/// itself is what needs approval. Without anyone to ask, the CLI's own sandbox is the only gate.
+async fn approve_cli_launch(
+    ctx: &RunCtx,
+    manifest: &HarnessManifest,
     worker_id: &str,
     worker: &WorkerConfig,
     workdir: &Path,
-    system_prompt: &str,
-    messages: &[Value],
-    proxy_url: Option<&str>,
-) -> WorkerCallResult {
-    let started = Instant::now();
-    let Some(cmd_bin) = worker.command.as_deref() else {
-        return WorkerCallResult {
-            succeeded: false,
-            rate_limited: false,
-            http_status: 0,
-            exit_code: 1,
-            output: String::new(),
-            error_message: format!("cli-bridge worker '{}' missing command", worker_id),
-            tool_calls: vec![],
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            elapsed_ms: 0,
-        };
+) -> Result<(), Box<WorkerCallResult>> {
+    let policy = Policy::from_config(&manifest.permissions, &ctx.store.load_approvals());
+    let denied = |msg: String| {
+        Box::new(WorkerCallResult {
+            denied: true,
+            ..WorkerCallResult::fail(msg)
+        })
     };
-
-    let last_prompt = messages
-        .iter()
-        .rev()
-        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-        .and_then(|m| m.get("content").and_then(|c| c.as_str()))
-        .unwrap_or("");
-    let combined_prompt = if system_prompt.trim().is_empty() {
-        last_prompt.to_string()
-    } else {
-        format!("<system>\n{}\n</system>\n\n{}", system_prompt, last_prompt)
-    };
-
-    let args: Vec<String> = if worker.args.is_empty() {
-        vec![combined_prompt.clone()]
-    } else {
-        worker
-            .args
-            .iter()
-            .map(|a| a.replace("{prompt}", &combined_prompt))
-            .collect()
-    };
-
-    let mut cmd = Command::new(cmd_bin);
-    cmd.args(&args)
-        .current_dir(workdir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    if let Some(px) = proxy_url {
-        let base = format!("{}/v1", px.trim_end_matches('/'));
-        cmd.env("OPENAI_BASE_URL", &base);
-        cmd.env("ANTHROPIC_BASE_URL", px.trim_end_matches('/'));
+    match policy.evaluate("cli_worker", worker_id) {
+        Effect::Deny => return Err(denied(format!("a política de permissões bloqueia '{}'", worker_id))),
+        Effect::Allow => return Ok(()),
+        Effect::Ask => {}
     }
+    if ctx.turbo || is_read_only(worker, ctx.read_only) || matches!(ctx.approver, Approver::None) {
+        return Ok(());
+    }
+    let detail = format!(
+        "{} vai trabalhar em {} e pode alterar arquivos e executar comandos com as próprias permissões.",
+        worker.command.as_deref().unwrap_or(worker_id),
+        workdir.display()
+    );
+    match ctx.ask("cli_worker", worker_id, &detail).await {
+        Decision::Deny if ctx.cancel.is_cancelled() => Err(Box::new(WorkerCallResult {
+            cancelled: true,
+            ..WorkerCallResult::fail("cancelado pelo usuário")
+        })),
+        Decision::Deny => Err(denied(format!("você negou a execução de '{}'", worker_id))),
+        _ => Ok(()),
+    }
+}
 
-    match cmd.output().await {
-        Ok(out) => {
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let stdout_str = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr_str = String::from_utf8_lossy(&out.stderr).to_string();
-            let exit_code = out.status.code().unwrap_or(-1);
-            let combined_diag = format!("{}\n{}", stdout_str, stderr_str);
-            let rate_limited = detects_rate_limit_signal(0, exit_code, &combined_diag);
-            let prompt_tokens = ((combined_prompt.len() as u64) + 3) / 4;
-            let completion_tokens = ((stdout_str.len() as u64) + 3) / 4;
+/// Incremental `data:` extractor; events may be split across network chunks.
+#[derive(Default)]
+struct SseBuffer {
+    buf: Vec<u8>,
+}
 
-            if out.status.success() && !rate_limited {
-                // If claude --output-format json returned JSON envelope, unwrap `.result` cleanly
-                let final_text = serde_json::from_str::<Value>(&stdout_str)
-                    .ok()
-                    .and_then(|v| v.get("result").and_then(|r| r.as_str()).map(|s| s.to_string()))
-                    .unwrap_or(stdout_str);
-                WorkerCallResult {
-                    succeeded: true,
-                    rate_limited: false,
-                    http_status: 200,
-                    exit_code: 0,
-                    output: final_text,
-                    error_message: String::new(),
-                    tool_calls: vec![],
-                    prompt_tokens,
-                    completion_tokens,
-                    elapsed_ms,
-                }
-            } else {
-                WorkerCallResult {
-                    succeeded: false,
-                    rate_limited,
-                    http_status: if rate_limited { 429 } else { 0 },
-                    exit_code,
-                    output: stdout_str,
-                    error_message: if stderr_str.trim().is_empty() {
-                        format!("{} exited with code {}", cmd_bin, exit_code)
-                    } else {
-                        stderr_str.trim().to_string()
-                    },
-                    tool_calls: vec![],
-                    prompt_tokens,
-                    completion_tokens,
-                    elapsed_ms,
+impl SseBuffer {
+    fn feed(&mut self, chunk: &[u8]) -> Vec<Value> {
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line);
+            if let Some(data) = line.trim().strip_prefix("data:") {
+                if let Ok(v) = serde_json::from_str(data.trim()) {
+                    out.push(v);
                 }
             }
         }
-        Err(e) => WorkerCallResult {
-            succeeded: false,
-            rate_limited: false,
-            http_status: 0,
-            exit_code: 127,
-            output: String::new(),
-            error_message: format!("failed to launch cli-bridge '{}': {}", cmd_bin, e),
-            tool_calls: vec![],
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        },
+        out
     }
+}
+
+#[derive(Default)]
+struct StreamState {
+    text: String,
+    /// Keyed by the provider's block index: (id, name, raw JSON arguments).
+    tools: std::collections::BTreeMap<u64, (String, String, String)>,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    error: Option<String>,
+    finished: bool,
+}
+
+impl StreamState {
+    fn openai(&mut self, v: &Value) -> Option<String> {
+        if !v["error"].is_null() {
+            self.error = Some(api_error_text(v));
+            return None;
+        }
+        if let Some(n) = v["usage"]["prompt_tokens"].as_u64() {
+            self.prompt_tokens = n;
+            self.completion_tokens = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+        }
+        let choice = &v["choices"][0];
+        if choice["finish_reason"].is_string() {
+            self.finished = true;
+        }
+        // Providers that ignore `stream: true` answer with a complete `message`.
+        let delta = if choice["delta"].is_object() {
+            &choice["delta"]
+        } else {
+            &choice["message"]
+        };
+        for (i, tc) in delta["tool_calls"].as_array().into_iter().flatten().enumerate() {
+            let idx = tc["index"].as_u64().unwrap_or(i as u64);
+            let slot = self.tools.entry(idx).or_default();
+            if let Some(id) = tc["id"].as_str().filter(|s| !s.is_empty()) {
+                slot.0 = id.into();
+            }
+            if let Some(name) = tc["function"]["name"].as_str().filter(|s| !s.is_empty()) {
+                slot.1 = name.into();
+            }
+            match &tc["function"]["arguments"] {
+                Value::String(s) => slot.2.push_str(s),
+                Value::Object(_) => slot.2 = tc["function"]["arguments"].to_string(),
+                _ => {}
+            }
+        }
+        delta["content"].as_str().map(str::to_string)
+    }
+
+    fn anthropic(&mut self, v: &Value) -> Option<String> {
+        let idx = v["index"].as_u64().unwrap_or(0);
+        match v["type"].as_str().unwrap_or("") {
+            "message_start" => {
+                let u = &v["message"]["usage"];
+                self.prompt_tokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                    .iter()
+                    .filter_map(|k| u[*k].as_u64())
+                    .sum();
+            }
+            "content_block_start" if v["content_block"]["type"] == "tool_use" => {
+                self.tools.insert(
+                    idx,
+                    (
+                        v["content_block"]["id"].as_str().unwrap_or("").into(),
+                        v["content_block"]["name"].as_str().unwrap_or("").into(),
+                        String::new(),
+                    ),
+                );
+            }
+            "content_block_delta" => {
+                if let Some(t) = v["delta"]["text"].as_str() {
+                    return Some(t.to_string());
+                }
+                if let (Some(j), Some(slot)) =
+                    (v["delta"]["partial_json"].as_str(), self.tools.get_mut(&idx))
+                {
+                    slot.2.push_str(j);
+                }
+            }
+            "message_delta" => {
+                self.completion_tokens = v["usage"]["output_tokens"].as_u64().unwrap_or(0)
+            }
+            "message_stop" => self.finished = true,
+            "error" => self.error = Some(api_error_text(v)),
+            _ => {}
+        }
+        None
+    }
+
+    fn tool_calls(&self) -> Vec<ParsedToolCall> {
+        self.tools
+            .values()
+            .filter(|(_, name, _)| !name.is_empty())
+            .map(|(id, name, args)| ParsedToolCall {
+                id: if id.is_empty() { new_id("call") } else { id.clone() },
+                name: name.clone(),
+                arguments: serde_json::from_str(args).unwrap_or_else(|_| json!({})),
+            })
+            .collect()
+    }
+}
+
+fn api_error_text(v: &Value) -> String {
+    v["error"]["message"]
+        .as_str()
+        .or_else(|| v["error"].as_str())
+        .or_else(|| v["message"].as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| v.to_string())
+        .chars()
+        .take(500)
+        .collect()
+}
+
+/// OpenAI-format transcript -> Anthropic Messages (tool results become user content blocks and
+/// consecutive same-role messages are merged, as the API requires alternation).
+fn to_anthropic_messages(messages: &[Value]) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for m in messages {
+        let text = m["content"].as_str().unwrap_or("");
+        let (role, blocks): (&str, Vec<Value>) = match m["role"].as_str().unwrap_or("user") {
+            "assistant" => {
+                let mut b = Vec::new();
+                if !text.trim().is_empty() {
+                    b.push(json!({ "type": "text", "text": text }));
+                }
+                for tc in m["tool_calls"].as_array().into_iter().flatten() {
+                    let args = tc["function"]["arguments"].as_str().unwrap_or("{}");
+                    b.push(json!({
+                        "type": "tool_use", "id": tc["id"], "name": tc["function"]["name"],
+                        "input": serde_json::from_str::<Value>(args).unwrap_or_else(|_| json!({}))
+                    }));
+                }
+                ("assistant", b)
+            }
+            "tool" => (
+                "user",
+                vec![json!({ "type": "tool_result", "tool_use_id": m["tool_call_id"], "content": text })],
+            ),
+            _ if text.trim().is_empty() => ("user", vec![]),
+            _ => ("user", vec![json!({ "type": "text", "text": text })]),
+        };
+        if blocks.is_empty() {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last["role"] == role => {
+                if let Some(arr) = last["content"].as_array_mut() {
+                    arr.extend(blocks);
+                }
+            }
+            _ => out.push(json!({ "role": role, "content": blocks })),
+        }
+    }
+    out
+}
+
+fn build_api_body(
+    anthropic: bool,
+    model: &str,
+    req: &ChainRequest<'_>,
+    messages: &[Value],
+    usage_option: bool,
+) -> Value {
+    if anthropic {
+        let mut body = json!({
+            "model": model, "max_tokens": ANTHROPIC_MAX_TOKENS, "stream": true,
+            "messages": to_anthropic_messages(messages),
+        });
+        if !req.system_prompt.trim().is_empty() {
+            body["system"] = json!(req.system_prompt);
+        }
+        if !req.tools.is_empty() {
+            body["tools"] = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t["function"]["name"],
+                        "description": t["function"]["description"],
+                        "input_schema": t["function"]["parameters"]
+                    })
+                })
+                .collect();
+        }
+        return body;
+    }
+    let mut full = Vec::new();
+    if !req.system_prompt.trim().is_empty() {
+        full.push(json!({ "role": "system", "content": req.system_prompt }));
+    }
+    full.extend_from_slice(messages);
+    let mut body = json!({ "model": model, "messages": full, "stream": true });
+    if usage_option {
+        body["stream_options"] = json!({ "include_usage": true });
+    }
+    if !req.tools.is_empty() {
+        body["tools"] = json!(req.tools);
+    }
+    body
+}
+
+/// Explicit model, else the first one the router is known to serve.
+fn pick_model(ctx: &RunCtx, manifest: &HarnessManifest, worker: &WorkerConfig) -> Option<String> {
+    if let Some(m) = worker.model.as_ref().filter(|m| !m.trim().is_empty()) {
+        return Some(m.clone());
+    }
+    let rid = worker.router.as_ref()?;
+    manifest
+        .routers
+        .get(rid)
+        .and_then(|r| r.manual_models.first().cloned())
+        .or_else(|| ctx.store.load_probed_routers().get(rid)?.models.first().cloned())
 }
 
 async fn execute_api_worker(
+    ctx: &RunCtx,
     manifest: &HarnessManifest,
     worker_id: &str,
     worker: &WorkerConfig,
-    system_prompt: &str,
+    req: &ChainRequest<'_>,
     messages: &[Value],
-    tools: &[Value],
 ) -> WorkerCallResult {
     let started = Instant::now();
-    let (base_url_opt, key_env_opt) = resolve_worker_endpoint(manifest, worker);
-    let Some(base_url) = base_url_opt else {
-        return WorkerCallResult {
-            succeeded: false,
-            rate_limited: false,
-            http_status: 0,
-            exit_code: 1,
-            output: String::new(),
-            error_message: format!("worker '{}' has no base_url or router configured", worker_id),
-            tool_calls: vec![],
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            elapsed_ms: 0,
-        };
+    let (base_url, key_name) = resolve_worker_endpoint(manifest, worker);
+    let Some(base_url) = base_url.filter(|b| !b.trim().is_empty()) else {
+        return WorkerCallResult::fail(format!("worker '{}' sem router nem base_url", worker_id));
     };
-
-    let api_key = key_env_opt
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|env_name| std::env::var(env_name).ok())
-        .filter(|v| !v.trim().is_empty());
-
-    let model = worker
-        .model
-        .clone()
-        .unwrap_or_else(|| "gpt-4o-mini".to_string());
-    let is_anthropic = worker
+    let api_key = match key_name.filter(|k| !k.trim().is_empty()) {
+        Some(name) => match crate::secrets::require(&name) {
+            Ok(k) => Some(k),
+            Err(e) => return WorkerCallResult::fail(e),
+        },
+        None => None,
+    };
+    let Some(model) = pick_model(ctx, manifest, worker) else {
+        return WorkerCallResult::fail(format!("escolha um modelo para o worker '{}'", worker_id));
+    };
+    let anthropic = worker
         .protocol
         .as_deref()
+        .filter(|p| !p.is_empty())
         .map(|p| p.eq_ignore_ascii_case("anthropic"))
         .unwrap_or_else(|| base_url.contains("anthropic.com"));
-
     let client = match build_http_client() {
         Ok(c) => c,
-        Err(e) => {
+        Err(e) => return WorkerCallResult::fail(e),
+    };
+    let url = if anthropic {
+        let b = normalize_base(&base_url);
+        if has_version_segment(&b) {
+            format!("{}/messages", b)
+        } else {
+            format!("{}/v1/messages", b)
+        }
+    } else {
+        chat_url(&base_url)
+    };
+
+    let mut usage_option = true;
+    loop {
+        let body = build_api_body(anthropic, &model, req, messages, usage_option);
+        let mut http = client.post(&url).json(&body);
+        if anthropic {
+            http = http.header("anthropic-version", "2023-06-01");
+            if let Some(k) = &api_key {
+                http = http.header("x-api-key", k);
+            }
+        } else if let Some(k) = &api_key {
+            http = http.bearer_auth(k);
+        }
+        let mut resp = match http.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return WorkerCallResult {
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    ..WorkerCallResult::fail(format!("falha de rede em {}: {}", url, e.without_url()))
+                }
+            }
+        };
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let raw = resp.text().await.unwrap_or_default();
+            // Some OpenAI-compatible servers reject the optional usage flag.
+            if status == 400 && usage_option && !anthropic && raw.contains("stream_options") {
+                usage_option = false;
+                continue;
+            }
+            let detail = serde_json::from_str::<Value>(&raw)
+                .map(|v| api_error_text(&v))
+                .unwrap_or_else(|_| raw.chars().take(300).collect());
             return WorkerCallResult {
-                succeeded: false,
-                rate_limited: false,
-                http_status: 0,
-                exit_code: 1,
-                output: String::new(),
-                error_message: e,
-                tool_calls: vec![],
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                elapsed_ms: 0,
+                rate_limited: detects_rate_limit_signal(status, &raw),
+                http_status: status,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                ..WorkerCallResult::fail(format!("HTTP {}: {}", status, detail))
             };
         }
-    };
 
-    if is_anthropic {
-        let url = format!("{}/v1/messages", base_url.trim_end_matches('/').trim_end_matches("/v1"));
-        let mut body = json!({
-            "model": model,
-            "max_tokens": 4096,
-            "messages": messages,
-        });
-        if !system_prompt.trim().is_empty() {
-            body["system"] = json!(system_prompt);
-        }
-        let mut req = client
-            .post(&url)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body);
-        if let Some(ref key) = api_key {
-            req = req.header("x-api-key", key);
-        }
-        return finish_anthropic_call(req, started).await;
-    }
-
-    // OpenAI-compatible / Ollama / OpenRouter
-    let base_trimmed = base_url.trim_end_matches('/');
-    let url = if base_trimmed.ends_with("/chat/completions") {
-        base_trimmed.to_string()
-    } else if base_trimmed.ends_with("/v1") {
-        format!("{}/chat/completions", base_trimmed)
-    } else {
-        format!("{}/v1/chat/completions", base_trimmed)
-    };
-
-    let mut full_messages = Vec::new();
-    if !system_prompt.trim().is_empty() {
-        full_messages.push(json!({ "role": "system", "content": system_prompt }));
-    }
-    full_messages.extend_from_slice(messages);
-
-    let mut body = json!({
-        "model": model,
-        "messages": full_messages,
-        "stream": false
-    });
-    if !tools.is_empty() {
-        body["tools"] = Value::Array(tools.to_vec());
-    }
-
-    let mut req = client.post(&url).json(&body);
-    if let Some(ref key) = api_key {
-        req = req.bearer_auth(key);
-    }
-
-    match req.send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            let raw = resp.text().await.unwrap_or_default();
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            if status >= 200 && status < 300 {
-                let val: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
-                let msg = &val["choices"][0]["message"];
-                let output = msg["content"].as_str().unwrap_or("").to_string();
-                let mut tool_calls = Vec::new();
-                if let Some(arr) = msg["tool_calls"].as_array() {
-                    for tc in arr {
-                        let id = tc["id"].as_str().unwrap_or("call_1").to_string();
-                        let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
-                        let args_raw = tc["function"]["arguments"].as_str().unwrap_or("{}");
-                        let arguments: Value =
-                            serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
-                        if !name.is_empty() {
-                            tool_calls.push(ParsedToolCall {
-                                id,
-                                name,
-                                arguments,
-                            });
+        let is_sse = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("event-stream"));
+        let mut st = StreamState::default();
+        if is_sse {
+            let mut sse = SseBuffer::default();
+            loop {
+                let chunk = match resp.chunk().await {
+                    Ok(Some(c)) => c,
+                    Ok(None) => break,
+                    Err(e) => {
+                        if !st.finished {
+                            st.error = Some(format!("falha de rede no streaming: {}", e.without_url()));
                         }
+                        break;
+                    }
+                };
+                for v in sse.feed(&chunk) {
+                    let delta = if anthropic { st.anthropic(&v) } else { st.openai(&v) };
+                    if let Some(t) = delta {
+                        st.text.push_str(&t);
+                        ctx.delta(&t);
                     }
                 }
-                let prompt_tokens = val["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-                let completion_tokens = val["usage"]["completion_tokens"].as_u64().unwrap_or(0);
-                WorkerCallResult {
-                    succeeded: true,
-                    rate_limited: false,
-                    http_status: status,
-                    exit_code: 0,
-                    output,
-                    error_message: String::new(),
-                    tool_calls,
-                    prompt_tokens,
-                    completion_tokens,
-                    elapsed_ms,
-                }
-            } else {
-                let rate_limited = detects_rate_limit_signal(status, 0, &raw);
-                WorkerCallResult {
-                    succeeded: false,
-                    rate_limited,
-                    http_status: status,
-                    exit_code: if rate_limited { 2 } else { 1 },
-                    output: String::new(),
-                    error_message: format!("HTTP {}: {}", status, raw.chars().take(300).collect::<String>()),
-                    tool_calls: vec![],
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    elapsed_ms,
-                }
             }
-        }
-        Err(e) => WorkerCallResult {
-            succeeded: false,
-            rate_limited: false,
-            http_status: 0,
-            exit_code: 1,
-            output: String::new(),
-            error_message: format!("HTTP transport error ({}): {}", url, e),
-            tool_calls: vec![],
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        },
-    }
-}
-
-async fn finish_anthropic_call(
-    req: reqwest::RequestBuilder,
-    started: Instant,
-) -> WorkerCallResult {
-    match req.send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
+        } else {
             let raw = resp.text().await.unwrap_or_default();
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            if status >= 200 && status < 300 {
-                let val: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
-                let mut text_parts = Vec::new();
-                let mut tool_calls = Vec::new();
-                if let Some(arr) = val["content"].as_array() {
-                    for block in arr {
-                        match block["type"].as_str() {
-                            Some("text") => {
-                                if let Some(t) = block["text"].as_str() {
-                                    text_parts.push(t.to_string());
-                                }
-                            }
-                            Some("tool_use") => {
-                                tool_calls.push(ParsedToolCall {
-                                    id: block["id"].as_str().unwrap_or("call_1").to_string(),
-                                    name: block["name"].as_str().unwrap_or("").to_string(),
-                                    arguments: block["input"].clone(),
-                                });
-                            }
-                            _ => {}
-                        }
+            let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            if anthropic {
+                for (i, b) in v["content"].as_array().into_iter().flatten().enumerate() {
+                    if let Some(t) = b["text"].as_str() {
+                        st.text.push_str(t);
+                    } else if b["type"] == "tool_use" {
+                        st.tools.insert(
+                            i as u64,
+                            (
+                                b["id"].as_str().unwrap_or("").into(),
+                                b["name"].as_str().unwrap_or("").into(),
+                                b["input"].to_string(),
+                            ),
+                        );
                     }
                 }
-                WorkerCallResult {
-                    succeeded: true,
-                    rate_limited: false,
-                    http_status: status,
-                    exit_code: 0,
-                    output: text_parts.join("\n"),
-                    error_message: String::new(),
-                    tool_calls,
-                    prompt_tokens: val["usage"]["input_tokens"].as_u64().unwrap_or(0),
-                    completion_tokens: val["usage"]["output_tokens"].as_u64().unwrap_or(0),
-                    elapsed_ms,
-                }
-            } else {
-                let rate_limited = detects_rate_limit_signal(status, 0, &raw);
-                WorkerCallResult {
-                    succeeded: false,
-                    rate_limited,
-                    http_status: status,
-                    exit_code: if rate_limited { 2 } else { 1 },
-                    output: String::new(),
-                    error_message: format!("Anthropic HTTP {}: {}", status, raw.chars().take(300).collect::<String>()),
-                    tool_calls: vec![],
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    elapsed_ms,
-                }
+                st.prompt_tokens = v["usage"]["input_tokens"].as_u64().unwrap_or(0);
+                st.completion_tokens = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
+            } else if let Some(t) = st.openai(&v) {
+                st.text = t;
             }
+            ctx.delta(&st.text);
         }
-        Err(e) => WorkerCallResult {
-            succeeded: false,
-            rate_limited: false,
-            http_status: 0,
-            exit_code: 1,
-            output: String::new(),
-            error_message: format!("Anthropic transport error: {}", e),
-            tool_calls: vec![],
-            prompt_tokens: 0,
-            completion_tokens: 0,
+
+        let tool_calls = st.tool_calls();
+        let mut res = WorkerCallResult {
+            http_status: status,
+            prompt_tokens: st.prompt_tokens,
+            completion_tokens: st.completion_tokens,
             elapsed_ms: started.elapsed().as_millis() as u64,
-        },
+            ..Default::default()
+        };
+        if let Some(e) = st.error {
+            res.rate_limited = is_rate_limit_text(&e);
+            res.exit_code = 1;
+            res.error_message = e;
+        } else if st.text.trim().is_empty() && tool_calls.is_empty() {
+            res.exit_code = 1;
+            res.error_message = format!("{} respondeu sem conteúdo", model);
+        } else {
+            res.succeeded = true;
+            res.tool_calls = tool_calls;
+        }
+        res.output = st.text;
+        return res;
     }
 }
 
@@ -896,10 +1163,88 @@ mod tests {
 
     #[test]
     fn rate_limit_detector_catches_429_402_529_and_cli_messages() {
-        assert!(detects_rate_limit_signal(429, 0, ""));
-        assert!(detects_rate_limit_signal(402, 0, ""));
-        assert!(detects_rate_limit_signal(529, 0, ""));
-        assert!(detects_rate_limit_signal(0, 1, "Error: Claude usage limit exceeded"));
-        assert!(!detects_rate_limit_signal(200, 0, "all good"));
+        assert!(detects_rate_limit_signal(429, ""));
+        assert!(detects_rate_limit_signal(402, ""));
+        assert!(detects_rate_limit_signal(529, ""));
+        assert!(detects_rate_limit_signal(0, "Error: Claude usage limit exceeded"));
+        assert!(detects_rate_limit_signal(0, "server said 429."));
+        assert!(!detects_rate_limit_signal(500, "request 14290 failed"));
+    }
+
+    #[test]
+    fn urls_accept_whatever_users_paste() {
+        assert_eq!(chat_url("https://openrouter.ai/api/v1"), "https://openrouter.ai/api/v1/chat/completions");
+        assert_eq!(chat_url("https://x.ai/api/v1/models"), "https://x.ai/api/v1/chat/completions");
+        assert_eq!(chat_url("http://localhost:11434"), "http://localhost:11434/v1/chat/completions");
+        assert_eq!(
+            chat_url("https://generativelanguage.googleapis.com/v1beta/openai/"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(models_url("https://api.deepseek.com"), "https://api.deepseek.com/v1/models");
+    }
+
+    #[test]
+    fn roles_pick_the_first_worker_and_disabled_ones_are_skipped() {
+        let mut m = HarnessManifest::default();
+        for id in ["a", "b", "c", "off"] {
+            m.workers.insert(id.into(), WorkerConfig { enabled: id != "off", ..Default::default() });
+        }
+        m.routing.default_chain = ["a", "off", "b", "c"].map(String::from).to_vec();
+        m.routing.code_worker = Some("b".into());
+        m.routing.architect_worker = Some("c".into());
+        m.routing.mechanical_worker = Some("off".into());
+        let chain = |p: &str| resolve_worker_chain(&m, p, None, true);
+        assert_eq!(chain("adicione um botão"), ["b", "a", "c"]);
+        assert_eq!(chain("Debug this deadlock"), ["c", "a", "b"]);
+        assert_eq!(chain("git status"), ["a", "b", "c"]);
+        assert_eq!(resolve_worker_chain(&m, "x", None, false), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn handoff_keeps_the_original_task_for_cli_workers() {
+        let mut msgs = vec![
+            json!({"role":"user","content":"primeira"}),
+            json!({"role":"assistant","content":"feito"}),
+            json!({"role":"user","content":"TAREFA"}),
+        ];
+        attach_handoff(&mut msgs, &handoff_note("quota", "metade", "+linha"));
+        let p = render_cli_prompt("SYS", &msgs);
+        for part in ["SYS", "primeira", "feito", "metade", "+linha", "TAREFA"] {
+            assert!(p.contains(part), "{part}");
+        }
+        assert!(p.ends_with("TAREFA"));
+    }
+
+    #[test]
+    fn sse_survives_chunk_boundaries_and_collects_tool_calls() {
+        let mut b = SseBuffer::default();
+        let mut st = StreamState::default();
+        let raw = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"olá\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"pa\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"th\\\":\\\"a\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"
+        );
+        for chunk in raw.as_bytes().chunks(7) {
+            for v in b.feed(chunk) {
+                if let Some(t) = st.openai(&v) {
+                    st.text.push_str(&t);
+                }
+            }
+        }
+        assert_eq!(st.text, "olá");
+        assert_eq!(st.tool_calls()[0].arguments["path"], "a");
+    }
+
+    #[test]
+    fn converts_tool_turns_to_anthropic() {
+        let out = to_anthropic_messages(&[
+            json!({"role":"user","content":"oi"}),
+            json!({"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]}),
+            json!({"role":"tool","tool_call_id":"c1","content":"x"}),
+            json!({"role":"user","content":"continue"}),
+        ]);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[1]["content"][0]["input"]["path"], "a");
+        assert_eq!(out[2]["content"].as_array().unwrap().len(), 2);
     }
 }

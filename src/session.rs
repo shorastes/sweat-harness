@@ -8,11 +8,12 @@ use crate::context::{
     ContextUsageReport, DEFAULT_CONTEXT_WINDOW,
 };
 use crate::forge::resolve_profile_prompt;
-use crate::permission::Policy;
-use crate::providers::execute_chain_with_failover;
+use crate::handoff;
+use crate::providers::{execute_chain_with_failover, ChainRequest};
+use crate::run_ctx::RunCtx;
 use crate::snapshot::capture_snapshot;
 use crate::store::{
-    new_id, now_epoch_ms, HarnessStore, InboxDelivery, SessionMessage, SessionRecord, WorkerAttempt,
+    new_id, now_epoch_ms, InboxDelivery, SessionMessage, SessionRecord, WorkerAttempt,
 };
 use crate::tools::{builtin_tool_schemas, dispatch_tool, ToolCallResult};
 
@@ -23,16 +24,14 @@ pub struct RunSessionOptions {
     pub profile: String,
     pub worker: Option<String>,
     pub smart_route: bool,
-    pub auto_approve: bool,
     pub max_steps: usize,
-    pub proxy_url: Option<String>,
     pub delivery: InboxDelivery,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSessionResult {
     pub session_id: String,
-    pub status: String, // "completed" | "rate_limited" | "failed" | "awaiting_approval"
+    pub status: String, // "completed" | "rate_limited" | "failed" | "cancelled" | "denied" | "awaiting_approval" | "max_steps"
     pub exit_code: u8,  // 0 success, 1 config/runtime error, 2 rate limit exhausted
     pub winner_worker: String,
     pub winner_model: String,
@@ -45,6 +44,79 @@ pub struct RunSessionResult {
     pub context_usage: ContextUsageReport,
 }
 
+fn generated_image(tr: &ToolCallResult) -> Vec<String> {
+    if tr.tool != "generate_image" || !tr.ok {
+        return vec![];
+    }
+    serde_json::from_str::<Value>(&tr.output)
+        .ok()
+        .and_then(|v| v["output_path"].as_str().map(|s| vec![s.to_string()]))
+        .unwrap_or_default()
+}
+
+/// Transcript in OpenAI wire format. Tool results are only valid right after the assistant message
+/// that requested them, so orphans (left by compaction or an interrupted turn) become plain text.
+fn to_wire(messages: &[SessionMessage]) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut open: Vec<String> = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        match m.role.as_str() {
+            "tool" => {
+                let id = m.tool_call_id.clone().unwrap_or_default();
+                if let Some(pos) = open.iter().position(|o| *o == id) {
+                    open.remove(pos);
+                    out.push(json!({ "role": "tool", "tool_call_id": id, "content": m.content }));
+                } else {
+                    out.push(json!({
+                        "role": "user",
+                        "content": format!("[tool result: {}]\n{}", m.tool_name.as_deref().unwrap_or("tool"), m.content)
+                    }));
+                }
+            }
+            "assistant" => {
+                open.clear();
+                let answered: Vec<_> = m
+                    .tool_calls
+                    .iter()
+                    .filter(|tc| {
+                        messages[i + 1..]
+                            .iter()
+                            .take_while(|n| n.role == "tool")
+                            .any(|n| n.tool_call_id.as_deref() == Some(&tc.id))
+                    })
+                    .collect();
+                if answered.is_empty() {
+                    if !m.content.trim().is_empty() {
+                        out.push(json!({ "role": "assistant", "content": m.content }));
+                    }
+                    continue;
+                }
+                open.extend(answered.iter().map(|tc| tc.id.clone()));
+                out.push(json!({
+                    "role": "assistant",
+                    "content": m.content,
+                    "tool_calls": answered.iter().map(|tc| json!({
+                        "id": tc.id, "type": "function",
+                        "function": { "name": tc.name, "arguments": tc.arguments.to_string() }
+                    })).collect::<Vec<_>>()
+                }));
+            }
+            // A system message after the first position is rejected by several providers.
+            "system" => out.push(json!({ "role": "user", "content": m.content })),
+            _ => out.push(json!({ "role": m.role, "content": m.content })),
+        }
+    }
+    out
+}
+
+async fn snapshot(workdir: &Path) -> Option<String> {
+    let dir = workdir.to_path_buf();
+    tokio::task::spawn_blocking(move || capture_snapshot(&dir).ok().map(|s| s.tree_id))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Executes a durable step-by-step agentic session (clean-room OpenCode SessionRunner design):
 /// 1. Durable inbox admission (`session_inbox`)
 /// 2. Pre-step shadow-git snapshot capture (for instant rollback)
@@ -53,12 +125,23 @@ pub struct RunSessionResult {
 /// 5. Step loop with built-in tool calling & composable Permission Policy
 /// 6. Auto-Failover with `git diff` handoff across `routing.default_chain`
 pub async fn run_session_turn(
-    store: &HarnessStore,
+    ctx: &RunCtx,
     manifest: &HarnessManifest,
     workdir: &Path,
     opts: RunSessionOptions,
 ) -> Result<RunSessionResult, String> {
-    let session_id = opts.session_id.unwrap_or_else(|| new_id("sess"));
+    let store = &ctx.store;
+    if opts.prompt.trim().is_empty() {
+        return Err("o prompt não pode ser vazio".into());
+    }
+    let session_id = opts
+        .session_id
+        .clone()
+        .or_else(|| ctx.session_id.clone())
+        .unwrap_or_else(|| new_id("sess"));
+    let mut ctx = ctx.clone();
+    ctx.session_id = Some(session_id.clone());
+    let ctx = &ctx;
     let mut session = store.load_session(&session_id).unwrap_or_else(|_| SessionRecord {
         id: session_id.clone(),
         title: opts.prompt.chars().take(64).collect(),
@@ -76,6 +159,9 @@ pub async fn run_session_turn(
         total_completion_tokens: 0,
     });
     session.status = "running".into();
+    if session.messages.is_empty() && matches!(session.title.as_str(), "" | "Nova conversa") {
+        session.title = opts.prompt.chars().take(64).collect();
+    }
     store.save_session(&session)?;
 
     // 1. Durable prompt admission into session inbox
@@ -90,17 +176,19 @@ pub async fn run_session_turn(
         id: new_id("msg"),
         role: "user".into(),
         content: opts.prompt.clone(),
-        tool_name: None,
-        tool_call_id: None,
         tokens_est: estimate_tokens(&opts.prompt),
         created_at_ms: now_epoch_ms(),
+        ..Default::default()
     });
     store.save_session(&session)?;
 
     // 2. Capture shadow-git snapshot BEFORE any tools mutate the workspace
-    let snapshot_before = capture_snapshot(workdir).ok().map(|s| s.tree_id);
+    let snapshot_before = snapshot(workdir).await;
     if let Some(ref snap) = snapshot_before {
         session.snapshots.push(snap.clone());
+        if let Some(m) = session.messages.last_mut() {
+            m.snapshot = Some(snap.clone());
+        }
         store.emit(
             "snapshot.captured",
             Some(session_id.clone()),
@@ -117,10 +205,14 @@ pub async fn run_session_turn(
         format!("{}\n{}", base_system, injected.system_appendix)
     };
 
-    let tools = builtin_tool_schemas(manifest.mcp_gateway.enable_image_tool);
+    let mut tools = builtin_tool_schemas(manifest.mcp_gateway.enable_image_tool);
+    // Read-only turns (reviews, plans) must not start agents that edit.
+    let handoffs = !ctx.read_only;
+    if handoffs {
+        let current = opts.worker.as_deref().or(handoff::lead(manifest)).unwrap_or("");
+        tools.extend(handoff::delegate_schema(manifest, current));
+    }
     let tool_schemas_chars = serde_json::to_string(&tools).map(|s| s.len()).unwrap_or(0);
-    let saved_approvals = store.load_approvals();
-    let policy = Policy::from_config(&manifest.permissions, &saved_approvals);
 
     let context_window = opts
         .worker
@@ -138,18 +230,12 @@ pub async fn run_session_turn(
     let mut status = "completed".to_string();
     let mut exit_code = 0u8;
 
-    let max_steps = opts.max_steps.clamp(1, 12);
-    let extra_env: Vec<(String, String)> = opts
-        .proxy_url
-        .as_ref()
-        .map(|px| {
-            vec![
-                ("OPENAI_BASE_URL".into(), format!("{}/v1", px.trim_end_matches('/'))),
-                ("ANTHROPIC_BASE_URL".into(), px.trim_end_matches('/').to_string()),
-                ("SWEAT_SESSION_ID".into(), session_id.clone()),
-            ]
-        })
-        .unwrap_or_else(|| vec![("SWEAT_SESSION_ID".into(), session_id.clone())]);
+    let max_steps = opts.max_steps.clamp(1, 50);
+    let mut extra_env = vec![("SWEAT_SESSION_ID".to_string(), session_id.clone())];
+    if let Some(px) = &ctx.proxy_url {
+        // Not OPENAI_BASE_URL: that would hijack the login of any CLI started from the shell tool.
+        extra_env.push(("SWEAT_PROXY_URL".into(), px.trim_end_matches('/').to_string()));
+    }
 
     for step in 0..max_steps {
         // 4. Context X-Ray & Auto-Compaction before step
@@ -170,21 +256,7 @@ pub async fn run_session_turn(
             );
         }
 
-        let wire_messages: Vec<Value> = session
-            .messages
-            .iter()
-            .map(|m| {
-                if m.role == "tool" {
-                    json!({
-                        "role": "tool",
-                        "tool_call_id": m.tool_call_id.clone().unwrap_or_else(|| "call_1".into()),
-                        "content": m.content
-                    })
-                } else {
-                    json!({ "role": m.role, "content": m.content })
-                }
-            })
-            .collect();
+        let wire_messages = to_wire(&session.messages);
 
         store.emit(
             "session.step.started",
@@ -193,16 +265,17 @@ pub async fn run_session_turn(
         );
 
         let outcome = execute_chain_with_failover(
-            store,
+            ctx,
             manifest,
             workdir,
-            Some(&session_id),
-            &full_system,
-            &wire_messages,
-            &tools,
-            opts.worker.as_deref(),
-            opts.smart_route,
-            opts.proxy_url.as_deref(),
+            &ChainRequest {
+                system_prompt: &full_system,
+                messages: &wire_messages,
+                tools: &tools,
+                explicit_worker: opts.worker.as_deref(),
+                smart_route: opts.smart_route,
+                handoffs,
+            },
         )
         .await;
 
@@ -212,18 +285,38 @@ pub async fn run_session_turn(
         session.total_completion_tokens += outcome.completion_tokens;
 
         if !outcome.succeeded {
-            status = if outcome.saw_rate_limit {
+            status = if outcome.cancelled {
+                exit_code = 1;
+                "cancelled".into()
+            } else if outcome.denied {
+                exit_code = 1;
+                "denied".into()
+            } else if outcome.saw_rate_limit {
                 exit_code = 2;
                 "rate_limited".into()
             } else {
                 exit_code = 1;
                 "failed".into()
             };
-            final_output = if outcome.output.is_empty() {
-                outcome.last_error.clone()
+            final_output = if outcome.cancelled {
+                format!("{}\n\n*(interrompido por você)*", outcome.output.trim())
+                    .trim()
+                    .to_string()
+            } else if outcome.output.is_empty() {
+                format!("**Falha na execução:** {}", outcome.last_error)
             } else {
-                format!("{}\n\n[Error]: {}", outcome.output, outcome.last_error)
+                format!("{}\n\n**Falha na execução:** {}", outcome.output, outcome.last_error)
             };
+            // Kept in the transcript so the user still sees what happened after a reload.
+            session.messages.push(SessionMessage {
+                id: new_id("msg"),
+                role: "assistant".into(),
+                content: final_output.clone(),
+                tokens_est: estimate_tokens(&final_output),
+                created_at_ms: now_epoch_ms(),
+                worker: outcome.attempts.last().map(|a| a.worker_id.clone()),
+                ..Default::default()
+            });
             break;
         }
 
@@ -235,10 +328,11 @@ pub async fn run_session_turn(
             id: new_id("msg"),
             role: "assistant".into(),
             content: outcome.output.clone(),
-            tool_name: None,
-            tool_call_id: None,
             tokens_est: estimate_tokens(&outcome.output),
             created_at_ms: now_epoch_ms(),
+            tool_calls: outcome.tool_calls.clone(),
+            worker: Some(outcome.winner_worker.clone()),
+            ..Default::default()
         });
 
         // If no tool calls were requested, this turn is complete
@@ -252,14 +346,12 @@ pub async fn run_session_turn(
         let mut paused_for_approval = false;
         for tc in &outcome.tool_calls {
             let tr = dispatch_tool(
-                store,
+                ctx,
                 manifest,
-                &policy,
                 workdir,
-                Some(&session_id),
+                &tc.id,
                 &tc.name,
                 &tc.arguments,
-                opts.auto_approve,
                 &extra_env,
             )
             .await;
@@ -272,6 +364,8 @@ pub async fn run_session_turn(
                 tool_call_id: Some(tc.id.clone()),
                 tokens_est: estimate_tokens(&tr.output),
                 created_at_ms: now_epoch_ms(),
+                images: generated_image(&tr),
+                ..Default::default()
             });
 
             if tr.needs_approval {
@@ -280,15 +374,63 @@ pub async fn run_session_turn(
             all_tool_results.push(tr);
         }
 
+        let finished = outcome.tool_calls.iter().all(|tc| tc.arguments["finish"] == true)
+            && all_tool_results.iter().rev().take(outcome.tool_calls.len()).all(|r| r.ok);
+        if finished {
+            // The handed-over result is the answer; calling the first agent again would only spend
+            // quota to repeat it.
+            let results = &all_tool_results[all_tool_results.len() - outcome.tool_calls.len()..];
+            for (tc, tr) in outcome.tool_calls.iter().zip(results) {
+                let text = match generated_image(tr).first() {
+                    Some(path) => format!("Imagem salva em {}", path),
+                    None => tr.output.clone(),
+                };
+                final_output = format!("{}\n\n{}", final_output, text).trim().to_string();
+                if tc.name == "delegate" {
+                    session.messages.push(SessionMessage {
+                        id: new_id("msg"),
+                        role: "assistant".into(),
+                        tokens_est: estimate_tokens(&text),
+                        content: text,
+                        created_at_ms: now_epoch_ms(),
+                        worker: handoff::worker_for(manifest, tc.arguments["to"].as_str().unwrap_or("")),
+                        ..Default::default()
+                    });
+                }
+            }
+            break;
+        }
+
         store.save_session(&session)?;
         if paused_for_approval {
             status = "awaiting_approval".into();
             exit_code = 1;
             break;
         }
+        if ctx.cancel.is_cancelled() {
+            status = "cancelled".into();
+            exit_code = 1;
+            break;
+        }
+        if step + 1 == max_steps {
+            status = "max_steps".into();
+            exit_code = 1;
+            let note = format!(
+                "Limite de {} passos atingido. Envie \"continue\" para seguir de onde parou.",
+                max_steps
+            );
+            session.messages.push(SessionMessage {
+                id: new_id("msg"),
+                role: "assistant".into(),
+                tokens_est: estimate_tokens(&note),
+                content: note,
+                created_at_ms: now_epoch_ms(),
+                ..Default::default()
+            });
+        }
     }
 
-    let snapshot_after = capture_snapshot(workdir).ok().map(|s| s.tree_id);
+    let snapshot_after = snapshot(workdir).await;
     if let Some(ref snap) = snapshot_after {
         if snapshot_before.as_deref() != Some(snap.as_str()) {
             session.snapshots.push(snap.clone());
@@ -334,4 +476,41 @@ pub async fn run_session_turn(
         snapshot_after,
         context_usage: final_usage,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::ParsedToolCall;
+
+    fn msg(role: &str, content: &str, call: Option<&str>) -> SessionMessage {
+        SessionMessage {
+            role: role.into(),
+            content: content.into(),
+            tool_call_id: call.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn wire_transcript_pairs_tool_calls_and_demotes_orphans() {
+        let mut asst = msg("assistant", "", None);
+        for id in ["c1", "c2"] {
+            asst.tool_calls.push(ParsedToolCall {
+                id: id.into(),
+                name: "read".into(),
+                arguments: json!({"path": "a"}),
+            });
+        }
+        let wire = to_wire(&[
+            msg("tool", "órfão", Some("c0")),
+            msg("user", "oi", None),
+            asst,
+            msg("tool", "conteúdo", Some("c1")),
+            msg("user", "segue", None),
+        ]);
+        assert_eq!(wire[0]["role"], "user");
+        assert_eq!(wire[2]["tool_calls"].as_array().unwrap().len(), 1, "c2 was never answered");
+        assert_eq!(wire[3]["role"], "tool");
+    }
 }

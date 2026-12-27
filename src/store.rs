@@ -51,7 +51,7 @@ pub struct InboxItem {
     pub delivered: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionMessage {
     pub id: String,
     pub role: String, // "system" | "user" | "assistant" | "tool"
@@ -60,6 +60,17 @@ pub struct SessionMessage {
     pub tool_name: Option<String>,
     #[serde(default)]
     pub tool_call_id: Option<String>,
+    /// Tool calls requested by an assistant message; APIs reject tool results without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<crate::providers::ParsedToolCall>,
+    /// Worker that produced an assistant message, and the failover path taken to reach it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    /// Workspace snapshot taken before a user message was processed; "undo" goes back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
     #[serde(default)]
     pub tokens_est: u64,
     pub created_at_ms: u64,
@@ -171,7 +182,7 @@ impl HarnessStore {
             .map_err(|e| format!("failed to create snapshots dir: {}", e))?;
         fs::create_dir_all(root.join("tool-outputs"))
             .map_err(|e| format!("failed to create tool-outputs dir: {}", e))?;
-        let (events_tx, _) = broadcast::channel(512);
+        let (events_tx, _) = broadcast::channel(8192);
         Ok(Self { root, events_tx })
     }
 
@@ -197,6 +208,11 @@ impl HarnessStore {
     // ---- Sessions & Durable Inbox ----
 
     fn session_path(&self, id: &str) -> PathBuf {
+        // Ids arrive from HTTP clients; anything but a plain file name must not reach the disk.
+        let id: String = id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .collect();
         self.root.join("sessions").join(format!("{}.json", id))
     }
 
@@ -243,6 +259,16 @@ impl HarnessStore {
         out.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
         out.truncate(limit);
         out
+    }
+
+    /// A crash or forced quit leaves sessions marked as running; nothing can be running at startup.
+    pub fn recover_interrupted(&self) {
+        for mut s in self.list_sessions(usize::MAX) {
+            if s.status == "running" {
+                s.status = "interrupted".into();
+                let _ = self.save_session(&s);
+            }
+        }
     }
 
     /// Idempotent durable prompt admission (OpenCode SessionInbox semantics):
@@ -338,6 +364,13 @@ impl HarnessStore {
             .map_err(|e| format!("write approvals error: {}", e))
     }
 
+    pub fn remove_approval(&self, action: &str, resource: &str) -> Result<(), String> {
+        let mut all = self.load_approvals();
+        all.retain(|a| !(a.action == action && a.resource == resource));
+        let body = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
+        crate::proc::atomic_write(&self.approvals_path(), body.as_bytes())
+    }
+
     // ---- Telemetry Log (JSONL) ----
 
     fn telemetry_path(&self) -> PathBuf {
@@ -400,6 +433,9 @@ impl HarnessStore {
         let mut items: Vec<GeneratedImageRecord> = raw
             .lines()
             .filter_map(|l| serde_json::from_str::<GeneratedImageRecord>(l).ok())
+            // A deleted project takes its pictures with it; a record without a file would only
+            // render as a broken image and a 404 in the gallery.
+            .filter(|i| Path::new(&i.output_path).is_file())
             .collect();
         items.reverse();
         items.truncate(limit);
@@ -449,6 +485,29 @@ mod tests {
         );
         assert!(conflict.is_err());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn list_images_hides_records_whose_file_is_gone() {
+        let tmp = std::env::temp_dir().join(new_id("sweat_store_images_test"));
+        let store = HarnessStore::open(tmp.clone()).unwrap();
+        let keep = tmp.join("keep.png");
+        fs::write(&keep, b"png").unwrap();
+        let record = |id: &str, path: &Path| GeneratedImageRecord {
+            id: id.into(),
+            ts_ms: 0,
+            provider: "test".into(),
+            model: "test".into(),
+            prompt: "p".into(),
+            aspect_ratio: "1:1".into(),
+            output_path: path.to_string_lossy().into(),
+            bytes: 3,
+        };
+        store.record_image(record("img_keep", &keep));
+        store.record_image(record("img_gone", &tmp.join("deleted.png")));
+        let listed: Vec<String> = store.list_images(10).into_iter().map(|r| r.id).collect();
+        assert_eq!(listed, vec!["img_keep".to_string()]);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

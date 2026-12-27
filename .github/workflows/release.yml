@@ -79,6 +79,15 @@ jobs:
             .
             src-tauri
 
+      - name: Check that the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          grep -q "^version = \"$V\"" Cargo.toml
+          grep -q "^version = \"$V\"" src-tauri/Cargo.toml
+          grep -q "\"version\": \"$V\"" src-tauri/tauri.conf.json
+
       - name: Run Sweat Harness unit tests
         run: cargo test
 

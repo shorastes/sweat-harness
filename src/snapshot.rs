@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::config::{harness_data_dir, user_home_dir};
+use crate::proc::{std_command, truncate_utf8};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotInfo {
@@ -56,7 +56,7 @@ fn shadow_git_dir_for(workdir: &Path) -> PathBuf {
 }
 
 fn run_shadow_git(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = std_command("git")
         .arg(format!("--git-dir={}", git_dir.display()))
         .arg(format!("--work-tree={}", work_tree.display()))
         .args(args)
@@ -69,13 +69,24 @@ fn run_shadow_git(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Result<Str
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Never worth snapshotting, and Swarm worktrees would be recorded as broken submodules.
+fn write_shadow_excludes(git_dir: &Path) {
+    let info = git_dir.join("info");
+    let _ = fs::create_dir_all(&info);
+    let _ = fs::write(
+        info.join("exclude"),
+        ".sweat-tmp/\nnode_modules/\ntarget/\n.venv/\n",
+    );
+}
+
 fn ensure_shadow_repo(git_dir: &Path) -> Result<(), String> {
     if git_dir.join("HEAD").exists() {
+        write_shadow_excludes(git_dir);
         return Ok(());
     }
     fs::create_dir_all(git_dir)
         .map_err(|e| format!("failed to create shadow snapshot dir: {}", e))?;
-    let out = Command::new("git")
+    let out = std_command("git")
         .arg("init")
         .arg("--bare")
         .arg(git_dir)
@@ -87,12 +98,13 @@ fn ensure_shadow_repo(git_dir: &Path) -> Result<(), String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
+    write_shadow_excludes(git_dir);
     // Preserve exact bytes on Windows/macOS/Linux (never rewrite LF <-> CRLF during rollback)
-    let _ = Command::new("git")
+    let _ = std_command("git")
         .arg(format!("--git-dir={}", git_dir.display()))
         .args(["config", "core.autocrlf", "false"])
         .output();
-    let _ = Command::new("git")
+    let _ = std_command("git")
         .arg(format!("--git-dir={}", git_dir.display()))
         .args(["config", "core.safecrlf", "false"])
         .output();
@@ -188,23 +200,43 @@ pub fn rollback_snapshot(
     }
 }
 
-/// Captures `git diff` in `workdir` (used for Auto-Failover handoff & Swarm review).
+/// Workspace changes including new files, which plain `git diff` leaves out (used for Auto-Failover
+/// handoff, review and the diff panel).
 pub fn capture_workspace_git_diff(workdir: &Path, max_bytes: usize) -> String {
-    let out = Command::new("git")
-        .current_dir(workdir)
-        .args(["diff", "--no-color"])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            let mut text = String::from_utf8_lossy(&o.stdout).to_string();
+    let git = |args: &[&str]| {
+        std_command("git")
+            .current_dir(workdir)
+            .args(["-c", "core.quotepath=false"])
+            .args(args)
+            .output()
+            .ok()
+            .map(|o| (o.status, String::from_utf8_lossy(&o.stdout).to_string()))
+    };
+    // Falls back to the index in a repository without commits.
+    let mut text = match git(&["diff", "--no-color", "HEAD"]) {
+        Some((s, t)) if s.success() => t,
+        _ => match git(&["diff", "--no-color"]) {
+            Some((s, t)) if s.success() => t,
+            _ => return String::new(),
+        },
+    };
+    if let Some((_, files)) = git(&["ls-files", "--others", "--exclude-standard"]) {
+        for f in files.lines().take(60) {
             if text.len() > max_bytes {
-                text.truncate(max_bytes);
-                text.push_str("\n... [diff truncated]");
+                break;
             }
-            text
+            let small = fs::metadata(workdir.join(f)).is_ok_and(|m| m.len() < 256 * 1024);
+            if small {
+                if let Some((_, d)) = git(&["diff", "--no-color", "--no-index", "--", "/dev/null", f]) {
+                    text.push_str(&d);
+                }
+            }
         }
-        _ => String::new(),
     }
+    if truncate_utf8(&mut text, max_bytes) {
+        text.push_str("\n... [diff truncated]");
+    }
+    text
 }
 
 #[cfg(test)]
@@ -214,6 +246,7 @@ mod tests {
 
     #[test]
     fn shadow_snapshot_capture_diff_and_rollback() {
+        let _home = crate::config::test_home();
         let dir = std::env::temp_dir().join(new_id("sweat_snap_test"));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("hello.txt");
@@ -239,7 +272,19 @@ mod tests {
     }
 
     #[test]
+    fn workspace_diff_includes_untracked_files() {
+        let dir = std::env::temp_dir().join(new_id("sweat_diff_test"));
+        fs::create_dir_all(&dir).unwrap();
+        std_command("git").current_dir(&dir).args(["init", "-q"]).output().unwrap();
+        fs::write(dir.join("novo.txt"), "conteúdo\n").unwrap();
+        let diff = capture_workspace_git_diff(&dir, 4096);
+        assert!(diff.contains("+conteúdo"), "{diff}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn refuses_home_directory_snapshot() {
+        let _home = crate::config::test_home();
         let home = user_home_dir();
         assert!(check_snapshot_safe(&home).is_err());
     }

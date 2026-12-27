@@ -1,58 +1,124 @@
+//! Local HTTP server: Studio UI, configuration API, live events and the `/v1` model proxy.
+
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::RwLock;
+use tokio::sync::{broadcast, RwLock};
+use tokio::task::JoinHandle;
 
+use crate::cli_bridge::{preset, PRESETS};
+use crate::cli_detect::{detect_all, known_ids, worker_for};
 use crate::config::{
-    expand_tilde, load_manifest, save_manifest, HarnessManifest, RouterConfig, WorkerConfig,
+    default_image_workers, edit_manifest, ensure_ollama_router, expand_tilde, global_manifest_path,
+    load_manifest, manifest_defines, replace_worker_refs, resolve_manifest_path, scrub_backup,
+    HarnessManifest, ImageWorkerConfig, PermissionConfig, RouterConfig, WorkerConfig,
 };
-use crate::context::{compact_messages, DEFAULT_CONTEXT_WINDOW};
-use crate::forge::{export_registry_entry, forge_profile, list_all_profiles, ForgeRequest};
-use crate::image_bridge::{generate_image_from_manifest, ImageGenerateRequest};
-use crate::providers::probe_router;
-use crate::proxy::{handle_anthropic_messages, handle_openai_chat_completions};
+use crate::context::{compact_messages, estimate_tokens, DEFAULT_CONTEXT_WINDOW};
+use crate::forge::{
+    custom_profile_path, delete_profile, export_registry_entry, forge_profile, generate_draft,
+    list_all_profiles, registry_items, search_registry, ForgeRequest,
+};
+use crate::image_bridge::{
+    generate_image_from_manifest, mcp_configure, mcp_targets, sniff_image, ImageGenerateRequest,
+};
+use crate::proc::{atomic_write, std_command, tokio_command};
+use crate::providers::{execute_chain_with_failover, probe_router, ChainRequest};
+use crate::proxy::{handle_anthropic_messages, handle_openai_chat_completions, ProxyResponse};
+use crate::run_ctx::{Approver, Decision, RunCtx, RunManager};
+use crate::secrets;
 use crate::session::{run_session_turn, RunSessionOptions};
 use crate::snapshot::{capture_snapshot, capture_workspace_git_diff, rollback_snapshot};
 use crate::store::{
-    new_id, now_epoch_ms, HarnessStore, InboxDelivery, SessionRecord, TelemetryEntry,
+    new_id, now_epoch_ms, HarnessEvent, HarnessStore, InboxDelivery, SessionMessage, SessionRecord,
+    TelemetryEntry,
 };
-use crate::swarm::{run_universal_swarm, SwarmSubtask};
+use crate::swarm::{discard_swarm, list_runs, merge_swarm, run_universal_swarm, save_run, SwarmSubtask};
 use crate::tools::shell::run_shell_command;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_MAX_STEPS: u64 = 25;
+const JSON: &str = "application/json";
 
 #[derive(Clone)]
 pub struct ServerState {
-    pub store: HarnessStore,
-    pub manifest: Arc<RwLock<HarnessManifest>>,
-    pub manifest_path: Arc<RwLock<PathBuf>>,
-    pub workdir: Arc<RwLock<PathBuf>>,
+    store: HarnessStore,
+    manager: RunManager,
+    manifest: Arc<RwLock<HarnessManifest>>,
+    manifest_path: Arc<RwLock<PathBuf>>,
+    /// `--manifest` given at startup: wins over whatever the workspace contains.
+    explicit_manifest: Option<PathBuf>,
+    workdir: Arc<RwLock<PathBuf>>,
+    ui_dir: PathBuf,
+    bind_url: String,
+    loopback: bool,
+}
+
+struct Reply {
+    status: u16,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+type Failure = (u16, String);
+type Outcome = Result<Value, Failure>;
+
+fn bad(e: impl ToString) -> Failure {
+    (400, e.to_string())
+}
+
+impl Reply {
+    fn json(status: u16, v: &Value) -> Self {
+        Self {
+            status,
+            content_type: JSON.into(),
+            body: v.to_string().into_bytes(),
+        }
+    }
+}
+
+pub struct ServerOptions {
+    pub explicit_manifest: Option<PathBuf>,
+    pub workdir: PathBuf,
+    /// Reopen the last project instead of `workdir` (desktop app).
+    pub restore_workdir: bool,
     pub ui_dir: PathBuf,
-    pub bind_url: String,
+    pub host: String,
+    pub port: u16,
 }
 
 pub async fn start_http_server(
     store: HarnessStore,
-    manifest: HarnessManifest,
-    manifest_path: PathBuf,
-    workdir: PathBuf,
-    ui_dir: PathBuf,
-    host: &str,
-    port: u16,
+    manager: RunManager,
+    opts: ServerOptions,
 ) -> Result<(), String> {
-    let addr = format!("{}:{}", host, port);
+    let mut workdir = clean_dir(&opts.workdir);
+    if opts.restore_workdir {
+        if let Some(last) = load_recents(&store).into_iter().map(PathBuf::from).find(|p| p.is_dir()) {
+            workdir = last;
+        }
+    }
+    let manifest_path = resolve_manifest_path(opts.explicit_manifest.as_deref(), &workdir);
+    let manifest = load_manifest(&manifest_path)?;
+
+    let addr = format!("{}:{}", opts.host, opts.port);
     let listener = TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("failed to bind {}: {}", addr, e))?;
-    let actual = listener
-        .local_addr()
-        .map_err(|e| format!("local_addr error: {}", e))?;
-    let bind_url = format!("http://{}:{}", host, actual.port());
+    let local = listener.local_addr().map_err(|e| format!("local_addr error: {}", e))?;
+    let bind_url = format!("http://{}:{}", opts.host, local.port());
 
-    eprintln!("Sweat Harness Workspace & Proxy listening on {}", bind_url);
+    // Only after the bind: a second instance must not touch the sessions of the first.
+    store.recover_interrupted();
+
+    eprintln!("Sweat Harness {} listening on {}", VERSION, bind_url);
     eprintln!("  Workspace UI : {}/", bind_url);
     eprintln!("  OpenAI Proxy : {}/v1/chat/completions", bind_url);
     eprintln!("  Claude Proxy : {}/v1/messages", bind_url);
@@ -60,18 +126,26 @@ pub async fn start_http_server(
 
     let state = ServerState {
         store,
+        manager,
         manifest: Arc::new(RwLock::new(manifest)),
         manifest_path: Arc::new(RwLock::new(manifest_path)),
+        explicit_manifest: opts.explicit_manifest,
         workdir: Arc::new(RwLock::new(workdir)),
-        ui_dir,
+        ui_dir: opts.ui_dir,
         bind_url,
+        loopback: local.ip().is_loopback(),
     };
 
     loop {
-        let (stream, _) = listener
-            .accept()
-            .await
-            .map_err(|e| format!("accept error: {}", e))?;
+        // Transient accept errors (aborted handshakes, fd pressure) must not take the app down.
+        let stream = match listener.accept().await {
+            Ok((s, _)) => s,
+            Err(e) => {
+                eprintln!("accept error: {}", e);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let st = state.clone();
         tokio::spawn(async move {
             let _ = handle_connection(stream, st).await;
@@ -79,672 +153,1594 @@ pub async fn start_http_server(
     }
 }
 
-async fn handle_connection(mut stream: TcpStream, state: ServerState) -> Result<(), String> {
+// ---- Connection handling ----
+
+struct Request {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Failure> {
     let mut buf = Vec::with_capacity(8192);
-    let mut chunk = [0u8; 4096];
-    let header_end;
-    loop {
-        let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
+    let mut chunk = [0u8; 16_384];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await.map_err(bad)?;
         if n == 0 {
-            return Ok(());
+            return Ok(None);
         }
+        let from = buf.len().saturating_sub(3);
         buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
-            header_end = pos + 4;
-            break;
+        if let Some(pos) = buf[from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break from + pos + 4;
         }
         if buf.len() > 65_536 {
-            write_http(&mut stream, 431, "application/json", b"{\"error\":\"headers too large\"}")
-                .await?;
-            return Ok(());
+            return Err((431, "headers too large".into()));
         }
-    }
-
-    let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
-    let mut lines = head_str.lines();
-    let req_line = lines.next().unwrap_or("");
-    let mut parts = req_line.split_whitespace();
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.lines();
+    let mut parts = lines.next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
-    let raw_target = parts.next().unwrap_or("/").to_string();
-
-    let mut content_length = 0usize;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
-            }
-        }
+    let target = parts.next().unwrap_or("/").to_string();
+    let headers: HashMap<String, String> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    if headers.contains_key("transfer-encoding") {
+        return Err((411, "chunked bodies are not supported; send Content-Length".into()));
     }
-
-    if content_length > 16 * 1024 * 1024 {
-        write_http(&mut stream, 413, "application/json", b"{\"error\":\"payload too large\"}")
-            .await?;
-        return Ok(());
+    let length: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if length > 16 * 1024 * 1024 {
+        return Err((413, "payload too large".into()));
     }
-
-    while buf.len() < header_end + content_length {
-        let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
+    if headers.get("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+    }
+    while buf.len() < header_end + length {
+        let n = stream.read(&mut chunk).await.map_err(bad)?;
         if n == 0 {
-            break;
+            return Err(bad("incomplete request body"));
         }
         buf.extend_from_slice(&chunk[..n]);
     }
-    let body_bytes = &buf[header_end..(header_end + content_length).min(buf.len())];
-
-    let (path, query) = match raw_target.split_once('?') {
+    let body = buf[header_end..header_end + length].to_vec();
+    let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), parse_query(q)),
-        None => (raw_target.clone(), HashMap::new()),
+        None => (target, HashMap::new()),
     };
+    Ok(Some(Request { method, path: percent_decode(&path), query, headers, body }))
+}
 
-    if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let _ = stream.write_all(resp.as_bytes()).await;
-        return Ok(());
+fn host_name(authority: &str) -> &str {
+    if authority.starts_with('[') {
+        return authority.split(']').next().unwrap_or("").trim_start_matches('[');
     }
+    authority.split(':').next().unwrap_or("")
+}
 
-    if method == "GET" && path == "/api/events" {
-        return handle_sse_stream(stream, state).await;
+fn is_loopback_name(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The API can run commands, so web pages must not reach it: `Origin` blocks cross-site requests
+/// and the `Host` check blocks DNS rebinding, where a hostile domain resolves to 127.0.0.1.
+fn is_allowed_caller(headers: &HashMap<String, String>, loopback: bool) -> bool {
+    let host = headers.get("host").map(String::as_str).unwrap_or("");
+    if loopback && !host.is_empty() && !is_loopback_name(host_name(host)) {
+        return false;
     }
+    match headers.get("origin") {
+        None => true,
+        Some(o) => {
+            let authority = o.split_once("://").map(|(_, a)| a).unwrap_or("");
+            !authority.is_empty()
+                && (authority.eq_ignore_ascii_case(host) || (loopback && is_loopback_name(host_name(authority))))
+        }
+    }
+}
 
-    let body_json: Value = serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
+async fn handle_connection(mut stream: TcpStream, state: ServerState) -> Result<(), String> {
+    let fail = |(status, msg): Failure| Reply::json(status, &json!({ "ok": false, "error": msg }));
+    let req = match tokio::time::timeout(Duration::from_secs(60), read_request(&mut stream)).await {
+        Ok(Ok(Some(r))) => r,
+        Ok(Ok(None)) | Err(_) => return Ok(()),
+        Ok(Err(e)) => return write_reply(&mut stream, fail(e), None).await,
+    };
+    if !is_allowed_caller(&req.headers, state.loopback) {
+        return write_reply(&mut stream, fail((403, "origem não permitida".into())), None).await;
+    }
+    let origin = req.headers.get("origin").cloned();
+    let origin = origin.as_deref();
+    if req.method == "OPTIONS" {
+        let reply = Reply { status: 204, content_type: JSON.into(), body: vec![] };
+        return write_reply(&mut stream, reply, origin).await;
+    }
+    if req.method == "GET" && req.path == "/api/events" {
+        return stream_events(stream, state.store.subscribe(), None, origin).await;
+    }
+    let body: Value = if req.body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => return write_reply(&mut stream, fail(bad(format!("JSON inválido: {}", e))), origin).await,
+        }
+    };
+    if req.method == "POST" && req.path == "/api/run" && body["stream"] == true {
+        // Subscribe first, otherwise the earliest events of a fast run would be lost.
+        let rx = state.store.subscribe();
+        return match start_chat(&state, &body).await {
+            Ok(run) => {
+                let id = run.run_id.clone();
+                stream_events(stream, rx, Some(id), origin).await
+            }
+            Err(e) => write_reply(&mut stream, fail(e), origin).await,
+        };
+    }
+    let reply = match route(&state, &req, &body).await {
+        Ok(r) => r,
+        Err(e) => fail(e),
+    };
+    write_reply(&mut stream, reply, origin).await
+}
 
-    match (method.as_str(), path.as_str()) {
-        // ---- Local Model Proxy (/v1) ----
-        ("GET", "/v1/models") => {
-            let manifest = state.manifest.read().await.clone();
-            let probed = state.store.load_probed_routers();
-            let mut data = Vec::new();
-            for (wid, w) in &manifest.workers {
-                data.push(json!({
-                    "id": wid,
-                    "object": "model",
-                    "owned_by": w.worker_type,
-                    "sweat_model": w.model
-                }));
-            }
-            for rec in probed.values() {
-                for m in &rec.models {
-                    data.push(json!({
-                        "id": m,
-                        "object": "model",
-                        "owned_by": rec.router_id
-                    }));
-                }
-            }
-            let payload = json!({ "object": "list", "data": data }).to_string();
-            write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-        }
-        ("POST", "/v1/chat/completions") => {
-            let manifest = state.manifest.read().await.clone();
-            let workdir = state.workdir.read().await.clone();
-            let px = handle_openai_chat_completions(&state.store, &manifest, &workdir, &body_json).await;
-            write_http(&mut stream, px.status, px.content_type, px.body.as_bytes()).await?;
-        }
-        ("POST", "/v1/messages") => {
-            let manifest = state.manifest.read().await.clone();
-            let workdir = state.workdir.read().await.clone();
-            let px = handle_anthropic_messages(&state.store, &manifest, &workdir, &body_json).await;
-            write_http(&mut stream, px.status, px.content_type, px.body.as_bytes()).await?;
-        }
+async fn write_reply(stream: &mut TcpStream, reply: Reply, origin: Option<&str>) -> Result<(), String> {
+    let reason = match reply.status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        502 => "Bad Gateway",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        reply.status,
+        reason,
+        reply.content_type,
+        reply.body.len(),
+        cors(origin),
+    );
+    stream.write_all(head.as_bytes()).await.map_err(|e| e.to_string())?;
+    stream.write_all(&reply.body).await.map_err(|e| e.to_string())
+}
 
-        // ---- Sweat Harness Workspace & Status API ----
-        ("GET", "/api/status") => {
-            let manifest = state.manifest.read().await.clone();
-            let manifest_path = state.manifest_path.read().await.clone();
-            let workdir = state.workdir.read().await.clone();
-            let project_name = workdir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("workspace")
-                .to_string();
-            let probed = state.store.load_probed_routers();
-            let sessions = state.store.list_sessions(50);
-            let telemetry = state.store.list_telemetry(40);
-            let images = state.store.list_images(20);
-            let profiles = list_all_profiles();
-            let approvals = state.store.load_approvals();
-            let payload = json!({
-                "ok": true,
-                "version": "0.2.0",
-                "program": "sweat-harness",
-                "bind_url": state.bind_url,
-                "project_name": project_name,
-                "workdir": workdir.to_string_lossy(),
-                "manifest_path": manifest_path.to_string_lossy(),
-                "manifest": manifest,
-                "probed_routers": probed,
-                "sessions_count": sessions.len(),
-                "telemetry_count": telemetry.len(),
-                "images_count": images.len(),
-                "profiles_count": profiles.len(),
-                "approvals": approvals
-            })
-            .to_string();
-            write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-        }
-
-        // ---- IDE Workspace Endpoints (Files, File Viewer, Git Diff, Integrated Terminal, Switch Workdir) ----
-        ("GET", "/api/files") => {
-            let workdir = state.workdir.read().await.clone();
-            let files = list_workspace_files(&workdir, 400);
-            let payload = json!({
-                "ok": true,
-                "workdir": workdir.to_string_lossy(),
-                "files": files
-            })
-            .to_string();
-            write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-        }
-        ("GET", "/api/file") => {
-            let workdir = state.workdir.read().await.clone();
-            let rel = query.get("path").cloned().unwrap_or_default();
-            match read_safe_workspace_file(&workdir, &rel) {
-                Ok(content) => {
-                    let payload = json!({
-                        "ok": true,
-                        "path": rel,
-                        "content": content
-                    })
-                    .to_string();
-                    write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-                }
-                Err(e) => {
-                    let payload = json!({ "ok": false, "error": e }).to_string();
-                    write_http(&mut stream, 400, "application/json", payload.as_bytes()).await?;
-                }
-            }
-        }
-        ("GET", "/api/diff") => {
-            let workdir = state.workdir.read().await.clone();
-            let diff = capture_workspace_git_diff(&workdir, 65_536);
-            let status_raw = Command::new("git")
-                .current_dir(&workdir)
-                .args(["status", "--short"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                .unwrap_or_default();
-            let branch = Command::new("git")
-                .current_dir(&workdir)
-                .args(["rev-parse", "--abbrev-ref", "HEAD"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
-            let changed: Vec<Value> = status_raw
-                .lines()
-                .filter(|l| l.len() >= 3)
-                .map(|l| {
-                    json!({
-                        "code": l[..2].trim(),
-                        "path": l[3..].trim()
-                    })
-                })
-                .collect();
-            let payload = json!({
-                "ok": true,
-                "branch": branch,
-                "changed": changed,
-                "diff": diff
-            })
-            .to_string();
-            write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-        }
-        ("POST", "/api/shell") => {
-            let workdir = state.workdir.read().await.clone();
-            let cmd = body_json["command"].as_str().unwrap_or("").trim().to_string();
-            if cmd.is_empty() {
-                write_http(&mut stream, 400, "application/json", b"{\"ok\":false,\"error\":\"command required\"}").await?;
-                return Ok(());
-            }
-            let extra_env = vec![
-                ("OPENAI_BASE_URL".into(), format!("{}/v1", state.bind_url)),
-                ("ANTHROPIC_BASE_URL".into(), state.bind_url.clone()),
-            ];
-            match run_shell_command(&state.store, &cmd, &workdir, Some(60_000), &extra_env).await {
-                Ok(out) => {
-                    state.store.record_telemetry(TelemetryEntry {
-                        id: new_id("tel"),
-                        ts_ms: now_epoch_ms(),
-                        session_id: None,
-                        category: "tool".into(),
-                        name: "terminal".into(),
-                        status: if out.exit_code == Some(0) { "ok".into() } else { "error".into() },
-                        elapsed_ms: out.wall_time_ms,
-                        tokens: 0,
-                        detail: cmd,
-                    });
-                    let payload = json!({ "ok": true, "result": out }).to_string();
-                    write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-                }
-                Err(e) => {
-                    let payload = json!({ "ok": false, "error": e }).to_string();
-                    write_http(&mut stream, 400, "application/json", payload.as_bytes()).await?;
-                }
-            }
-        }
-        ("POST", "/api/workdir") => {
-            let raw = body_json["path"].as_str().unwrap_or("").trim();
-            if raw.is_empty() {
-                write_http(&mut stream, 400, "application/json", b"{\"ok\":false,\"error\":\"path required\"}").await?;
-                return Ok(());
-            }
-            let candidate = expand_tilde(raw);
-            if !candidate.is_dir() {
-                let payload = json!({ "ok": false, "error": format!("directory not found: {}", candidate.display()) }).to_string();
-                write_http(&mut stream, 400, "application/json", payload.as_bytes()).await?;
-                return Ok(());
-            }
-            {
-                let mut wd = state.workdir.write().await;
-                *wd = candidate.clone();
-            }
-            let local_manifest = candidate.join("sweat.yaml");
-            if local_manifest.is_file() {
-                if let Ok((fresh, mp)) = load_manifest(Some(&local_manifest)) {
-                    *state.manifest.write().await = fresh;
-                    *state.manifest_path.write().await = mp;
-                }
-            }
-            let payload = json!({ "ok": true, "workdir": candidate.to_string_lossy() }).to_string();
-            write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-        }
-
-        // ---- Sessions & Threads ----
-        ("GET", "/api/sessions") => {
-            let sessions = state.store.list_sessions(80);
-            let payload = json!({ "ok": true, "sessions": sessions }).to_string();
-            write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-        }
-        ("POST", "/api/sessions/new") => {
-            let workdir = state.workdir.read().await.clone();
-            let title = body_json["title"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Nova conversa")
-                .to_string();
-            let profile = body_json["profile"]
-                .as_str()
-                .unwrap_or("default-coder")
-                .to_string();
-            let rec = SessionRecord {
-                id: new_id("sess"),
-                title,
-                workdir: workdir.to_string_lossy().to_string(),
-                profile,
-                status: "idle".into(),
-                created_at_ms: now_epoch_ms(),
-                updated_at_ms: now_epoch_ms(),
-                messages: vec![],
-                inbox: vec![],
-                attempts: vec![],
-                failover_timeline: String::new(),
-                snapshots: vec![],
-                total_prompt_tokens: 0,
-                total_completion_tokens: 0,
-            };
-            match state.store.save_session(&rec) {
-                Ok(_) => {
-                    let payload = json!({ "ok": true, "session": rec }).to_string();
-                    write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-                }
-                Err(e) => {
-                    let payload = json!({ "ok": false, "error": e }).to_string();
-                    write_http(&mut stream, 400, "application/json", payload.as_bytes()).await?;
-                }
-            }
-        }
-        ("POST", "/api/sessions/delete") => {
-            let id = body_json["session_id"].as_str().unwrap_or("");
-            match state.store.delete_session(id) {
-                Ok(_) => {
-                    write_http(&mut stream, 200, "application/json", b"{\"ok\":true}").await?;
-                }
-                Err(e) => {
-                    let payload = json!({ "ok": false, "error": e }).to_string();
-                    write_http(&mut stream, 400, "application/json", payload.as_bytes()).await?;
-                }
-            }
-        }
-        ("POST", "/api/sessions/compact") => {
-            let id = body_json["session_id"].as_str().unwrap_or("");
-            match state.store.load_session(id) {
-                Ok(mut sess) => {
-                    let before = sess.messages.len();
-                    sess.messages = compact_messages(&sess.messages, DEFAULT_CONTEXT_WINDOW / 4);
-                    sess.updated_at_ms = now_epoch_ms();
-                    let after = sess.messages.len();
-                    let _ = state.store.save_session(&sess);
-                    let payload = json!({ "ok": true, "before": before, "after": after, "session": sess }).to_string();
-                    write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-                }
-                Err(e) => {
-                    let payload = json!({ "ok": false, "error": e }).to_string();
-                    write_http(&mut stream, 404, "application/json", payload.as_bytes()).await?;
-                }
-            }
-        }
-        ("POST", "/api/run") => {
-            let manifest = state.manifest.read().await.clone();
-            let workdir = state.workdir.read().await.clone();
-            let opts = RunSessionOptions {
-                session_id: body_json["session_id"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.to_string()),
-                prompt: body_json["prompt"].as_str().unwrap_or("").to_string(),
-                profile: body_json["profile"]
-                    .as_str()
-                    .unwrap_or("default-coder")
-                    .to_string(),
-                worker: body_json["worker"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.to_string()),
-                smart_route: body_json["smart_route"].as_bool().unwrap_or(true),
-                auto_approve: body_json["auto_approve"].as_bool().unwrap_or(false),
-                max_steps: body_json["max_steps"].as_u64().unwrap_or(4) as usize,
-                proxy_url: Some(state.bind_url.clone()),
-                delivery: match body_json["delivery"].as_str() {
-                    Some("steer") => InboxDelivery::Steer,
-                    _ => InboxDelivery::Input,
-                },
-            };
-            match run_session_turn(&state.store, &manifest, &workdir, opts).await {
-                Ok(res) => {
-                    let payload = json!({ "ok": res.exit_code == 0, "result": res }).to_string();
-                    write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-                }
-                Err(e) => {
-                    let payload = json!({ "ok": false, "error": e }).to_string();
-                    write_http(&mut stream, 400, "application/json", payload.as_bytes()).await?;
-                }
-            }
-        }
-        ("POST", "/api/probe") => {
-            let manifest = state.manifest.read().await.clone();
-            let mut results = Vec::new();
-            if let Some(url) = body_json["base_url"].as_str().filter(|s| !s.trim().is_empty()) {
-                let rid = body_json["router_id"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("adhoc-router");
-                let rcfg = RouterConfig {
-                    base_url: url.to_string(),
-                    api_key_env: body_json["api_key_env"].as_str().unwrap_or("").to_string(),
-                    auto_discover_models: true,
-                    manual_models: vec![],
-                };
-                results.push(probe_router(&state.store, rid, &rcfg).await);
-            } else if let Some(rid) = body_json["router_id"].as_str().filter(|s| !s.trim().is_empty()) {
-                if let Some(rcfg) = manifest.routers.get(rid) {
-                    results.push(probe_router(&state.store, rid, rcfg).await);
-                }
-            } else {
-                for (rid, rcfg) in &manifest.routers {
-                    results.push(probe_router(&state.store, rid, rcfg).await);
-                }
-            }
-            let payload = json!({ "ok": true, "results": results }).to_string();
-            write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-        }
-        ("GET", "/api/models") => {
-            let probed = state.store.load_probed_routers();
-            let payload = json!({ "ok": true, "routers": probed }).to_string();
-            write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-        }
-        ("POST", "/api/swarm") => {
-            let manifest = state.manifest.read().await.clone();
-            let workdir = state.workdir.read().await.clone();
-            let goal = body_json["goal"].as_str().unwrap_or("").to_string();
-            let auto_merge = body_json["merge"].as_bool().unwrap_or(false);
-            let explicit: Option<Vec<SwarmSubtask>> = body_json
-                .get("subtasks")
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
-            match run_universal_swarm(
-                &state.store,
-                &manifest,
-                &workdir,
-                &goal,
-                explicit,
-                auto_merge,
-                Some(state.bind_url.clone()),
+/// Only reached by origins that already passed [`is_allowed_caller`].
+fn cors(origin: Option<&str>) -> String {
+    origin
+        .map(|o| {
+            format!(
+                "Access-Control-Allow-Origin: {}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\n",
+                o
             )
-            .await
-            {
-                Ok(res) => {
-                    let payload = json!({ "ok": true, "swarm": res }).to_string();
-                    write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-                }
-                Err(e) => {
-                    let payload = json!({ "ok": false, "error": e }).to_string();
-                    write_http(&mut stream, 400, "application/json", payload.as_bytes()).await?;
-                }
-            }
-        }
-        ("GET", "/api/profiles") => {
-            let profiles = list_all_profiles();
-            let payload = json!({ "ok": true, "profiles": profiles }).to_string();
-            write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-        }
-        ("POST", "/api/forge") => {
-            let req = ForgeRequest {
-                id: body_json["id"].as_str().unwrap_or("").to_string(),
-                area: body_json["area"].as_str().unwrap_or("General").to_string(),
-                goal: body_json["goal"].as_str().unwrap_or("").to_string(),
-                recommended_skills: body_json["recommended_skills"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-                    .unwrap_or_default(),
-                recommended_mcps: body_json["recommended_mcps"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-                    .unwrap_or_default(),
-            };
-            let custom_body = body_json["system_prompt"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.to_string());
-            match forge_profile(&req, custom_body) {
-                Ok(profile) => {
-                    let registry_entry = export_registry_entry(&profile, "shorastes/sweat-registry");
-                    let payload = json!({
-                        "ok": true,
-                        "profile": profile,
-                        "registry_entry": registry_entry
-                    })
-                    .to_string();
-                    write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-                }
-                Err(e) => {
-                    let payload = json!({ "ok": false, "error": e }).to_string();
-                    write_http(&mut stream, 400, "application/json", payload.as_bytes()).await?;
-                }
-            }
-        }
-        ("GET", "/api/images") => {
-            let images = state.store.list_images(50);
-            let payload = json!({ "ok": true, "images": images }).to_string();
-            write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-        }
-        ("POST", "/api/image") => {
-            let manifest = state.manifest.read().await.clone();
-            let workdir = state.workdir.read().await.clone();
-            let req = ImageGenerateRequest {
-                prompt: body_json["prompt"].as_str().unwrap_or("").to_string(),
-                aspect_ratio: body_json["aspect_ratio"].as_str().unwrap_or("1:1").to_string(),
-                output_path: body_json["output_path"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.to_string()),
-                worker: body_json["worker"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.to_string()),
-            };
-            match generate_image_from_manifest(&state.store, &manifest, &workdir, &req).await {
-                Ok(rec) => {
-                    let payload = json!({ "ok": true, "image": rec }).to_string();
-                    write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-                }
-                Err(e) => {
-                    let payload = json!({ "ok": false, "error": e }).to_string();
-                    write_http(&mut stream, 400, "application/json", payload.as_bytes()).await?;
-                }
-            }
-        }
-        ("GET", "/api/image-file") => {
-            let req_path = query.get("path").cloned().unwrap_or_default();
-            let candidate = PathBuf::from(&req_path);
-            let allowed = state
-                .store
-                .list_images(200)
-                .into_iter()
-                .any(|img| img.output_path == req_path);
-            if allowed && candidate.exists() {
-                if let Ok(bytes) = fs::read(&candidate) {
-                    let ct = if req_path.ends_with(".jpg") || req_path.ends_with(".jpeg") {
-                        "image/jpeg"
-                    } else if req_path.ends_with(".webp") {
-                        "image/webp"
-                    } else {
-                        "image/png"
-                    };
-                    write_http(&mut stream, 200, ct, &bytes).await?;
+        })
+        .unwrap_or_default()
+}
+
+/// Server-sent events: the global feed, or a single run (which ends with `run.completed`).
+async fn stream_events(
+    mut stream: TcpStream,
+    mut rx: broadcast::Receiver<HarnessEvent>,
+    run_id: Option<String>,
+    origin: Option<&str>,
+) -> Result<(), String> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n{}\r\nevent: connected\ndata: {}\n\n",
+        cors(origin),
+        json!({ "program": "sweat-harness", "version": VERSION, "run_id": run_id })
+    );
+    stream.write_all(head.as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut probe = [0u8; 64];
+    loop {
+        tokio::select! {
+            res = rx.recv() => {
+                let text = match res {
+                    Ok(ev) => {
+                        if run_id.is_some() && ev.payload["run_id"].as_str() != run_id.as_deref() {
+                            continue;
+                        }
+                        let last = run_id.is_some() && ev.kind == "run.completed";
+                        let text = format!("event: {}\ndata: {}\n\n", ev.kind, serde_json::to_string(&ev).unwrap_or_default());
+                        if last {
+                            return stream.write_all(text.as_bytes()).await.map_err(|e| e.to_string());
+                        }
+                        text
+                    }
+                    // The client missed events and must reload its state.
+                    Err(broadcast::error::RecvError::Lagged(n)) => format!("event: resync\ndata: {{\"missed\":{}}}\n\n", n),
+                    Err(_) => return Ok(()),
+                };
+                if stream.write_all(text.as_bytes()).await.is_err() {
                     return Ok(());
                 }
             }
-            write_http(&mut stream, 404, "application/json", b"{\"error\":\"image not found\"}").await?;
-        }
-        ("GET", "/api/telemetry") => {
-            let items = state.store.list_telemetry(100);
-            let payload = json!({ "ok": true, "telemetry": items }).to_string();
-            write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-        }
-        ("POST", "/api/snapshot") => {
-            let workdir = state.workdir.read().await.clone();
-            match capture_snapshot(&workdir) {
-                Ok(info) => {
-                    let payload = json!({ "ok": true, "snapshot": info }).to_string();
-                    write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
+            // Notices a closed tab right away instead of at the next event.
+            n = stream.read(&mut probe) => {
+                if matches!(n, Ok(0) | Err(_)) {
+                    return Ok(());
                 }
-                Err(e) => {
-                    let payload = json!({ "ok": false, "error": e }).to_string();
-                    write_http(&mut stream, 400, "application/json", payload.as_bytes()).await?;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(20)) => {
+                if stream.write_all(b": keepalive\n\n").await.is_err() {
+                    return Ok(());
                 }
             }
         }
-        ("POST", "/api/rollback") => {
-            let workdir = state.workdir.read().await.clone();
-            let tree_id = body_json["tree_id"].as_str().unwrap_or("");
-            let paths: Vec<String> = body_json["paths"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-                .unwrap_or_default();
-            match rollback_snapshot(&workdir, tree_id, &paths) {
-                Ok(restored) => {
-                    let payload = json!({ "ok": true, "restored": restored }).to_string();
-                    write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-                }
-                Err(e) => {
-                    let payload = json!({ "ok": false, "error": e }).to_string();
-                    write_http(&mut stream, 400, "application/json", payload.as_bytes()).await?;
-                }
-            }
-        }
-        ("POST", "/api/approvals") => {
-            let action = body_json["action"].as_str().unwrap_or("");
-            let resource = body_json["resource"].as_str().unwrap_or("*");
-            let effect = body_json["effect"].as_str().unwrap_or("allow");
-            match state.store.add_approval(action, resource, effect) {
-                Ok(_) => {
-                    write_http(&mut stream, 200, "application/json", b"{\"ok\":true}").await?;
-                }
-                Err(e) => {
-                    let payload = json!({ "ok": false, "error": e }).to_string();
-                    write_http(&mut stream, 400, "application/json", payload.as_bytes()).await?;
-                }
-            }
-        }
-        ("POST", "/api/config/router") => {
-            let id = body_json["id"].as_str().unwrap_or("").trim().to_string();
-            let base_url = body_json["base_url"].as_str().unwrap_or("").trim().to_string();
-            if id.is_empty() || base_url.is_empty() {
-                write_http(&mut stream, 400, "application/json", b"{\"ok\":false,\"error\":\"id and base_url required\"}").await?;
-                return Ok(());
-            }
-            let rcfg = RouterConfig {
-                base_url,
-                api_key_env: body_json["api_key_env"].as_str().unwrap_or("").trim().to_string(),
-                auto_discover_models: body_json["auto_discover_models"].as_bool().unwrap_or(true),
-                manual_models: body_json["manual_models"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-                    .unwrap_or_default(),
-            };
-            {
-                let mut m = state.manifest.write().await;
-                let mp = state.manifest_path.read().await.clone();
-                m.routers.insert(id.clone(), rcfg.clone());
-                let _ = save_manifest(&m, &mp);
-            }
-            let probe = probe_router(&state.store, &id, &rcfg).await;
-            let payload = json!({ "ok": true, "router_id": id, "probe": probe }).to_string();
-            write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-        }
-        ("POST", "/api/config/worker") => {
-            let id = body_json["id"].as_str().unwrap_or("").trim().to_string();
-            if id.is_empty() {
-                write_http(&mut stream, 400, "application/json", b"{\"ok\":false,\"error\":\"worker id required\"}").await?;
-                return Ok(());
-            }
-            let wcfg = WorkerConfig {
-                worker_type: body_json["type"].as_str().unwrap_or("api").to_string(),
-                router: body_json["router"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()),
-                base_url: body_json["base_url"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()),
-                api_key_env: body_json["api_key_env"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()),
-                model: body_json["model"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()),
-                protocol: body_json["protocol"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()),
-                command: body_json["command"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()),
-                args: body_json["args"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-                    .unwrap_or_default(),
-                role: body_json["role"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()),
-                context_window: body_json["context_window"].as_u64(),
-                enabled: body_json["enabled"].as_bool().unwrap_or(true),
-            };
-            {
-                let mut m = state.manifest.write().await;
-                let mp = state.manifest_path.read().await.clone();
-                m.workers.insert(id.clone(), wcfg);
-                if !m.routing.default_chain.contains(&id) {
-                    m.routing.default_chain.push(id.clone());
-                }
-                let _ = save_manifest(&m, &mp);
-            }
-            let payload = json!({ "ok": true, "worker_id": id }).to_string();
-            write_http(&mut stream, 200, "application/json", payload.as_bytes()).await?;
-        }
-        ("POST", "/api/config/reload") => {
-            let mp = state.manifest_path.read().await.clone();
-            if let Ok((fresh, _)) = load_manifest(Some(&mp)) {
-                *state.manifest.write().await = fresh;
-            }
-            write_http(&mut stream, 200, "application/json", b"{\"ok\":true}").await?;
-        }
+    }
+}
 
-        ("GET", p) => {
-            serve_static(&mut stream, &state.ui_dir, p).await?;
-        }
-        _ => {
-            write_http(&mut stream, 404, "application/json", b"{\"error\":\"not found\"}").await?;
+// ---- Request helpers ----
+
+fn text<'a>(body: &'a Value, key: &str) -> &'a str {
+    body[key].as_str().unwrap_or("").trim()
+}
+
+fn opt_text(body: &Value, key: &str) -> Option<String> {
+    Some(text(body, key)).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn required(body: &Value, key: &str) -> Result<String, Failure> {
+    opt_text(body, key).ok_or_else(|| bad(format!("campo obrigatório: {}", key)))
+}
+
+fn string_list(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+/// `C:\dir\.` and `\\?\C:\dir` confuse several CLIs, so the workspace path is kept plain.
+fn clean_dir(path: &Path) -> PathBuf {
+    let full = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = full.to_string_lossy();
+    match raw.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        Some(rest) => PathBuf::from(format!(r"\\{}", &rest[4..])),
+        None => full,
+    }
+}
+
+impl ServerState {
+    async fn view(&self) -> (HarnessManifest, PathBuf) {
+        (self.manifest.read().await.clone(), self.workdir.read().await.clone())
+    }
+
+    async fn reload(&self) -> Result<(), Failure> {
+        let path = self.manifest_path.read().await.clone();
+        let fresh = load_manifest(&path).map_err(bad)?;
+        *self.manifest.write().await = fresh;
+        self.store.emit("config.changed", None, json!({}));
+        Ok(())
+    }
+
+    async fn edit<T>(
+        &self,
+        path: &Path,
+        f: impl FnOnce(&mut HarnessManifest, &HarnessManifest) -> Result<T, String>,
+    ) -> Result<T, Failure> {
+        let (_, out) = edit_manifest(path, f).map_err(bad)?;
+        self.reload().await?;
+        Ok(out)
+    }
+
+    /// File that defines an item. Things inherited from the global manifest are edited there
+    /// instead of being shadowed by a copy in the project; new items go to the active manifest.
+    async fn owner_of(&self, has: impl Fn(&HarnessManifest) -> bool) -> PathBuf {
+        let current = self.manifest_path.read().await.clone();
+        let global = global_manifest_path();
+        if !manifest_defines(&current, &has) && manifest_defines(&global, &has) {
+            global
+        } else {
+            current
         }
     }
 
+    /// Active manifest plus the global one, without duplicates.
+    async fn layers(&self) -> Vec<PathBuf> {
+        let mut v = vec![self.manifest_path.read().await.clone(), global_manifest_path()];
+        v.dedup();
+        v
+    }
+
+    fn start(&self, kind: &str, body: &Value, session: Option<String>, prompt: &str) -> Result<RunCtx, Failure> {
+        let (run_id, cancel) = self
+            .manager
+            .start(kind, opt_text(body, "run_id"), session.clone(), prompt)
+            .map_err(|e| (409, e))?;
+        let mut ctx = RunCtx::detached(&self.store);
+        ctx.run_id = run_id;
+        ctx.session_id = session;
+        ctx.manager = self.manager.clone();
+        ctx.cancel = cancel;
+        ctx.approver = Approver::Ui;
+        ctx.turbo = body["auto_approve"] == true;
+        ctx.proxy_url = Some(self.bind_url.clone());
+        ctx.emit("run.started", json!({ "kind": kind, "prompt": prompt.chars().take(400).collect::<String>() }));
+        Ok(ctx)
+    }
+
+    fn scratch(&self) -> Result<PathBuf, Failure> {
+        let dir = self.store.root().join("scratch");
+        fs::create_dir_all(&dir).map_err(bad)?;
+        Ok(dir)
+    }
+}
+
+struct Started {
+    run_id: String,
+    session_id: Option<String>,
+    done: JoinHandle<Value>,
+}
+
+/// Runs `job` in the background. The run is always closed with `run.completed`, even on a panic.
+fn launch(ctx: &RunCtx, kind: &'static str, job: impl Future<Output = Result<Value, String>> + Send + 'static) -> Started {
+    let outer = ctx.clone();
+    let done = tokio::spawn(async move {
+        let mut payload = match tokio::spawn(job).await {
+            Ok(Ok(v)) => json!({ "ok": v["exit_code"].as_u64().unwrap_or(0) == 0, "result": v }),
+            Ok(Err(e)) => json!({ "ok": false, "error": e }),
+            Err(e) => json!({ "ok": false, "error": format!("falha interna: {}", e) }),
+        };
+        payload["kind"] = json!(kind);
+        outer.manager.finish(&outer.run_id);
+        outer.emit("run.completed", payload.clone());
+        payload
+    });
+    Started { run_id: ctx.run_id.clone(), session_id: ctx.session_id.clone(), done }
+}
+
+async fn respond(body: &Value, run: Started) -> Outcome {
+    if body["wait"] == true {
+        return run.done.await.map_err(|e| (500, e.to_string()));
+    }
+    Ok(json!({ "ok": true, "run_id": run.run_id, "session_id": run.session_id }))
+}
+
+async fn start_chat(state: &ServerState, body: &Value) -> Result<Started, Failure> {
+    let (manifest, workdir) = state.view().await;
+    let mut prompt = text(body, "prompt").to_string();
+    let mut worker = opt_text(body, "worker");
+    let review = body["mode"] == "review";
+    if review {
+        let diff = capture_workspace_git_diff(&workdir, 120_000);
+        if diff.trim().is_empty() {
+            return Err(bad("não há alterações no workspace para revisar"));
+        }
+        worker = worker.or_else(|| manifest.routing.reviewer_worker.clone().filter(|w| !w.is_empty()));
+        prompt = format!(
+            "Revise o diff abaixo. Aponte bugs, regressões, riscos de segurança e testes ausentes, do mais grave ao menos grave, citando arquivo e linha. Não altere arquivos.{}\n\n```diff\n{}\n```",
+            if prompt.is_empty() { String::new() } else { format!("\nFoco pedido: {}", prompt) },
+            diff
+        );
+    }
+    if prompt.is_empty() {
+        return Err(bad("o prompt não pode ser vazio"));
+    }
+    let session = opt_text(body, "session_id").unwrap_or_else(|| new_id("sess"));
+    let mut ctx = state.start("chat", body, Some(session.clone()), &prompt)?;
+    ctx.read_only = review;
+    let opts = RunSessionOptions {
+        session_id: Some(session),
+        prompt,
+        profile: opt_text(body, "profile").unwrap_or_else(|| "default-coder".into()),
+        worker,
+        smart_route: body["smart_route"].as_bool().unwrap_or(true),
+        max_steps: body["max_steps"].as_u64().unwrap_or(DEFAULT_MAX_STEPS) as usize,
+        delivery: match text(body, "delivery") {
+            "steer" => InboxDelivery::Steer,
+            _ => InboxDelivery::Input,
+        },
+    };
+    let job = {
+        let ctx = ctx.clone();
+        async move {
+            let res = run_session_turn(&ctx, &manifest, &workdir, opts).await?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+    };
+    Ok(launch(&ctx, "chat", job))
+}
+
+fn new_session(workdir: &Path, title: &str, profile: &str) -> SessionRecord {
+    SessionRecord {
+        id: new_id("sess"),
+        title: title.into(),
+        workdir: workdir.to_string_lossy().to_string(),
+        profile: profile.into(),
+        status: "idle".into(),
+        created_at_ms: now_epoch_ms(),
+        updated_at_ms: now_epoch_ms(),
+        messages: vec![],
+        inbox: vec![],
+        attempts: vec![],
+        failover_timeline: String::new(),
+        snapshots: vec![],
+        total_prompt_tokens: 0,
+        total_completion_tokens: 0,
+    }
+}
+
+// ---- Routes ----
+
+async fn route(state: &ServerState, req: &Request, body: &Value) -> Result<Reply, Failure> {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/v1/chat/completions") | ("POST", "/v1/messages") => {
+            let (manifest, workdir) = state.view().await;
+            let ProxyResponse { status, content_type, body } = if req.path == "/v1/messages" {
+                handle_anthropic_messages(&state.store, &manifest, &workdir, body).await
+            } else {
+                handle_openai_chat_completions(&state.store, &manifest, &workdir, body).await
+            };
+            return Ok(Reply { status, content_type: content_type.into(), body: body.into_bytes() });
+        }
+        ("GET", "/api/image-file") => return image_file(state, req),
+        ("GET", p) if !p.starts_with("/api/") && !p.starts_with("/v1/") => return serve_static(&state.ui_dir, p),
+        _ => {}
+    }
+    let known = match req.path.as_str() {
+        p if p.starts_with("/api/config/") || p.starts_with("/api/secrets") => config_api(state, req, body).await,
+        _ => api(state, req, body).await,
+    }?;
+    known.map(|v| Reply::json(200, &v)).ok_or((404, "not found".into()))
+}
+
+async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<Value>, Failure> {
+    let store = &state.store;
+    let q = |k: &str| req.query.get(k).cloned().unwrap_or_default();
+    let (manifest, workdir) = state.view().await;
+    let out = match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/models") => {
+            let mut data: Vec<Value> = manifest
+                .workers
+                .iter()
+                .filter(|(_, w)| w.enabled)
+                .map(|(id, w)| json!({ "id": id, "object": "model", "owned_by": w.worker_type, "sweat_model": w.model }))
+                .collect();
+            for rec in store.load_probed_routers().values().filter(|r| manifest.routers.contains_key(&r.router_id)) {
+                data.extend(rec.models.iter().map(|m| json!({ "id": m, "object": "model", "owned_by": rec.router_id })));
+            }
+            json!({ "object": "list", "data": data })
+        }
+        ("GET", "/api/status") => status(state, &manifest, &workdir).await,
+
+        // ---- Workspace ----
+        ("GET", "/api/files") => json!({
+            "ok": true, "workdir": workdir.to_string_lossy(), "files": list_workspace_files(&workdir, 2000)
+        }),
+        ("GET", "/api/file") => {
+            let content = read_safe_workspace_file(&workdir, &q("path")).map_err(bad)?;
+            json!({ "ok": true, "path": q("path"), "content": content })
+        }
+        ("GET", "/api/diff") => {
+            let git = |args: &[&str]| {
+                std_command("git")
+                    .current_dir(&workdir)
+                    .args(["-c", "core.quotepath=false"])
+                    .args(args)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                    .unwrap_or_default()
+            };
+            let changed: Vec<Value> = git(&["status", "--short"])
+                .lines()
+                .filter_map(|l| Some(json!({ "code": l.get(..2)?.trim(), "path": l.get(3..)?.trim() })))
+                .collect();
+            json!({
+                "ok": true, "branch": git(&["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+                "changed": changed, "diff": capture_workspace_git_diff(&workdir, 256 * 1024)
+            })
+        }
+        ("POST", "/api/shell") => {
+            let cmd = required(body, "command")?;
+            let ctx = state.start("shell", body, None, &cmd)?;
+            let env = vec![("SWEAT_PROXY_URL".to_string(), state.bind_url.clone())];
+            let res = run_shell_command(store, &cmd, &workdir, Some(600_000), &env, &ctx.cancel).await;
+            state.manager.finish(&ctx.run_id);
+            let out = res.map_err(bad)?;
+            store.record_telemetry(TelemetryEntry {
+                id: new_id("tel"),
+                ts_ms: now_epoch_ms(),
+                session_id: None,
+                category: "tool".into(),
+                name: "terminal".into(),
+                status: if out.exit_code == Some(0) { "ok" } else { "error" }.into(),
+                elapsed_ms: out.wall_time_ms,
+                tokens: 0,
+                detail: cmd,
+            });
+            json!({ "ok": true, "result": out })
+        }
+        ("GET", "/api/workdirs") => json!({ "ok": true, "current": workdir.to_string_lossy(), "recent": load_recents(store) }),
+        ("POST", "/api/workdir") => {
+            let raw = required(body, "path")?;
+            let dir = expand_tilde(raw.trim_matches('"'));
+            if !dir.is_absolute() || !dir.is_dir() {
+                return Err(bad(format!("pasta não encontrada: {}", dir.display())));
+            }
+            let dir = clean_dir(&dir);
+            let path = resolve_manifest_path(state.explicit_manifest.as_deref(), &dir);
+            // Loaded before switching, so an invalid sweat.yaml leaves everything as it was.
+            let fresh = load_manifest(&path).map_err(bad)?;
+            *state.manifest.write().await = fresh;
+            *state.manifest_path.write().await = path;
+            *state.workdir.write().await = dir.clone();
+            save_recent(store, &dir);
+            store.emit("workdir.changed", None, json!({ "workdir": dir.to_string_lossy() }));
+            json!({ "ok": true, "workdir": dir.to_string_lossy() })
+        }
+        ("POST", "/api/pick-folder") => json!({ "ok": true, "path": pick_folder(&workdir).await.map_err(bad)? }),
+
+        // ---- Sessions ----
+        ("GET", "/api/sessions") => {
+            let list: Vec<Value> = store
+                .list_sessions(200)
+                .iter()
+                .map(|s| json!({
+                    "id": s.id, "title": s.title, "workdir": s.workdir, "profile": s.profile, "status": s.status,
+                    "created_at_ms": s.created_at_ms, "updated_at_ms": s.updated_at_ms, "message_count": s.messages.len(),
+                    "tokens": s.total_prompt_tokens + s.total_completion_tokens
+                }))
+                .collect();
+            json!({ "ok": true, "sessions": list })
+        }
+        ("GET", "/api/session") => {
+            json!({ "ok": true, "session": store.load_session(&q("id")).map_err(|e| (404, e))? })
+        }
+        ("POST", "/api/sessions/new") => {
+            let title = opt_text(body, "title").unwrap_or_else(|| "Nova conversa".into());
+            let profile = opt_text(body, "profile").unwrap_or_else(|| "default-coder".into());
+            let rec = new_session(&workdir, &title, &profile);
+            store.save_session(&rec).map_err(bad)?;
+            json!({ "ok": true, "session": rec })
+        }
+        ("POST", "/api/sessions/rename" | "/api/sessions/compact" | "/api/sessions/delete") => {
+            let id = required(body, "session_id")?;
+            // Holding the session's run slot keeps a turn from overwriting this change.
+            let (slot, _) = state.manager.start("edit", None, Some(id.clone()), "").map_err(|e| (409, e))?;
+            let res = edit_session(store, &req.path, &id, body);
+            state.manager.finish(&slot);
+            res?
+        }
+
+        // ---- Runs ----
+        ("POST", "/api/run") => respond(body, start_chat(state, body).await?).await?,
+        ("POST", "/api/run/cancel") => {
+            let found = match (opt_text(body, "run_id"), opt_text(body, "session_id")) {
+                (Some(r), _) => state.manager.cancel(&r),
+                (None, Some(s)) => state.manager.cancel_session(&s),
+                _ => return Err(bad("informe run_id ou session_id")),
+            };
+            json!({ "ok": found, "cancelled": found })
+        }
+        ("POST", "/api/run/approve") => {
+            let decision = match text(body, "decision") {
+                "once" => Decision::AllowOnce,
+                "always" => Decision::AllowAlways,
+                "deny" => Decision::Deny,
+                _ => return Err(bad("decision deve ser once, always ou deny")),
+            };
+            state
+                .manager
+                .decide(&required(body, "approval_id")?, decision, opt_text(body, "pattern"))
+                .map_err(|e| (409, e))?;
+            json!({ "ok": true })
+        }
+        ("GET", "/api/runs") => json!({ "ok": true, "runs": state.manager.list() }),
+
+        // ---- CLIs & workers ----
+        ("GET", "/api/detect-clis") => {
+            let found = detect_all().await;
+            let missing: Vec<Value> = known_ids()
+                .into_iter()
+                .filter(|(id, _)| !found.iter().any(|f| f.id == *id))
+                .map(|(id, label)| json!({ "id": id, "label": label }))
+                .collect();
+            let clis: Vec<Value> = found
+                .iter()
+                .map(|f| {
+                    let mut v = serde_json::to_value(f).unwrap_or_default();
+                    // Matches by launcher too, so a worker the user renamed still counts as active.
+                    let worker = manifest.workers.iter().find(|(id, w)| {
+                        worker_for(&f.id).is_some_and(|(wid, _)| wid == **id)
+                            || w.preset.as_deref() == Some(&f.id)
+                    });
+                    v["worker_id"] = json!(worker.map(|(id, _)| id));
+                    v["active"] = json!(worker.is_some_and(|(_, w)| w.enabled));
+                    v["in_chain"] = json!(worker.is_some_and(|(id, _)| manifest.routing.default_chain.contains(id)));
+                    v
+                })
+                .collect();
+            json!({ "ok": true, "clis": clis, "missing": missing })
+        }
+        ("POST", "/api/detect-clis/activate") => activate_cli(state, &required(body, "id")?).await?,
+        ("GET", "/api/presets") => json!({ "ok": true, "presets": PRESETS.iter().map(|p| json!({
+            "id": p.id, "label": p.label, "command": p.command, "worker_id": p.worker_id, "role": p.role,
+            "context_window": p.context_window, "verified": p.verified, "note": p.note,
+            "supports_model": !p.model_args.is_empty(), "supports_provider": !p.provider_args.is_empty(),
+            "supports_readonly": !p.readonly_args.is_empty()
+        })).collect::<Vec<_>>() }),
+        ("POST", "/api/workers/test") => test_worker(state, manifest, body).await?,
+        ("POST", "/api/probe") => probe(state, &manifest, body).await?,
+        ("GET", "/api/models") => json!({ "ok": true, "routers": store.load_probed_routers() }),
+
+        // ---- Swarm ----
+        ("POST", "/api/swarm") => {
+            let goal = required(body, "goal")?;
+            let merge = body["merge"] == true;
+            let tasks: Option<Vec<SwarmSubtask>> = match body.get("subtasks").filter(|v| !v.is_null()) {
+                Some(v) => Some(serde_json::from_value(v.clone()).map_err(bad)?),
+                None => None,
+            };
+            let ctx = state.start("swarm", body, None, &goal)?;
+            let run = launch(&ctx, "swarm", {
+                let ctx = ctx.clone();
+                async move {
+                    let res = run_universal_swarm(&ctx, &manifest, &workdir, &goal, tasks, merge).await?;
+                    save_run(ctx.store.root(), &res)?;
+                    serde_json::to_value(res).map_err(|e| e.to_string())
+                }
+            });
+            respond(body, run).await?
+        }
+        ("GET", "/api/swarms") => json!({ "ok": true, "swarms": list_runs(store.root(), 30) }),
+        ("POST", "/api/swarm/merge" | "/api/swarm/discard") => {
+            let id = required(body, "swarm_id")?;
+            let mut run = list_runs(store.root(), usize::MAX)
+                .into_iter()
+                .find(|r| r.swarm_id == id)
+                .ok_or((404, "swarm não encontrado".to_string()))?;
+            if run.discarded {
+                return Err((409, "este swarm já foi descartado".into()));
+            }
+            let run = tokio::task::spawn_blocking({
+                let merge = req.path.ends_with("merge");
+                let only = body.get("task_id").and_then(Value::as_str).map(str::to_string);
+                move || {
+                    if merge { merge_swarm(&mut run, only.as_deref()) } else { discard_swarm(&mut run) }
+                    run
+                }
+            })
+            .await
+            .map_err(bad)?;
+            save_run(store.root(), &run).map_err(bad)?;
+            json!({ "ok": true, "swarm": run })
+        }
+
+        // ---- Instruction Forge ----
+        ("GET", "/api/profiles") => json!({ "ok": true, "profiles": list_all_profiles() }),
+        ("POST", "/api/forge/generate") => {
+            let forge = forge_request(body);
+            let mut ctx = state.start("forge", body, None, &forge.goal)?;
+            ctx.read_only = true;
+            let draft = match state.scratch() {
+                Ok(dir) => generate_draft(&ctx, &manifest, &dir, opt_text(body, "worker").as_deref(), &forge).await.map_err(bad),
+                Err(e) => Err(e),
+            };
+            state.manager.finish(&ctx.run_id);
+            json!({ "ok": true, "draft": draft? })
+        }
+        ("POST", "/api/forge") => {
+            let forge = forge_request(body);
+            if body["overwrite"] != true && custom_profile_path(&forge.id).exists() {
+                return Err((409, format!("já existe um perfil '{}'", forge.id)));
+            }
+            let profile = forge_profile(&forge, opt_text(body, "system_prompt")).map_err(bad)?;
+            json!({
+                "ok": true, "registry_entry": export_registry_entry(&profile, "shorastes/sweat-registry"), "profile": profile
+            })
+        }
+        ("DELETE", "/api/forge") => {
+            delete_profile(&q("id")).map_err(bad)?;
+            json!({ "ok": true })
+        }
+        ("GET", "/api/registry") => {
+            let items = registry_items();
+            json!({ "ok": true, "total": items.len(), "items": search_registry(&items, &q("q"), &q("kind"), 40) })
+        }
+        ("GET", "/api/hub") => json!({ "ok": true, "items": hub_items(&manifest) }),
+        ("POST", "/api/hub/toggle") => {
+            let (kind, id, enabled) = (required(body, "kind")?, required(body, "id")?, body["enabled"] == true);
+            let path = state.owner_of(|m| hub_flag(&mut m.clone(), &kind, &id).is_some()).await;
+            state
+                .edit(&path, |own, _| {
+                    *hub_flag(own, &kind, &id).ok_or("item não encontrado")? = enabled;
+                    Ok(())
+                })
+                .await?;
+            json!({ "ok": true })
+        }
+
+        // ---- Images ----
+        ("GET", "/api/images") => json!({ "ok": true, "images": store.list_images(200) }),
+        ("POST", "/api/image") => generate_image(state, &manifest, &workdir, body).await?,
+        ("GET", "/api/mcp-image") => json!({ "ok": true, "targets": mcp_targets().map_err(bad)? }),
+        ("POST", "/api/mcp-image/install") => {
+            let msg = mcp_configure(&required(body, "target")?, body["remove"] != true).await.map_err(bad)?;
+            json!({ "ok": true, "message": msg, "targets": mcp_targets().map_err(bad)? })
+        }
+
+        // ---- Telemetry, snapshots, approvals ----
+        ("GET", "/api/telemetry") => json!({ "ok": true, "telemetry": store.list_telemetry(200) }),
+        ("POST", "/api/snapshot") => {
+            let info = tokio::task::spawn_blocking(move || capture_snapshot(&workdir)).await.map_err(bad)?.map_err(bad)?;
+            json!({ "ok": true, "snapshot": info })
+        }
+        ("POST", "/api/rollback") => {
+            let (tree, paths) = (required(body, "tree_id")?, string_list(&body["paths"]));
+            let restored = tokio::task::spawn_blocking(move || rollback_snapshot(&workdir, &tree, &paths))
+                .await
+                .map_err(bad)?
+                .map_err(bad)?;
+            json!({ "ok": true, "restored": restored })
+        }
+        ("GET", "/api/approvals") => json!({ "ok": true, "approvals": store.load_approvals() }),
+        ("POST", "/api/approvals") => {
+            let effect = opt_text(body, "effect").unwrap_or_else(|| "allow".into());
+            if !matches!(effect.as_str(), "allow" | "deny") {
+                return Err(bad("effect deve ser allow ou deny"));
+            }
+            let resource = opt_text(body, "resource").unwrap_or_else(|| "*".into());
+            store.add_approval(&required(body, "action")?, &resource, &effect).map_err(bad)?;
+            json!({ "ok": true, "approvals": store.load_approvals() })
+        }
+        ("DELETE", "/api/approvals") => {
+            store.remove_approval(&q("action"), &q("resource")).map_err(bad)?;
+            json!({ "ok": true, "approvals": store.load_approvals() })
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(out))
+}
+
+async fn status(state: &ServerState, manifest: &HarnessManifest, workdir: &Path) -> Value {
+    let path = state.manifest_path.read().await.clone();
+    let mut m = serde_json::to_value(manifest).unwrap_or_default();
+    if let Some(obj) = m.as_object_mut() {
+        // Hundreds of hub items and their env values belong to /api/hub, not to a polled endpoint.
+        for k in ["skills", "instructions", "mcp_servers"] {
+            obj.remove(k);
+        }
+    }
+    let mask_key = |v: &mut Value| {
+        if let Some(k) = v["api_key_env"].as_str().filter(|k| secrets::looks_like_raw_key(k)) {
+            let masked = secrets::mask(k);
+            v["api_key_env"] = json!(masked);
+            v["raw_key"] = json!(true);
+        }
+    };
+    for section in ["routers", "workers", "image_workers"] {
+        if let Some(items) = m[section].as_object_mut() {
+            items.values_mut().filter(|v| v.is_object()).for_each(mask_key);
+        }
+    }
+    json!({
+        "ok": true,
+        "version": VERSION,
+        "program": "sweat-harness",
+        "bind_url": state.bind_url,
+        "project_name": workdir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "workspace".into()),
+        "workdir": workdir.to_string_lossy(),
+        "manifest_path": path.to_string_lossy(),
+        "manifest_scope": if path == global_manifest_path() { "global" } else { "project" },
+        "manifest": m,
+        "raw_keys": secrets::raw_key_locations(manifest),
+        "probed_routers": state.store.load_probed_routers(),
+        "hub": {
+            "skills": manifest.skills.iter().filter(|s| s.enabled).count(),
+            "instructions": manifest.instructions.iter().filter(|s| s.enabled).count(),
+            "mcp_servers": manifest.mcp_servers.iter().filter(|s| s.enabled).count()
+        },
+        "runs": state.manager.list(),
+        "vault_path": secrets::vault_path().to_string_lossy()
+    })
+}
+
+fn edit_session(store: &HarnessStore, path: &str, id: &str, body: &Value) -> Outcome {
+    if path.ends_with("delete") {
+        store.delete_session(id).map_err(bad)?;
+        return Ok(json!({ "ok": true }));
+    }
+    let mut sess = store.load_session(id).map_err(|e| (404, e))?;
+    let before = sess.messages.len();
+    if path.ends_with("rename") {
+        sess.title = required(body, "title")?.chars().take(120).collect();
+    } else {
+        sess.messages = compact_messages(&sess.messages, DEFAULT_CONTEXT_WINDOW / 4);
+        sess.updated_at_ms = now_epoch_ms();
+    }
+    store.save_session(&sess).map_err(bad)?;
+    Ok(json!({ "ok": true, "before": before, "after": sess.messages.len(), "session": sess }))
+}
+
+async fn activate_cli(state: &ServerState, cli_id: &str) -> Outcome {
+    let (id, worker) = worker_for(cli_id).ok_or_else(|| bad(format!("CLI '{}' desconhecido", cli_id)))?;
+    let path = state.owner_of(|m| m.workers.contains_key(&id)).await;
+    let ollama = cli_id == "ollama";
+    state
+        .edit(&path, |own, merged| {
+            if ollama {
+                ensure_ollama_router(own);
+            }
+            own.workers.entry(id.clone()).or_insert(worker).enabled = true;
+            append_to_chain(own, merged, &id);
+            Ok(())
+        })
+        .await?;
+    if ollama {
+        // A local worker is useless without a model, so pick the first one already downloaded.
+        let router = state.manifest.read().await.routers.get("ollama-local").cloned().unwrap_or_default();
+        let model = probe_router(&state.store, "ollama-local", &router).await.models.into_iter().next();
+        state
+            .edit(&path, |own, _| {
+                if let Some(w) = own.workers.get_mut(&id).filter(|w| w.model.is_none()) {
+                    w.model = model;
+                }
+                Ok(())
+            })
+            .await?;
+    }
+    Ok(json!({ "ok": true, "worker_id": id }))
+}
+
+/// A project that still inherits the chain gets its own copy, or it would shrink to one worker.
+fn append_to_chain(own: &mut HarnessManifest, merged: &HarnessManifest, id: &str) {
+    if own.routing.default_chain.is_empty() && !own.routing.configured {
+        own.routing.default_chain = merged.routing.default_chain.clone();
+    }
+    if !own.routing.default_chain.iter().any(|w| w == id) {
+        own.routing.default_chain.push(id.to_string());
+    }
+}
+
+/// One tiny real request in read-only mode, inside an empty folder.
+async fn test_worker(state: &ServerState, mut manifest: HarnessManifest, body: &Value) -> Outcome {
+    let id = required(body, "id")?;
+    let worker = manifest.workers.get_mut(&id).ok_or_else(|| (404, format!("worker '{}' não existe", id)))?;
+    worker.enabled = true;
+    manifest.routing.failover.max_retries = 0;
+    let scratch = state.scratch()?;
+    let mut ctx = state.start("test", body, None, &id)?;
+    ctx.read_only = true;
+    ctx.turbo = false;
+    ctx.approver = Approver::None;
+    let started = Instant::now();
+    let messages = [json!({ "role": "user", "content": opt_text(body, "prompt").unwrap_or_else(|| "Responda apenas com a palavra: OK".into()) })];
+    let request = ChainRequest {
+        system_prompt: "",
+        messages: &messages,
+        tools: &[],
+        explicit_worker: Some(&id),
+        smart_route: false,
+        handoffs: false,
+    };
+    let run = execute_chain_with_failover(&ctx, &manifest, &scratch, &request);
+    tokio::pin!(run);
+    let out = tokio::select! {
+        r = &mut run => r,
+        _ = tokio::time::sleep(Duration::from_secs(180)) => {
+            // Cancelling (rather than dropping) lets the bridge take down the whole process tree.
+            ctx.cancel.cancel();
+            let mut r = run.await;
+            r.last_error = "sem resposta em 180 s".into();
+            r
+        }
+    };
+    state.manager.finish(&ctx.run_id);
+    Ok(json!({
+        "ok": out.succeeded, "worker_id": id, "output": out.output, "error": out.last_error,
+        "rate_limited": out.saw_rate_limit, "elapsed_ms": started.elapsed().as_millis() as u64,
+        "prompt_tokens": out.prompt_tokens, "completion_tokens": out.completion_tokens
+    }))
+}
+
+async fn probe(state: &ServerState, manifest: &HarnessManifest, body: &Value) -> Outcome {
+    let id = opt_text(body, "router_id");
+    let targets: BTreeMap<String, RouterConfig> = if let Some(base_url) = opt_text(body, "base_url") {
+        let router = RouterConfig {
+            base_url,
+            api_key_env: text(body, "api_key_env").into(),
+            auto_discover_models: true,
+            ..Default::default()
+        };
+        BTreeMap::from([(id.unwrap_or_else(|| "adhoc-router".into()), router)])
+    } else if let Some(id) = id {
+        let r = manifest.routers.get(&id).ok_or_else(|| (404, format!("router '{}' não existe", id)))?;
+        BTreeMap::from([(id, r.clone())])
+    } else {
+        manifest.routers.clone()
+    };
+    let jobs: Vec<_> = targets
+        .into_iter()
+        .map(|(id, r)| {
+            let store = state.store.clone();
+            tokio::spawn(async move { probe_router(&store, &id, &r).await })
+        })
+        .collect();
+    let mut results = Vec::new();
+    for j in jobs {
+        results.push(j.await.map_err(bad)?);
+    }
+    Ok(json!({ "ok": true, "results": results }))
+}
+
+fn forge_request(body: &Value) -> ForgeRequest {
+    ForgeRequest {
+        id: text(body, "id").into(),
+        area: opt_text(body, "area").unwrap_or_else(|| "General".into()),
+        goal: text(body, "goal").into(),
+        recommended_skills: string_list(&body["recommended_skills"]),
+        recommended_mcps: string_list(&body["recommended_mcps"]),
+    }
+}
+
+fn hub_items(m: &HarnessManifest) -> Vec<Value> {
+    let refs = |kind: &'static str, list: &[crate::config::HubItemRef]| {
+        list.iter()
+            .map(|i| json!({
+                "kind": kind, "id": i.id, "enabled": i.enabled, "description": i.description,
+                "source": i.source, "tags": i.tags
+            }))
+            .collect::<Vec<_>>()
+    };
+    let mut out = refs("skill", &m.skills);
+    out.extend(refs("instruction", &m.instructions));
+    // Env values may hold tokens; only their names are useful here.
+    out.extend(m.mcp_servers.iter().map(|s| json!({
+        "kind": "mcp", "id": s.id, "enabled": s.enabled, "command": s.command, "url": s.url,
+        "env": s.env.keys().collect::<Vec<_>>()
+    })));
+    out
+}
+
+fn hub_flag<'a>(m: &'a mut HarnessManifest, kind: &str, id: &str) -> Option<&'a mut bool> {
+    match kind {
+        "skill" => m.skills.iter_mut().find(|i| i.id == id).map(|i| &mut i.enabled),
+        "instruction" => m.instructions.iter_mut().find(|i| i.id == id).map(|i| &mut i.enabled),
+        "mcp" => m.mcp_servers.iter_mut().find(|i| i.id == id).map(|i| &mut i.enabled),
+        _ => None,
+    }
+}
+
+async fn generate_image(state: &ServerState, manifest: &HarnessManifest, workdir: &Path, body: &Value) -> Outcome {
+    let image_req = ImageGenerateRequest {
+        prompt: required(body, "prompt")?,
+        aspect_ratio: opt_text(body, "aspect_ratio").unwrap_or_else(|| "1:1".into()),
+        output_path: opt_text(body, "output_path"),
+        worker: opt_text(body, "worker"),
+    };
+    // `/image` in the chat is part of the conversation; the gallery form is not.
+    let session = match (opt_text(body, "session_id"), body["chat"] == true) {
+        (Some(id), _) => Some(state.store.load_session(&id).map_err(|e| (404, e))?),
+        (None, true) => Some(new_session(workdir, &image_req.prompt.chars().take(64).collect::<String>(), "default-coder")),
+        _ => None,
+    };
+    let ctx = state.start("image", body, session.as_ref().map(|s| s.id.clone()), &image_req.prompt)?;
+    let result = generate_image_from_manifest(&ctx, manifest, workdir, &image_req).await;
+    let mut saved = Ok(());
+    let session_id = session.as_ref().map(|s| s.id.clone());
+    if let Some(mut s) = session {
+        let (content, images) = match &result {
+            Ok(rec) => (format!("Imagem gerada com {}.", if rec.model.is_empty() { &rec.provider } else { &rec.model }), vec![rec.output_path.clone()]),
+            Err(e) => (format!("**Falha ao gerar a imagem:** {}", e), vec![]),
+        };
+        for (role, content, images) in [("user", format!("/image {}", image_req.prompt), vec![]), ("assistant", content, images)] {
+            s.messages.push(SessionMessage {
+                id: new_id("msg"),
+                role: role.into(),
+                tokens_est: estimate_tokens(&content),
+                content,
+                images,
+                created_at_ms: now_epoch_ms(),
+                ..Default::default()
+            });
+        }
+        s.updated_at_ms = now_epoch_ms();
+        saved = state.store.save_session(&s);
+    }
+    state.manager.finish(&ctx.run_id);
+    ctx.emit("run.completed", json!({ "kind": "image", "ok": result.is_ok() }));
+    saved.map_err(bad)?;
+    match result {
+        Ok(rec) => Ok(json!({ "ok": true, "image": rec, "session_id": session_id })),
+        Err(e) => Ok(json!({ "ok": false, "error": e, "session_id": session_id })),
+    }
+}
+
+// ---- Configuration API ----
+
+fn valid_id(id: &str) -> Result<(), Failure> {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok {
+        Ok(())
+    } else {
+        Err(bad("identificador inválido: use letras, números, ponto, hífen ou _"))
+    }
+}
+
+/// Applies the fields present in `patch` over the current value; null or "" clears a field.
+/// Everything the form does not know about survives.
+fn overlay<T: Serialize + DeserializeOwned>(base: &T, patch: &Value, control: &[&str]) -> Result<T, Failure> {
+    let mut v = serde_json::to_value(base).map_err(bad)?;
+    let (Some(obj), Some(fields)) = (v.as_object_mut(), patch.as_object()) else {
+        return Err(bad("corpo inválido"));
+    };
+    for (k, val) in fields.iter().filter(|(k, _)| !control.contains(&k.as_str())) {
+        if val.is_null() || val.as_str().is_some_and(|s| s.trim().is_empty()) {
+            obj.remove(k);
+        } else {
+            obj.insert(k.clone(), val.as_str().map(|s| json!(s.trim())).unwrap_or_else(|| val.clone()));
+        }
+    }
+    serde_json::from_value(v).map_err(|e| bad(format!("configuração inválida: {}", e)))
+}
+
+/// `sweat.yaml` must never hold a key: one pasted in the name field goes straight to the vault.
+fn vault_raw_key(field: &str, owner: &str) -> Result<String, Failure> {
+    if !secrets::looks_like_raw_key(field) {
+        return Ok(field.trim().to_string());
+    }
+    if field.contains("...") || field.contains('•') {
+        return Err(bad("isto é uma chave mascarada; escolha o nome de uma chave do Cofre"));
+    }
+    let slug: String = owner
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .take(48)
+        .collect();
+    let base = format!("{}{}_API_KEY", if slug.starts_with(|c: char| c.is_ascii_digit()) { "K_" } else { "" }, slug);
+    let mut name = base.clone();
+    let mut n = 2;
+    while secrets::resolve(&name).is_some_and(|v| v != field.trim()) {
+        name = format!("{}_{}", base, n);
+        n += 1;
+    }
+    secrets::set(&name, field).map_err(bad)?;
+    Ok(name)
+}
+
+fn clean_url(url: &str) -> Result<(), Failure> {
+    match reqwest::Url::parse(url) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => Ok(()),
+        _ => Err(bad(format!("URL inválida: {}", url))),
+    }
+}
+
+async fn config_api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<Value>, Failure> {
+    let q = |k: &str| req.query.get(k).cloned().unwrap_or_default();
+    let manifest = state.manifest.read().await.clone();
+    let active = state.manifest_path.read().await.clone();
+    let out = match (req.method.as_str(), req.path.as_str()) {
+        // ---- Vault ----
+        ("GET", "/api/secrets") => json!({
+            "ok": true, "secrets": secrets::list(&manifest).map_err(bad)?,
+            "raw_keys": secrets::raw_key_locations(&manifest), "path": secrets::vault_path().to_string_lossy()
+        }),
+        ("POST", "/api/secrets") => {
+            secrets::set(&required(body, "name")?, text(body, "value")).map_err(bad)?;
+            state.store.emit("config.changed", None, json!({}));
+            json!({ "ok": true, "secrets": secrets::list(&manifest).map_err(bad)? })
+        }
+        ("DELETE", "/api/secrets") => {
+            let removed = secrets::remove(&q("name")).map_err(bad)?;
+            json!({ "ok": true, "removed": removed, "secrets": secrets::list(&manifest).map_err(bad)? })
+        }
+        ("POST", "/api/secrets/test") => {
+            let name = required(body, "name")?;
+            json!({ "ok": true, "result": secrets::test(&name, &manifest).await })
+        }
+        ("POST", "/api/secrets/migrate") => {
+            let mut moved = Vec::new();
+            for path in state.layers().await {
+                if !manifest_defines(&path, |m| !secrets::raw_key_locations(m).is_empty()) {
+                    continue;
+                }
+                let names = state
+                    .edit(&path, |own, _| {
+                        let mut names = Vec::new();
+                        let mut fix = |field: &mut String, owner: &str| -> Result<(), String> {
+                            if secrets::looks_like_raw_key(field) {
+                                *field = vault_raw_key(field, owner).map_err(|e| e.1)?;
+                                names.push(field.clone());
+                            }
+                            Ok(())
+                        };
+                        for (id, r) in &mut own.routers {
+                            fix(&mut r.api_key_env, id)?;
+                        }
+                        for (id, w) in &mut own.workers {
+                            if let Some(k) = &mut w.api_key_env {
+                                fix(k, id)?;
+                            }
+                        }
+                        for (id, w) in &mut own.image_workers.workers {
+                            fix(&mut w.api_key_env, id)?;
+                        }
+                        Ok(names)
+                    })
+                    .await?;
+                scrub_backup(&path);
+                moved.extend(names);
+            }
+            json!({ "ok": true, "moved": moved })
+        }
+
+        // ---- Routers ----
+        ("POST", "/api/config/router") => {
+            let id = required(body, "id")?;
+            valid_id(&id)?;
+            let old = opt_text(body, "original_id").unwrap_or_else(|| id.clone());
+            if old != id && manifest.routers.contains_key(&id) {
+                return Err((409, format!("já existe um router '{}'", id)));
+            }
+            let base = manifest.routers.get(&old).cloned().unwrap_or(RouterConfig {
+                auto_discover_models: true,
+                ..Default::default()
+            });
+            let mut patch = body.clone();
+            if let Some(m) = body.get("manual_models") {
+                patch["manual_models"] = json!(string_list(m));
+            }
+            let mut router = overlay(&base, &patch, &["id", "original_id"]).map_err(|_| bad("informe a URL base do router"))?;
+            clean_url(&router.base_url)?;
+            router.api_key_env = vault_raw_key(&router.api_key_env, &id)?;
+            let path = state.owner_of(|m| m.routers.contains_key(&old)).await;
+            state
+                .edit(&path, |own, _| {
+                    own.routers.remove(&old);
+                    own.routers.insert(id.clone(), router.clone());
+                    Ok(())
+                })
+                .await?;
+            scrub_backup_if_key_moved(&path, &base.api_key_env);
+            if old != id {
+                rename_router_refs(state, &old, &id).await?;
+            }
+            let probe = probe_router(&state.store, &id, &router).await;
+            json!({ "ok": true, "router_id": id, "probe": probe })
+        }
+        ("DELETE", "/api/config/router") => {
+            let id = q("id");
+            let users: Vec<&String> = manifest
+                .workers
+                .iter()
+                .filter(|(_, w)| w.router.as_deref() == Some(&id))
+                .map(|(k, _)| k)
+                .collect();
+            if !users.is_empty() {
+                return Err((409, format!("o router é usado por: {}", users.into_iter().cloned().collect::<Vec<_>>().join(", "))));
+            }
+            let path = state.owner_of(|m| m.routers.contains_key(&id)).await;
+            state.edit(&path, |own, _| own.routers.remove(&id).map(|_| ()).ok_or("router não encontrado".into())).await?;
+            json!({ "ok": true })
+        }
+
+        // ---- Workers ----
+        ("POST", "/api/config/worker") => {
+            let id = required(body, "id")?;
+            valid_id(&id)?;
+            let old = opt_text(body, "original_id").unwrap_or_else(|| id.clone());
+            let existing = manifest.workers.get(&old);
+            if (old != id || body["create"] == true) && manifest.workers.contains_key(&id) {
+                return Err((409, format!("já existe um worker '{}'", id)));
+            }
+            let is_new = existing.is_none();
+            let control = ["id", "original_id", "create", "add_to_chain"];
+            let mut worker = overlay(&existing.cloned().unwrap_or_default(), body, &control)?;
+            validate_worker(&mut worker, &manifest)?;
+            if let Some(k) = worker.api_key_env.take() {
+                worker.api_key_env = Some(vault_raw_key(&k, &id)?);
+            }
+            let path = state.owner_of(|m| m.workers.contains_key(&old)).await;
+            let add = is_new && body["add_to_chain"] != false;
+            state
+                .edit(&path, |own, merged| {
+                    own.workers.remove(&old);
+                    own.workers.insert(id.clone(), worker);
+                    if add {
+                        append_to_chain(own, merged, &id);
+                    }
+                    Ok(())
+                })
+                .await?;
+            if old != id {
+                update_worker_refs(state, &old, Some(&id)).await?;
+            }
+            json!({ "ok": true, "worker_id": id })
+        }
+        ("DELETE", "/api/config/worker") => {
+            let id = q("id");
+            let path = state.owner_of(|m| m.workers.contains_key(&id)).await;
+            state
+                .edit(&path, |own, _| own.workers.remove(&id).map(|_| ()).ok_or("worker não encontrado".into()))
+                .await?;
+            update_worker_refs(state, &id, None).await?;
+            json!({ "ok": true })
+        }
+
+        // ---- Routing & Swarm ----
+        ("POST", "/api/config/routing") => {
+            let worker_ref = |v: &Value| known_worker(&manifest, v);
+            let chain = match body.get("default_chain") {
+                Some(v) => {
+                    let mut list = string_list(v);
+                    let mut seen = std::collections::HashSet::new();
+                    list.retain(|w| seen.insert(w.clone()));
+                    for w in &list {
+                        worker_ref(&json!(w))?;
+                    }
+                    Some(list)
+                }
+                None => None,
+            };
+            let role = |k: &str| body.get(k).map(worker_ref).transpose();
+            let (code, architect, mechanical, reviewer) =
+                (role("code_worker")?, role("architect_worker")?, role("mechanical_worker")?, role("reviewer_worker")?);
+            let lead = role("lead_worker")?;
+            let global = active == global_manifest_path();
+            state
+                .edit(&active, |own, _| {
+                    let r = &mut own.routing;
+                    if let Some(c) = chain {
+                        r.default_chain = c;
+                        r.configured = true;
+                    }
+                    for (slot, new) in [
+                        (&mut r.lead_worker, lead),
+                        (&mut r.code_worker, code),
+                        (&mut r.architect_worker, architect),
+                        (&mut r.mechanical_worker, mechanical),
+                        (&mut r.reviewer_worker, reviewer),
+                    ] {
+                        if let Some(n) = new {
+                            // In a project, "" means "no worker"; absent would inherit the global role.
+                            *slot = Some(n).filter(|n| !global || !n.is_empty());
+                        }
+                    }
+                    if let Some(b) = body["smart_routing"].as_bool() {
+                        r.smart_routing = b;
+                    }
+                    if let Some(b) = body["include_git_diff"].as_bool() {
+                        r.failover.include_git_diff = b;
+                    }
+                    if let Some(n) = body["max_retries"].as_u64() {
+                        r.failover.max_retries = n.min(10) as u32;
+                    }
+                    Ok(())
+                })
+                .await?;
+            json!({ "ok": true })
+        }
+        ("POST", "/api/config/swarm") => {
+            let orchestrator = body.get("orchestrator").map(|v| known_worker(&manifest, v)).transpose()?;
+            let pool = body.get("workers").map(string_list);
+            for w in pool.iter().flatten() {
+                known_worker(&manifest, &json!(w))?;
+            }
+            let isolation = opt_text(body, "isolation");
+            if isolation.as_deref().is_some_and(|i| !matches!(i, "git-worktree" | "subdir")) {
+                return Err(bad("isolation deve ser git-worktree ou subdir"));
+            }
+            state
+                .edit(&active, |own, _| {
+                    let s = &mut own.swarm;
+                    s.orchestrator = orchestrator.unwrap_or(std::mem::take(&mut s.orchestrator));
+                    s.workers = pool.unwrap_or(std::mem::take(&mut s.workers));
+                    s.isolation = isolation.unwrap_or(std::mem::take(&mut s.isolation));
+                    if let Some(n) = body["max_parallel"].as_u64() {
+                        s.max_parallel = n.clamp(1, 16) as usize;
+                    }
+                    if let Some(b) = body["review_diffs"].as_bool() {
+                        s.review_diffs = b;
+                    }
+                    Ok(())
+                })
+                .await?;
+            json!({ "ok": true })
+        }
+
+        // ---- Image providers ----
+        ("POST", "/api/config/image-worker") => {
+            let id = required(body, "id")?;
+            valid_id(&id)?;
+            if id == "default" {
+                return Err(bad("'default' é um nome reservado"));
+            }
+            let old = opt_text(body, "original_id").unwrap_or_else(|| id.clone());
+            let section = &manifest.image_workers;
+            if (old != id || body["create"] == true) && section.workers.contains_key(&id) {
+                return Err((409, format!("já existe um provedor '{}'", id)));
+            }
+            let base = section.workers.get(&old).cloned().unwrap_or_default();
+            let mut worker: ImageWorkerConfig = overlay(&base, body, &["id", "original_id", "create", "make_default"])?;
+            let cli = worker.provider == "cli-bridge" || worker.worker_type == "cli-bridge";
+            worker.worker_type = if cli { "cli-bridge" } else { "api" }.into();
+            if cli && worker.command.is_none() {
+                return Err(bad("informe o comando do gerador local"));
+            }
+            if worker.provider == "agent" {
+                let agent = worker.agent.as_deref().unwrap_or("");
+                if !manifest.workers.get(agent).is_some_and(|w| w.is_cli()) {
+                    return Err(bad("escolha qual app instalado vai gerar as imagens"));
+                }
+            }
+            if worker.provider.is_empty() {
+                return Err(bad("escolha o provedor"));
+            }
+            if let Some(u) = &worker.base_url {
+                clean_url(u)?;
+            }
+            worker.api_key_env = vault_raw_key(&worker.api_key_env, &id)?;
+            let path = state.owner_of(|m| m.image_workers.workers.contains_key(&old)).await;
+            let make_default = body["make_default"] == true;
+            state
+                .edit(&path, |own, _| {
+                    let s = &mut own.image_workers;
+                    s.workers.remove(&old);
+                    s.workers.insert(id.clone(), worker);
+                    if make_default || s.default.as_ref() == Some(&old) {
+                        s.default = Some(id.clone());
+                    }
+                    Ok(())
+                })
+                .await?;
+            json!({ "ok": true, "id": id })
+        }
+        ("DELETE", "/api/config/image-worker") => {
+            let id = q("id");
+            let path = state.owner_of(|m| m.image_workers.workers.contains_key(&id)).await;
+            state
+                .edit(&path, |own, _| {
+                    let s = &mut own.image_workers;
+                    s.workers.remove(&id).ok_or("provedor não encontrado")?;
+                    if s.default.as_ref() == Some(&id) {
+                        s.default = s.workers.keys().next().cloned();
+                    }
+                    Ok(())
+                })
+                .await?;
+            json!({ "ok": true })
+        }
+        ("POST", "/api/config/image-default") => {
+            let id = required(body, "id")?;
+            if !manifest.image_workers.workers.contains_key(&id) {
+                return Err((404, format!("provedor '{}' não existe", id)));
+            }
+            state
+                .edit(&active, |own, _| {
+                    own.image_workers.default = Some(id);
+                    Ok(())
+                })
+                .await?;
+            json!({ "ok": true })
+        }
+        ("POST", "/api/config/image-presets") => {
+            state
+                .edit(&active, |own, merged| {
+                    let defaults = default_image_workers();
+                    for (id, w) in defaults.workers {
+                        if !merged.image_workers.workers.contains_key(&id) {
+                            own.image_workers.workers.insert(id, w);
+                        }
+                    }
+                    if merged.image_workers.default.is_none() {
+                        own.image_workers.default = defaults.default;
+                    }
+                    Ok(())
+                })
+                .await?;
+            json!({ "ok": true })
+        }
+
+        // ---- Permissions & files ----
+        ("POST", "/api/config/permissions") => {
+            let perms: PermissionConfig = overlay(&manifest.permissions, body, &[])?;
+            let effects = perms.rules.iter().map(|r| r.effect.as_str()).chain([perms.default.as_str()]);
+            if effects.into_iter().any(|e| !matches!(e, "allow" | "ask" | "deny")) {
+                return Err(bad("efeito deve ser allow, ask ou deny"));
+            }
+            if perms.rules.iter().any(|r| r.action.trim().is_empty() || r.resource.trim().is_empty()) {
+                return Err(bad("toda regra precisa de ação e recurso"));
+            }
+            state
+                .edit(&active, |own, _| {
+                    own.permissions = perms;
+                    Ok(())
+                })
+                .await?;
+            json!({ "ok": true })
+        }
+        ("POST", "/api/config/init-project") => {
+            let dir = state.workdir.read().await.clone();
+            let path = dir.join("sweat.yaml");
+            if path.exists() {
+                return Err((409, "este projeto já tem um sweat.yaml".into()));
+            }
+            let own = HarnessManifest {
+                project: dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                version: "0.1".into(),
+                permissions: manifest.permissions.clone(),
+                ..Default::default()
+            };
+            crate::config::save_manifest(&own, &path).map_err(bad)?;
+            if state.explicit_manifest.is_none() {
+                *state.manifest_path.write().await = path.clone();
+            }
+            state.reload().await?;
+            json!({ "ok": true, "manifest_path": path.to_string_lossy() })
+        }
+        ("POST", "/api/config/reload") => {
+            state.reload().await?;
+            json!({ "ok": true })
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(out))
+}
+
+/// Accepts a known worker id, or null/"" for "none".
+fn known_worker(manifest: &HarnessManifest, v: &Value) -> Result<String, Failure> {
+    let id = v.as_str().unwrap_or("").trim();
+    if id.is_empty() || manifest.workers.contains_key(id) {
+        Ok(id.to_string())
+    } else {
+        Err(bad(format!("worker '{}' não existe", id)))
+    }
+}
+
+/// Replacing a raw key must not leave a copy of it in the `.bak` file.
+fn scrub_backup_if_key_moved(path: &Path, previous: &str) {
+    if secrets::looks_like_raw_key(previous) {
+        scrub_backup(path);
+    }
+}
+
+fn validate_worker(w: &mut WorkerConfig, manifest: &HarnessManifest) -> Result<(), Failure> {
+    match w.worker_type.as_str() {
+        "cli-bridge" => {
+            if w.command.is_none() {
+                w.command = w.preset.as_deref().and_then(preset).map(|p| p.command.to_string());
+            }
+            if w.command.is_none() {
+                return Err(bad("informe o comando do CLI"));
+            }
+        }
+        "api" | "local" => {
+            if let Some(r) = &w.router {
+                if !manifest.routers.contains_key(r) {
+                    return Err(bad(format!("router '{}' não existe", r)));
+                }
+            } else if w.base_url.is_none() {
+                return Err(bad("escolha um router ou informe a URL base"));
+            }
+            if let Some(u) = &w.base_url {
+                clean_url(u)?;
+            }
+            if w.model.is_none() {
+                return Err(bad("escolha o modelo"));
+            }
+        }
+        other => return Err(bad(format!("tipo de worker '{}' desconhecido", other))),
+    }
+    if let Some(s) = w.sandbox.as_deref() {
+        if !matches!(s, "auto" | "read-only" | "workspace-write" | "danger-full-access") {
+            return Err(bad("sandbox inválido"));
+        }
+    }
     Ok(())
+}
+
+async fn update_worker_refs(state: &ServerState, old: &str, new: Option<&str>) -> Result<(), Failure> {
+    for path in state.layers().await {
+        let mentions = manifest_defines(&path, |m| {
+            let mut changed = m.clone();
+            replace_worker_refs(&mut changed, old, new);
+            serde_json::to_value(&changed.routing).ok() != serde_json::to_value(&m.routing).ok()
+                || serde_json::to_value(&changed.swarm).ok() != serde_json::to_value(&m.swarm).ok()
+        });
+        if mentions {
+            state
+                .edit(&path, |own, _| {
+                    replace_worker_refs(own, old, new);
+                    Ok(())
+                })
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn rename_router_refs(state: &ServerState, old: &str, new: &str) -> Result<(), Failure> {
+    let uses = |w: &WorkerConfig| w.router.as_deref() == Some(old);
+    for path in state.layers().await {
+        if manifest_defines(&path, |m| m.workers.values().any(uses)) {
+            state
+                .edit(&path, |own, _| {
+                    for w in own.workers.values_mut().filter(|w| uses(w)) {
+                        w.router = Some(new.to_string());
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+// ---- Workspace helpers ----
+
+fn recents_path(store: &HarnessStore) -> PathBuf {
+    store.root().join("recent_workdirs.json")
+}
+
+fn load_recents(store: &HarnessStore) -> Vec<String> {
+    fs::read(recents_path(store))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_recent(store: &HarnessStore, dir: &Path) {
+    let dir = dir.to_string_lossy().to_string();
+    let mut list = load_recents(store);
+    list.retain(|d| *d != dir);
+    list.insert(0, dir);
+    list.truncate(12);
+    if let Ok(body) = serde_json::to_vec(&list) {
+        let _ = atomic_write(&recents_path(store), &body);
+    }
+}
+
+/// Native folder dialog. `None` means the user closed it without choosing.
+async fn pick_folder(start: &Path) -> Result<Option<String>, String> {
+    let mut candidates = Vec::new();
+    if cfg!(windows) {
+        let script = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$owner = New-Object System.Windows.Forms.Form -Property @{TopMost=$true;ShowInTaskbar=$false;Opacity=0;StartPosition='CenterScreen'}
+$owner.Show(); $owner.Activate()
+$d = New-Object System.Windows.Forms.FolderBrowserDialog
+$d.Description = 'Escolha a pasta do projeto'
+$d.SelectedPath = $env:SWEAT_PICK_START
+if ($d.ShowDialog($owner) -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }
+$owner.Dispose()"#;
+        let mut c = tokio_command("powershell");
+        c.args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-Command", script]);
+        candidates.push(c);
+    } else if cfg!(target_os = "macos") {
+        let mut c = tokio_command("osascript");
+        c.args(["-e", "POSIX path of (choose folder with prompt \"Escolha a pasta do projeto\")"]);
+        candidates.push(c);
+    } else {
+        let mut z = tokio_command("zenity");
+        z.args(["--file-selection", "--directory", "--title=Escolha a pasta do projeto"]);
+        let mut k = tokio_command("kdialog");
+        k.arg("--getexistingdirectory").arg(start);
+        candidates.extend([z, k]);
+    }
+    for mut cmd in candidates {
+        cmd.env("SWEAT_PICK_START", start).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let Ok(out) = tokio::time::timeout(Duration::from_secs(600), cmd.output())
+            .await
+            .map_err(|_| "o seletor de pastas expirou".to_string())?
+        else {
+            continue;
+        };
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(Some(path).filter(|p| !p.is_empty()));
+    }
+    Err("nenhum seletor de pastas disponível; digite o caminho".into())
 }
 
 fn list_workspace_files(root: &Path, limit: usize) -> Vec<Value> {
@@ -754,152 +1750,90 @@ fn list_workspace_files(root: &Path, limit: usize) -> Vec<Value> {
 }
 
 fn collect_files_rec(dir: &Path, root: &Path, limit: usize, out: &mut Vec<Value>) {
-    if out.len() >= limit {
-        return;
-    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut sorted: Vec<_> = entries.flatten().collect();
-    sorted.sort_by_key(|e| (!e.path().is_dir(), e.file_name()));
-    for entry in sorted {
+    // `file_type` does not follow links, so a junction pointing upwards cannot loop.
+    let mut sorted: Vec<_> = entries
+        .flatten()
+        .filter_map(|e| Some((!e.file_type().ok()?.is_dir(), e.file_name(), e)))
+        .collect();
+    sorted.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    for (is_file, name, entry) in sorted {
         if out.len() >= limit {
-            break;
+            return;
         }
-        let p = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
+        let name = name.to_string_lossy().to_string();
         if matches!(
             name.as_str(),
-            ".git" | "target" | "node_modules" | ".sweat-tmp" | ".blood"
+            ".git" | "target" | "node_modules" | ".sweat-tmp" | ".blood" | ".venv" | "__pycache__"
         ) {
             continue;
         }
-        if let Ok(rel) = p.strip_prefix(root) {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let is_dir = p.is_dir();
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let path = entry.path();
+        if let Ok(rel) = path.strip_prefix(root) {
             out.push(json!({
-                "path": rel_str,
+                "path": rel.to_string_lossy().replace('\\', "/"),
                 "name": name,
-                "is_dir": is_dir,
-                "size": size
+                "is_dir": !is_file,
+                "size": entry.metadata().map(|m| m.len()).unwrap_or(0)
             }));
-            if is_dir {
-                collect_files_rec(&p, root, limit, out);
+            if !is_file {
+                collect_files_rec(&path, root, limit, out);
             }
         }
     }
 }
 
 fn read_safe_workspace_file(workdir: &Path, rel: &str) -> Result<String, String> {
-    if rel.trim().is_empty() || rel.contains("..") {
-        return Err("invalid file path".into());
+    let full = fs::canonicalize(workdir.join(rel)).map_err(|e| format!("não foi possível abrir {}: {}", rel, e))?;
+    let root = fs::canonicalize(workdir).map_err(|e| e.to_string())?;
+    if !full.starts_with(&root) || !full.is_file() {
+        return Err("arquivo fora do workspace".into());
     }
-    let full = workdir.join(rel);
-    let meta = fs::metadata(&full).map_err(|e| format!("cannot read {}: {}", rel, e))?;
-    if meta.len() > 512 * 1024 {
-        return Err("file larger than 512 KiB preview limit".into());
-    }
-    fs::read_to_string(&full).map_err(|e| format!("read error {}: {}", rel, e))
-}
-
-async fn handle_sse_stream(mut stream: TcpStream, state: ServerState) -> Result<(), String> {
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
-    stream
-        .write_all(head.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    let _ = stream
-        .write_all(b"event: connected\ndata: {\"program\":\"sweat-harness\",\"version\":\"0.2.0\"}\n\n")
-        .await;
-
-    let mut rx = state.store.subscribe();
-    loop {
-        tokio::select! {
-            res = rx.recv() => {
-                match res {
-                    Ok(ev) => {
-                        let line = format!("event: {}\ndata: {}\n\n", ev.kind, serde_json::to_string(&ev).unwrap_or_default());
-                        if stream.write_all(line.as_bytes()).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => break,
-                }
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {
-                if stream.write_all(b": keepalive\n\n").await.is_err() {
-                    break;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn serve_static(stream: &mut TcpStream, ui_dir: &Path, path: &str) -> Result<(), String> {
-    let rel = if path == "/" || path.is_empty() {
-        "index.html"
-    } else {
-        path.trim_start_matches('/')
-    };
-    if rel.contains("..") {
-        write_http(stream, 403, "text/plain", b"Forbidden").await?;
-        return Ok(());
-    }
-    let full = ui_dir.join(rel);
-    if !full.is_file() {
-        write_http(stream, 404, "text/plain", b"Not Found").await?;
-        return Ok(());
+    let size = fs::metadata(&full).map_err(|e| e.to_string())?.len();
+    if size > 1024 * 1024 {
+        return Err("arquivo maior que 1 MB".into());
     }
     let bytes = fs::read(&full).map_err(|e| e.to_string())?;
-    let ct = match full.extension().and_then(|s| s.to_str()) {
+    if bytes.iter().take(8000).any(|b| *b == 0) {
+        return Err("arquivo binário".into());
+    }
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn image_file(state: &ServerState, req: &Request) -> Result<Reply, Failure> {
+    let path = req.query.get("path").cloned().unwrap_or_default();
+    // Only files the harness itself generated can be read through this endpoint.
+    let known = state.store.list_images(usize::MAX).iter().any(|i| i.output_path == path);
+    let bytes = if known { fs::read(&path).ok() } else { None };
+    bytes
+        .and_then(|b| sniff_image(&b).map(|(_, mime)| Reply { status: 200, content_type: mime.into(), body: b }))
+        .ok_or((404, "imagem não encontrada".into()))
+}
+
+fn serve_static(ui_dir: &Path, path: &str) -> Result<Reply, Failure> {
+    let rel = path.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    let safe = Path::new(rel)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !safe {
+        return Err((403, "forbidden".into()));
+    }
+    let full = ui_dir.join(rel);
+    let body = fs::read(&full).map_err(|_| (404, "not found".to_string()))?;
+    let content_type = match full.extension().and_then(|s| s.to_str()) {
         Some("html") => "text/html; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("js") => "application/javascript; charset=utf-8",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
-        Some("json") => "application/json",
+        Some("ico") => "image/x-icon",
+        Some("json") => JSON,
         _ => "application/octet-stream",
     };
-    write_http(stream, 200, ct, &bytes).await
-}
-
-async fn write_http(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    body: &[u8],
-) -> Result<(), String> {
-    let reason = match status {
-        200 => "OK",
-        204 => "No Content",
-        400 => "Bad Request",
-        403 => "Forbidden",
-        404 => "Not Found",
-        413 => "Payload Too Large",
-        429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large",
-        502 => "Bad Gateway",
-        _ => "Error",
-    };
-    let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        status,
-        reason,
-        content_type,
-        body.len()
-    );
-    stream
-        .write_all(head.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    stream.write_all(body).await.map_err(|e| e.to_string())
-}
-
-fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    Ok(Reply { status: 200, content_type: content_type.into(), body })
 }
 
 fn parse_query(q: &str) -> HashMap<String, String> {
@@ -934,4 +1868,168 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::test_home;
+
+    fn headers(list: &[(&str, &str)]) -> HashMap<String, String> {
+        list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn web_pages_cannot_reach_the_api() {
+        let ok = |h: &[(&str, &str)]| is_allowed_caller(&headers(h), true);
+        assert!(ok(&[("host", "127.0.0.1:3444")]));
+        assert!(ok(&[("host", "127.0.0.1:3444"), ("origin", "http://127.0.0.1:3444")]));
+        assert!(ok(&[("host", "[::1]:3444"), ("origin", "http://localhost:3444")]));
+        assert!(!ok(&[("host", "127.0.0.1:3444"), ("origin", "https://evil.com")]));
+        assert!(!ok(&[("host", "127.0.0.1:3444"), ("origin", "null")]));
+        assert!(!ok(&[("host", "127.0.0.1:3444"), ("origin", "http://127.0.0.1.evil.com")]));
+        assert!(!ok(&[("host", "rebind.evil.com:3444")]));
+        // Exposed on the network on purpose: the page must come from the same address.
+        assert!(is_allowed_caller(&headers(&[("host", "pc:1"), ("origin", "http://pc:1")]), false));
+        assert!(!is_allowed_caller(&headers(&[("host", "pc:1"), ("origin", "http://localhost")]), false));
+    }
+
+    fn state(dir: &Path) -> ServerState {
+        let path = resolve_manifest_path(None, dir);
+        ServerState {
+            store: HarnessStore::open(dir.join("store")).unwrap(),
+            manager: RunManager::default(),
+            manifest: Arc::new(RwLock::new(load_manifest(&path).unwrap())),
+            manifest_path: Arc::new(RwLock::new(path)),
+            explicit_manifest: None,
+            workdir: Arc::new(RwLock::new(dir.to_path_buf())),
+            ui_dir: dir.to_path_buf(),
+            bind_url: "http://127.0.0.1:1".into(),
+            loopback: true,
+        }
+    }
+
+    async fn call(st: &ServerState, method: &str, target: &str, body: Value) -> (u16, Value) {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let req = Request {
+            method: method.into(),
+            path: path.into(),
+            query: parse_query(query),
+            headers: HashMap::new(),
+            body: vec![],
+        };
+        match route(st, &req, &body).await {
+            Ok(r) => (r.status, serde_json::from_slice(&r.body).unwrap_or_default()),
+            Err((s, m)) => (s, json!({ "error": m })),
+        }
+    }
+
+    #[test]
+    fn crud_is_persisted_in_the_file_that_owns_each_item() {
+        let _home = test_home();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(new_id("sweat_srv"));
+            fs::create_dir_all(&dir).unwrap();
+            let global = global_manifest_path();
+            fs::create_dir_all(global.parent().unwrap()).unwrap();
+            fs::write(
+                &global,
+                "workers:\n  g1: {type: cli-bridge, command: hermes}\nrouting:\n  configured: true\n  default_chain: [g1]\n",
+            )
+            .unwrap();
+            fs::write(dir.join("sweat.yaml"), "project: p\nmy_tool: {keep: 1}\n").unwrap();
+            let st = state(&dir);
+            let project = || fs::read_to_string(dir.join("sweat.yaml")).unwrap();
+            let read_global = || fs::read_to_string(&global).unwrap();
+
+            // A pasted key goes to the vault and never reaches the YAML.
+            let router = json!({ "id": "r1", "base_url": "http://127.0.0.1:9/v1", "api_key_env": "sk-secret-value-123456" });
+            let (s, v) = call(&st, "POST", "/api/config/router", router).await;
+            assert_eq!(s, 200, "{}", v);
+            assert!(project().contains("R1_API_KEY") && !project().contains("sk-secret"));
+            assert_eq!(secrets::resolve("R1_API_KEY").as_deref(), Some("sk-secret-value-123456"));
+
+            // New worker: the inherited chain is kept.
+            let worker = json!({ "id": "w1", "type": "api", "router": "r1", "model": "m", "context_window": 1000 });
+            assert_eq!(call(&st, "POST", "/api/config/worker", worker).await.0, 200);
+            assert_eq!(st.manifest.read().await.routing.default_chain, ["g1", "w1"]);
+            assert!(!project().contains("hermes") && project().contains("keep: 1"));
+
+            // Partial update keeps the other fields.
+            call(&st, "POST", "/api/config/worker", json!({ "id": "w1", "enabled": false })).await;
+            let w = st.manifest.read().await.workers["w1"].clone();
+            assert!(!w.enabled && w.model.as_deref() == Some("m") && w.context_window == Some(1000));
+
+            // Editing an inherited worker edits the global file.
+            call(&st, "POST", "/api/config/worker", json!({ "id": "g1", "model": "novo" })).await;
+            assert!(read_global().contains("novo") && !project().contains("novo"));
+
+            // Rename follows every reference, in both files.
+            let (s, _) = call(&st, "POST", "/api/config/worker", json!({ "id": "g2", "original_id": "g1" })).await;
+            assert_eq!(s, 200);
+            assert_eq!(st.manifest.read().await.routing.default_chain, ["g2", "w1"]);
+            assert!(!read_global().contains("g1"));
+
+            // A role cleared in the project does not spring back from the global file.
+            call(&st, "POST", "/api/config/routing", json!({ "code_worker": "w1", "default_chain": ["w1", "g2"], "max_retries": 3 })).await;
+            call(&st, "POST", "/api/config/routing", json!({ "code_worker": null })).await;
+            let r = st.manifest.read().await.routing.clone();
+            assert_eq!((r.code_worker.as_deref(), r.failover.max_retries), (Some(""), 3));
+            assert_eq!(r.default_chain, ["w1", "g2"]);
+            assert_eq!(call(&st, "POST", "/api/config/routing", json!({ "default_chain": ["nope"] })).await.0, 400);
+
+            assert_eq!(call(&st, "DELETE", "/api/config/router?id=r1", json!({})).await.0, 409);
+            assert_eq!(call(&st, "DELETE", "/api/config/worker?id=w1", json!({})).await.0, 200);
+            assert_eq!(st.manifest.read().await.routing.default_chain, ["g2"]);
+            assert_eq!(call(&st, "DELETE", "/api/config/router?id=r1", json!({})).await.0, 200);
+
+            let img = json!({ "id": "sd", "provider": "automatic1111", "base_url": "http://127.0.0.1:7860", "make_default": true });
+            assert_eq!(call(&st, "POST", "/api/config/image-worker", img).await.0, 200);
+            assert_eq!(load_manifest(&dir.join("sweat.yaml")).unwrap().image_workers.default.as_deref(), Some("sd"));
+            assert_eq!(call(&st, "DELETE", "/api/config/image-worker?id=sd", json!({})).await.0, 200);
+
+            let (_, status) = call(&st, "GET", "/api/status", json!({})).await;
+            assert_eq!(status["manifest_scope"], "project");
+            assert!(status["manifest"]["skills"].is_null());
+            let _ = fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn raw_keys_are_migrated_and_scrubbed_from_the_backup() {
+        let _home = test_home();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(new_id("sweat_mig"));
+            fs::create_dir_all(&dir).unwrap();
+            let global = global_manifest_path();
+            fs::create_dir_all(global.parent().unwrap()).unwrap();
+            fs::write(&global, "routers:\n  my-r: {base_url: 'http://x/v1', api_key_env: sk-raw-key-abcdef-999}\n").unwrap();
+            let st = state(&dir);
+            let (_, status) = call(&st, "GET", "/api/status", json!({})).await;
+            assert!(!status.to_string().contains("sk-raw-key-abcdef-999"));
+            assert_eq!(status["raw_keys"], json!(["router:my-r"]));
+            let (_, v) = call(&st, "POST", "/api/secrets/migrate", json!({})).await;
+            assert_eq!(v["moved"], json!(["MY_R_API_KEY"]));
+            for f in fs::read_dir(global.parent().unwrap()).unwrap().flatten().filter(|f| f.path().is_file()) {
+                assert!(!fs::read_to_string(f.path()).unwrap().contains("sk-raw-key"), "{:?}", f.path());
+            }
+            assert_eq!(secrets::resolve("MY_R_API_KEY").as_deref(), Some("sk-raw-key-abcdef-999"));
+            let _ = fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn files_outside_the_workspace_are_not_readable() {
+        let dir = std::env::temp_dir().join(new_id("sweat_ws"));
+        fs::create_dir_all(dir.join("in")).unwrap();
+        fs::write(dir.join("secret.txt"), "x").unwrap();
+        fs::write(dir.join("in/a.txt"), "ok").unwrap();
+        let ws = dir.join("in");
+        assert_eq!(read_safe_workspace_file(&ws, "a.txt").unwrap(), "ok");
+        assert!(read_safe_workspace_file(&ws, "../secret.txt").is_err());
+        assert!(read_safe_workspace_file(&ws, &dir.join("secret.txt").to_string_lossy()).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
 }

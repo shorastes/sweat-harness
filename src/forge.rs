@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 
-use crate::config::profiles_dir;
+use crate::config::{profiles_dir, sweat_root_dir, HarnessManifest};
+use crate::providers::{execute_chain_with_failover, ChainRequest};
+use crate::run_ctx::RunCtx;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForgeProfile {
@@ -228,8 +231,8 @@ pub fn forge_profile(req: &ForgeRequest, ai_generated_body: Option<String>) -> R
     let frontmatter = format!(
         "---\nid: {}\nname: {}\narea: {}\ndescription: {}\nrecommended_skills: [{}]\nrecommended_mcps: [{}]\n---\n\n{}\n",
         slug,
-        req.id.trim(),
-        req.area.trim(),
+        req.id.replace('\n', " ").trim(),
+        req.area.replace('\n', " ").trim(),
         req.goal.replace('\n', " ").trim(),
         skills.join(", "),
         mcps.join(", "),
@@ -252,6 +255,155 @@ pub fn forge_profile(req: &ForgeRequest, ai_generated_body: Option<String>) -> R
         system_prompt: body,
         file_path: Some(file_path.to_string_lossy().to_string()),
     })
+}
+
+/// Editable result of the AI generation; nothing is written until the user saves it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ForgeDraft {
+    pub id: String,
+    pub area: String,
+    pub goal: String,
+    pub system_prompt: String,
+    pub recommended_skills: Vec<String>,
+    pub recommended_mcps: Vec<String>,
+    pub worker: String,
+}
+
+/// Local copy of `sweat-registry`, kept up to date by Sweat Hub.
+pub fn registry_items() -> Vec<Value> {
+    fs::read_to_string(sweat_root_dir().join("cache").join("registry.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|mut v| v["items"].as_array_mut().map(std::mem::take))
+        .unwrap_or_default()
+}
+
+pub fn search_registry(items: &[Value], query: &str, kind: &str, limit: usize) -> Vec<Value> {
+    const NOISE: &[&str] = &["the", "and", "for", "with", "que", "com", "para", "uma", "dos", "das"];
+    let query = query.to_lowercase();
+    let words: Vec<&str> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() > 2 && !NOISE.contains(w))
+        .collect();
+    let mut scored: Vec<(usize, &Value)> = items
+        .iter()
+        .filter(|i| kind.is_empty() || i["kind"] == kind)
+        .filter_map(|i| {
+            let strong = format!("{} {} {} {}", i["id"], i["name"], i["keywords"], i["tags"]).to_lowercase();
+            let weak = format!("{} {}", i["category"], i["description"]).to_lowercase();
+            let score = words
+                .iter()
+                .map(|w| if strong.contains(w) { 3 } else { usize::from(weak.contains(w)) })
+                .sum();
+            (words.is_empty() || score > 0).then_some((score, i))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().take(limit).map(|(_, i)| i.clone()).collect()
+}
+
+/// Asks a worker to write the profile, grounded on what the local registry offers for the goal.
+pub async fn generate_draft(
+    ctx: &RunCtx,
+    manifest: &HarnessManifest,
+    scratch: &Path,
+    worker: Option<&str>,
+    req: &ForgeRequest,
+) -> Result<ForgeDraft, String> {
+    if req.goal.trim().is_empty() {
+        return Err("descreva o que o perfil deve fazer".into());
+    }
+    let items = registry_items();
+    let topic = format!("{} {}", req.area, req.goal);
+    let skills = search_registry(&items, &topic, "skill", 15);
+    let mcps = search_registry(&items, &topic, "mcp", 10);
+    let catalog = |list: &[Value]| {
+        list.iter()
+            .map(|i| format!("- {}: {}", i["id"].as_str().unwrap_or(""), i["description"].as_str().unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let prompt = format!(
+        "Write the system prompt of a specialist coding agent.\nArea: {}\nGoal: {}\n\nSkills available:\n{}\n\nMCP servers available:\n{}\n\nThe system prompt must be Markdown in the language of the goal, specific to this domain (mission, workflow, guardrails, how to verify the work, output format) and free of filler. Do not create files. Reply ONLY with JSON: {{\"id\":\"short-kebab-case\",\"system_prompt\":\"...\",\"skills\":[ids from the list],\"mcps\":[ids from the list]}}",
+        req.area, req.goal, catalog(&skills), catalog(&mcps)
+    );
+    let out = execute_chain_with_failover(
+        ctx,
+        manifest,
+        scratch,
+        &ChainRequest {
+            system_prompt: "You design precise, practical instructions for AI coding agents.",
+            messages: &[json!({ "role": "user", "content": prompt })],
+            tools: &[],
+            explicit_worker: worker,
+            smart_route: false,
+            handoffs: false,
+        },
+    )
+    .await;
+    if !out.succeeded {
+        return Err(if out.cancelled { "geração cancelada".into() } else { out.last_error });
+    }
+    parse_draft(&out.output, req, &out.winner_worker, &skills, &mcps)
+}
+
+fn parse_draft(
+    raw: &str,
+    req: &ForgeRequest,
+    worker: &str,
+    skills: &[Value],
+    mcps: &[Value],
+) -> Result<ForgeDraft, String> {
+    let parsed: Value = raw
+        .find('{')
+        .zip(raw.rfind('}'))
+        .filter(|(a, b)| a < b)
+        .and_then(|(a, b)| serde_json::from_str(&raw[a..=b]).ok())
+        .unwrap_or(Value::Null);
+    // A model that ignored the JSON format but wrote Markdown still produced a usable draft.
+    let body = match parsed["system_prompt"].as_str() {
+        Some(p) => p,
+        None if parsed.is_null() => raw,
+        None => "",
+    }
+    .trim();
+    if body.chars().count() < 80 {
+        return Err("o worker não devolveu instruções utilizáveis; tente outro worker".into());
+    }
+    // Only real catalogue ids: models like to invent plausible names.
+    let known = |field: &str, list: &[Value]| -> Vec<String> {
+        parsed[field]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|id| list.iter().any(|i| i["id"] == **id))
+                    .filter_map(|id| id.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let id = [req.id.as_str(), parsed["id"].as_str().unwrap_or(""), &format!("{}-specialist", req.area)]
+        .iter()
+        .map(|s| sanitize_slug(s))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    Ok(ForgeDraft {
+        id,
+        area: req.area.clone(),
+        goal: req.goal.clone(),
+        system_prompt: body.to_string(),
+        recommended_skills: known("skills", skills),
+        recommended_mcps: known("mcps", mcps),
+        worker: worker.to_string(),
+    })
+}
+
+pub fn custom_profile_path(id: &str) -> PathBuf {
+    profiles_dir().join(format!("{}.md", sanitize_slug(id)))
+}
+
+pub fn delete_profile(id: &str) -> Result<(), String> {
+    fs::remove_file(custom_profile_path(id)).map_err(|_| "só perfis salvos por você podem ser removidos".to_string())
 }
 
 /// Builds a standardized `sweat-registry` community contribution JSON entry for publishing via PR.
@@ -384,6 +536,26 @@ mod tests {
         assert!(templates
             .iter()
             .any(|t| t.id == "default-coder" && t.attribution.as_deref().unwrap_or("").contains("OpenCode")));
+    }
+
+    #[test]
+    fn drafts_keep_only_catalogue_ids() {
+        let req = ForgeRequest {
+            id: String::new(),
+            area: "SQL".into(),
+            goal: "g".into(),
+            recommended_skills: vec![],
+            recommended_mcps: vec![],
+        };
+        let skills = vec![json!({ "id": "sql-opt", "kind": "skill", "name": "SQL", "description": "tune" })];
+        let body = "x".repeat(100);
+        let raw = format!("Aqui:\n{}", json!({ "id": "Meu SQL", "system_prompt": body, "skills": ["sql-opt", "inventada"] }));
+        let d = parse_draft(&raw, &req, "w", &skills, &[]).unwrap();
+        assert_eq!((d.id.as_str(), d.recommended_skills.len()), ("meu-sql", 1));
+        assert_eq!(parse_draft(&body, &req, "w", &[], &[]).unwrap().id, "sql-specialist");
+        assert!(parse_draft("não sei", &req, "w", &[], &[]).is_err());
+        assert_eq!(search_registry(&skills, "otimizar sql", "skill", 5).len(), 1);
+        assert!(search_registry(&skills, "sql", "mcp", 5).is_empty());
     }
 
     #[test]

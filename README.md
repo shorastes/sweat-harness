@@ -11,15 +11,19 @@ It operates as an **independent program** alongside [Sweat Hub](https://github.c
 
 ## Key Capabilities
 
-- **Hybrid Workers (No Double Billing):** Execute native `api` / `local` (Ollama) tool-calling loops alongside headless `cli-bridge` workers (`claude`, `codex`, `opencode`, `antigravity`, `hermes`, `grok`, `gemini`, `zcode`).
+- **Hybrid Workers (No Double Billing):** Execute native `api` / `local` (Ollama) tool-calling loops alongside headless `cli-bridge` workers (`codex`, `hermes`, `claude`, `opencode`, `agy`, `gemini`, `grok`, `zcode`, or any program of your own). CLIs keep their own login: nothing is redirected to the local proxy unless you turn on `use_local_proxy`.
+- **Installed CLI Detection:** Finds the agent CLIs on this machine (`PATH`, `PATHEXT` and the usual install folders) and builds the first `default_chain` only from what is really there.
+- **Local Key Vault:** API keys live in `~/.sweat/harness/secrets.json`, outside the project and masked in the UI; environment variables are the fallback. The file is **not encrypted**: it relies on your OS account permissions.
+- **Studio Control Center:** Create, edit, test, reorder and remove workers, routers, image providers, roles, failover, Swarm and permissions. Changes are saved to `sweat.yaml` right away (a `.bak` is kept; YAML comments are not preserved).
+- **Live Runs:** Streaming output, tool activity, a Stop button that ends the whole CLI process tree, and inline approval cards (*allow once / always / deny*).
 - **Zero-Cost Smart Probing:** Auto-discovers models via `GET /v1/models`, `/models`, `/api/v1/models`, and `/api/tags` without consuming inference tokens, plus manual model override.
-- **Universal Swarm (`git worktree` Isolation):** User-chosen Orchestrator splits tasks across parallel workers in isolated `git worktree` lanes with diff review, Auto-Failover, and safe `--merge`.
+- **Universal Swarm (`git worktree` Isolation):** User-chosen Orchestrator splits tasks across parallel workers in isolated `git worktree` lanes with diff review, Auto-Failover, and safe `--merge`. Rejected lanes are never merged unless you accept them one by one.
 - **Auto-Failover with `git diff` Handoff:** Detects HTTP `429`/`402`/`529` and CLI quota exhaustion, preserves partial output, attaches workspace `git diff`, and hands off seamlessly along `routing.default_chain`.
 - **Local `/v1` Model Proxy & Hybrid Smart Routing:** Exposes `/v1/chat/completions` (OpenAI) and `/v1/messages` (Anthropic) with SSE streaming, dynamic Sweat Hub skill/instruction injection, and automatic routing of mechanical tasks to local Ollama.
 - **Shadow-Git Snapshots & 1-Click Rollback:** Captures content-addressed shadow git trees before tools mutate files (never touching your `.git` history) with safety guards against `/`, `$HOME`, and data directories.
 - **Composable Permission Policy (`Deny > Ask > Allow`):** Layered `Override` + `Fallback` saved approvals with cross-platform case-insensitive path wildcards.
 - **Context Usage X-Ray & Auto-Compaction:** Per-bucket token breakdown (`System`, `Instructions`, `Skills`, `Tools`, `Conversation`) with `15% / 16k` reserve and progressive transcript compaction.
-- **Instruction Forge (`/harness`) & Multimodal Bridge (`sweat-mcp-image`):** Built-in MIT-credited OpenCode-inspired system prompt templates, custom profile generator saved to `~/.sweat/profiles/`, `sweat-registry` export, and `generate_image` MCP bridge (Gemini Imagen, OpenAI DALL-E, fal.ai Flux).
+- **Instruction Forge (`/harness`) & Multimodal Bridge (`sweat-mcp-image`):** Built-in MIT-credited OpenCode-inspired system prompt templates, profiles drafted by the worker you choose and edited before being saved to `~/.sweat/profiles/`, `sweat-registry` search, and a `generate_image` MCP bridge (Gemini `generateContent` and Imagen `:predict`, OpenAI Images, fal.ai Flux, ComfyUI or your own script) with one-click install into Codex, Claude Code and OpenCode.
 - **Agent-Friendly CLI:** `--json`, `--yes`, `--no-tty`, and standardized exit codes (`0` success, `1` error, `2` rate limit exhausted).
 
 ## Quick Start
@@ -27,6 +31,12 @@ It operates as an **independent program** alongside [Sweat Hub](https://github.c
 ```bash
 # Build from source (100% pure Rust, zero C compiler required)
 cargo build --release
+
+# See which agent CLIs are installed
+./target/release/sweat-harness detect
+
+# Save an API key in the local vault (reads the value from stdin)
+./target/release/sweat-harness secrets set GEMINI_API_KEY
 
 # Initialize a starter sweat.yaml
 ./target/release/sweat-harness init
@@ -37,6 +47,10 @@ cargo build --release
 # Launch Sweat Harness Studio UI + Local /v1 Proxy + Live SSE
 ./target/release/sweat-harness ui --port 3444
 ```
+
+On Windows, `scripts/build-win.ps1 -Release` builds without a C toolchain and `Open-Sweat-Harness.bat` opens the Studio.
+
+In **Ask** mode, a CLI that approves its own tools (such as Hermes with `-z`) needs your approval before it starts, because the Harness cannot intercept each of its actions.
 
 ## License & Attribution
 

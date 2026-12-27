@@ -1,1113 +1,1082 @@
-(() => {
-  const $ = (id) => document.getElementById(id);
+import {
+  $, state, manifest, workers, esc, relTime, toast, api, newRunId, copyText, prefs, renderMarkdown, renderDiff,
+  imageUrl, options, actions, busy, openModal, closeModal, modalOpen,
+} from "/core.js";
+import { openSettings, openForge, openSwarm, openImages, drawGallery, refreshSettings } from "/settings.js";
 
-  const SLASH_COMMANDS = [
-    { name: "/new", desc: "Iniciar uma nova conversa limpa" },
-    { name: "/swarm", desc: "Executar tarefa em paralelo via Universal Swarm (git worktree)", args: true },
-    { name: "/harness", desc: "Abrir Instruction Forge para forjar perfil de instruções" },
-    { name: "/probe", desc: "Smart Probing (0 tokens) em todos os routers configurados" },
-    { name: "/undo", desc: "Rollback instantâneo para o último shadow-git snapshot" },
-    { name: "/compact", desc: "Compactar histórico da conversa atual" },
-    { name: "/image", desc: "Gerar imagem no workspace via sweat-mcp-image", args: true },
-    { name: "/cd", desc: "Trocar diretório/projeto ativo do workspace", args: true },
-    { name: "/diff", desc: "Abrir painel de Revisão (git diff)" },
-    { name: "/files", desc: "Abrir explorador de Arquivos do projeto" },
-    { name: "/terminal", desc: "Abrir Terminal integrado do workspace" },
-    { name: "/models", desc: "Gerenciar Workers, Routers e modelos descobertos" },
-  ];
+const SLASH_COMMANDS = [
+  { name: "/new", desc: "Iniciar uma nova conversa limpa" },
+  { name: "/swarm", desc: "Executar tarefa em paralelo via Universal Swarm", args: true },
+  { name: "/review", desc: "Revisar o diff atual com o worker revisor (foco opcional)" },
+  { name: "/image", desc: "Gerar imagem no chat e salvar no workspace", args: true },
+  { name: "/harness", desc: "Abrir Instruction Forge" },
+  { name: "/probe", desc: "Descobrir modelos de todos os routers (0 tokens)" },
+  { name: "/undo", desc: "Voltar os arquivos para antes da última mensagem" },
+  { name: "/compact", desc: "Compactar histórico da conversa atual" },
+  { name: "/cd", desc: "Trocar a pasta do projeto", args: true },
+  { name: "/diff", desc: "Abrir painel de Revisão (git diff)" },
+  { name: "/files", desc: "Abrir explorador de Arquivos" },
+  { name: "/terminal", desc: "Abrir Terminal integrado" },
+  { name: "/models", desc: "Gerenciar Workers e modelos" },
+  { name: "/keys", desc: "Abrir o Cofre de Chaves" },
+  { name: "/hub", desc: "Skills, instruções e MCPs ativos" },
+];
 
-  const state = {
-    status: null,
-    sessions: [],
-    activeSessionId: null,
-    profiles: [],
-    telemetry: [],
-    images: [],
-    files: [],
-    diff: null,
-    swarmRuns: [],
-    latestContext: null,
-    running: false,
-    swarmMode: false,
-    activePanel: "overview",
-    previewFilePath: null,
-    slashItems: [],
-    slashIndex: 0,
+// ---- DATA ----
+
+export async function loadStatus() {
+  state.status = await api("/api/status");
+  syncRuns(state.status.runs || []);
+  renderShell();
+}
+
+async function loadSessions() {
+  state.sessions = (await api("/api/sessions")).sessions || [];
+  renderThreads();
+}
+
+async function loadSession(id = state.activeSessionId) {
+  if (!id) {
+    state.session = null;
+  } else {
+    try {
+      const { session } = await api(`/api/session?id=${encodeURIComponent(id)}`);
+      if (state.activeSessionId !== id) return; // the user switched meanwhile
+      state.session = session;
+    } catch (err) {
+      // A brand-new conversation only reaches the disk when its run starts.
+      if (!runOf(id)) {
+        if (state.activeSessionId === id) state.activeSessionId = null;
+        state.session = null;
+      }
+      if (err.status !== 404) throw err;
+    }
+  }
+  renderTimeline();
+  renderOverview();
+}
+
+export async function loadProfiles() {
+  state.profiles = (await api("/api/profiles")).profiles || [];
+  renderComposerSelects();
+}
+
+export async function loadImages() {
+  state.images = (await api("/api/images")).images || [];
+  $("left-images-count").textContent = state.images.length;
+}
+
+async function loadTelemetry() {
+  state.telemetry = (await api("/api/telemetry")).telemetry || [];
+  renderTelemetry();
+}
+
+export async function loadSwarms() {
+  state.swarms = (await api("/api/swarms")).swarms || [];
+  renderSwarmPanel();
+}
+
+async function loadFilesAndDiff() {
+  const [files, diff] = await Promise.allSettled([api("/api/files"), api("/api/diff")]);
+  if (files.status === "fulfilled") {
+    state.files = files.value.files || [];
+    $("insp-files-badge").textContent = state.files.filter((f) => !f.is_dir).length;
+    renderFilesTree();
+  }
+  if (diff.status === "fulfilled") {
+    state.diff = diff.value;
+    $("insp-diff-badge").textContent = (state.diff.changed || []).length;
+    renderDiffPanel();
+  }
+}
+
+async function loadAll() {
+  try {
+    await Promise.all([loadStatus(), loadSessions(), loadProfiles(), loadTelemetry(), loadImages(), loadSwarms()]);
+    if (!state.activeSessionId) {
+      const here = state.sessions.find((s) => s.workdir === state.status.workdir);
+      if (here) state.activeSessionId = here.id;
+    }
+    await loadSession();
+    renderThreads();
+    loadFilesAndDiff();
+  } catch (err) {
+    toast("Erro ao carregar o Sweat Harness", err.message, false);
+  }
+}
+
+/** Collapses bursts of events into a single request. */
+function debounced(fn, ms) {
+  let timer;
+  return () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => Promise.resolve(fn()).catch(() => {}), ms);
   };
+}
+const refreshStatus = debounced(loadStatus, 150);
+const refreshSessions = debounced(loadSessions, 200);
+const refreshFiles = debounced(loadFilesAndDiff, 500);
 
-  function esc(s) {
-    return String(s ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+// ---- LIVE RUNS ----
+
+const runOf = (sessionId) => [...state.runs.values()].find((r) => sessionId && r.session_id === sessionId);
+const activeRun = () => runOf(state.activeSessionId);
+const swarmRun = () => [...state.runs.values()].find((r) => r.kind === "swarm");
+
+function track(runId, init = {}) {
+  let run = state.runs.get(runId);
+  if (!run) {
+    run = { run_id: runId, kind: "chat", session_id: null, prompt: "", worker: "", segments: [], approvals: new Map(), lanes: new Map() };
+    state.runs.set(runId, run);
   }
+  return Object.assign(run, init);
+}
 
-  function relTime(ms) {
-    if (!ms) return "";
-    const diff = Math.max(0, Date.now() - ms);
-    const sec = Math.floor(diff / 1000);
-    if (sec < 60) return "agora";
-    const min = Math.floor(sec / 60);
-    if (min < 60) return `${min}m`;
-    const hr = Math.floor(min / 60);
-    if (hr < 24) return `${hr}h`;
-    return `${Math.floor(hr / 24)}d`;
+/** After a page reload or lost events the server's view is the source of truth. */
+function syncRuns(list) {
+  const alive = new Set(list.map((r) => r.run_id));
+  for (const id of state.runs.keys()) {
+    if (!alive.has(id) && !state.runs.get(id).pending) state.runs.delete(id);
   }
-
-  function toast(title, detail = "", ok = true) {
-    const el = document.createElement("div");
-    el.className = `toast ${ok ? "ok" : ""}`;
-    el.innerHTML = `<div class="toast-title">${esc(title)}</div>${
-      detail ? `<div class="toast-detail mono">${esc(detail)}</div>` : ""
-    }`;
-    $("toast-root").appendChild(el);
-    setTimeout(() => el.remove(), 4200);
-  }
-
-  async function api(path, opts = {}) {
-    const init = {
-      method: opts.method || "GET",
-      headers: { "Content-Type": "application/json" },
-    };
-    if (opts.body !== undefined) init.body = JSON.stringify(opts.body);
-    const resp = await fetch(path, init);
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || data.ok === false) {
-      throw new Error(data.error || `HTTP ${resp.status}`);
+  for (const r of list) {
+    if (r.kind === "edit" || r.kind === "test") continue;
+    const known = state.runs.get(r.run_id);
+    const run = track(r.run_id, { kind: r.kind, session_id: r.session_id, prompt: r.prompt, pending: false });
+    if (!known) {
+      run.worker = r.live.worker;
+      run.segments = r.live.tools.map((t) => ({ type: "tool", ...t }));
+      if (r.live.output) run.segments.push({ type: "text", text: r.live.output });
     }
-    return data;
+    run.approvals = new Map(r.approvals.map((a) => [a.approval_id, a]));
   }
+  renderRunState();
+  renderLive();
+  renderApprovals();
+}
 
-  // Lightweight GitHub-Flavored Markdown renderer (code blocks, inline code, headings, lists, bold)
-  function renderMarkdown(raw) {
-    const text = String(raw || "");
-    const blocks = [];
-    const placeholder = text.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
-      const idx = blocks.length;
-      blocks.push(`<pre><code class="lang-${esc(lang)}">${esc(code.trimEnd())}</code></pre>`);
-      return `\u0000CODEBLOCK_${idx}\u0000`;
-    });
+const HANDLERS = {
+  "run.started": (run, p, sid) => {
+    Object.assign(run, { kind: p.kind, session_id: sid, prompt: run.prompt || p.prompt, pending: false });
+    renderRunState();
+    refreshSessions();
+  },
+  "run.attempt.started": (run, p) => {
+    run.worker = p.worker;
+  },
+  "run.delta": (run, p) => {
+    const last = run.segments[run.segments.length - 1];
+    if (last && last.type === "text") last.text += p.text;
+    else run.segments.push({ type: "text", text: p.text });
+  },
+  "run.tool.started": (run, p) => {
+    run.segments.push({ type: "tool", id: p.id, name: p.name, detail: p.detail, status: "running", output: "" });
+  },
+  "run.tool.finished": (run, p) => {
+    const tool = run.segments.findLast((s) => s.type === "tool" && s.id === p.id);
+    if (tool) Object.assign(tool, { status: p.ok ? "ok" : "error", output: p.output });
+  },
+  "run.failover": (run, p) => {
+    run.segments = run.segments.filter((s) => s.type !== "text");
+    run.segments.push({ type: "failover", from: p.from, to: p.to, reason: p.reason });
+  },
+};
 
-    const lines = placeholder.split("\n");
-    let html = "";
-    let inList = false;
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (trimmed.startsWith("\u0000CODEBLOCK_")) {
-        if (inList) { html += "</ul>"; inList = false; }
-        const idx = Number(trimmed.replace(/\u0000CODEBLOCK_(\d+)\u0000/, "$1"));
-        html += blocks[idx] || "";
-        continue;
+function onRunEvent(kind, ev) {
+  const p = ev.payload;
+  if (kind === "run.approval_required" || kind === "run.approval_resolved") {
+    const run = track(p.run_id, ev.session_id ? { session_id: ev.session_id } : {});
+    if (kind === "run.approval_required") {
+      run.approvals.set(p.approval_id, p);
+      if (ev.session_id && ev.session_id !== state.activeSessionId) {
+        toast("Aprovação pendente em outra conversa", p.resource);
       }
-      if (/^#{1,3}\s+/.test(trimmed)) {
-        if (inList) { html += "</ul>"; inList = false; }
-        const lvl = trimmed.match(/^(#+)/)[1].length;
-        html += `<h${lvl}>${inlineMd(trimmed.slice(lvl + 1))}</h${lvl}>`;
-        continue;
-      }
-      if (/^[-*]\s+/.test(trimmed)) {
-        if (!inList) { html += "<ul>"; inList = true; }
-        html += `<li>${inlineMd(trimmed.slice(2))}</li>`;
-        continue;
-      }
-      if (inList && trimmed === "") {
-        html += "</ul>";
-        inList = false;
-        continue;
-      }
-      if (trimmed !== "") {
-        html += `<p>${inlineMd(line)}</p>`;
-      }
-    }
-    if (inList) html += "</ul>";
-    return html || `<p class="muted-xs">(vazio)</p>`;
-  }
-
-  function inlineMd(s) {
-    return esc(s)
-      .replace(/`([^`]+)`/g, "<code>$1</code>")
-      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-      .replace(/\*([^*]+)\*/g, "<em>$1</em>");
-  }
-
-  function activeSession() {
-    return state.sessions.find((s) => s.id === state.activeSessionId) || null;
-  }
-
-  // ---- DATA LOADERS ----
-  async function loadAll() {
-    try {
-      const [st, sess, prof, tel, imgs] = await Promise.all([
-        api("/api/status"),
-        api("/api/sessions"),
-        api("/api/profiles"),
-        api("/api/telemetry"),
-        api("/api/images"),
-      ]);
-      state.status = st;
-      state.sessions = sess.sessions || [];
-      state.profiles = prof.profiles || [];
-      state.telemetry = tel.telemetry || [];
-      state.images = imgs.images || [];
-      if (!state.activeSessionId && state.sessions.length > 0) {
-        state.activeSessionId = state.sessions[0].id;
-      }
-      renderWorkspace();
-      loadFilesAndDiff();
-    } catch (err) {
-      toast("Erro ao conectar ao Sweat Harness", err.message, false);
-    }
-  }
-
-  async function loadFilesAndDiff() {
-    const [filesRes, diffRes] = await Promise.allSettled([api("/api/files"), api("/api/diff")]);
-    if (filesRes.status === "fulfilled") {
-      state.files = filesRes.value.files || [];
-      $("insp-files-badge").textContent = String(state.files.filter((f) => !f.is_dir).length);
-      renderFilesTree();
-    }
-    if (diffRes.status === "fulfilled") {
-      state.diff = diffRes.value;
-      $("insp-diff-badge").textContent = String((state.diff.changed || []).length);
-      renderDiffPanel();
-    }
-  }
-
-  // ---- RENDERING ----
-  function renderWorkspace() {
-    const st = state.status;
-    if (!st) return;
-    const m = st.manifest || {};
-    const sess = activeSession();
-
-    $("crumb-project-name").textContent = st.project_name || "workspace";
-    $("crumb-thread-title").textContent = sess ? sess.title || "Nova conversa" : "Nova conversa";
-    $("proxy-short").textContent = `Proxy ${st.bind_url.replace("http://", "")}/v1`;
-
-    $("left-profiles-count").textContent = String(state.profiles.length);
-    $("left-workers-count").textContent = String(Object.keys(m.workers || {}).length);
-    $("left-images-count").textContent = String(state.images.length);
-    $("left-swarm-badge").textContent = (m.swarm && m.swarm.isolation === "git-worktree") ? "WT" : "DIR";
-    $("insp-tasks-badge").textContent = String(state.telemetry.length);
-    $("insp-swarm-badge").textContent = String(state.swarmRuns.length);
-
-    // Populate Composer worker selector
-    const workerSel = $("composer-worker");
-    const prevW = workerSel.value;
-    const chain = (m.routing && m.routing.default_chain) || [];
-    const workerOpts = [
-      `<option value="">Auto-Failover (${esc(chain.slice(0, 2).join(" → ") || "chain")})</option>`,
-    ];
-    Object.entries(m.workers || {}).forEach(([id, w]) => {
-      workerOpts.push(`<option value="${esc(id)}">${esc(id)} · ${esc(w.model || w.command || w.type)}</option>`);
-    });
-    workerSel.innerHTML = workerOpts.join("");
-    if (prevW) workerSel.value = prevW;
-
-    // Populate Composer profile selector
-    const profSel = $("composer-profile");
-    const prevP = profSel.value;
-    profSel.innerHTML = state.profiles
-      .map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`)
-      .join("");
-    if (prevP) profSel.value = prevP;
-
-    renderThreadsSidebar();
-    renderTimeline();
-    renderOverviewPanel();
-    renderTelemetryPanel();
-    renderSwarmPanel();
-  }
-
-  function renderThreadsSidebar() {
-    const running = state.sessions.filter((s) => s.status === "running");
-    const idle = state.sessions.filter((s) => s.status !== "running");
-
-    $("group-running-wrap").hidden = running.length === 0;
-    $("threads-running").innerHTML = running.map((s) => threadItemHtml(s, true)).join("");
-    $("threads-idle").innerHTML = idle.length
-      ? idle.map((s) => threadItemHtml(s, false)).join("")
-      : `<div class="muted-xs" style="padding:6px 9px;">Nenhuma conversa ainda.</div>`;
-
-    document.querySelectorAll(".thread-item").forEach((el) => {
-      el.addEventListener("click", (ev) => {
-        if (ev.target.closest(".thread-del")) return;
-        state.activeSessionId = el.dataset.id;
-        renderWorkspace();
-      });
-    });
-    document.querySelectorAll(".thread-del").forEach((btn) => {
-      btn.addEventListener("click", async (ev) => {
-        ev.stopPropagation();
-        await api("/api/sessions/delete", { method: "POST", body: { session_id: btn.dataset.id } });
-        if (state.activeSessionId === btn.dataset.id) state.activeSessionId = null;
-        loadAll();
-      });
-    });
-  }
-
-  function threadItemHtml(s, isRunning) {
-    const active = s.id === state.activeSessionId ? "active" : "";
-    return `<div class="thread-item ${active}" data-id="${esc(s.id)}">
-      ${isRunning ? `<span class="thread-running-dot"></span>` : ""}
-      <span class="thread-title">${esc(s.title || "Nova conversa")}</span>
-      <span class="thread-time mono">${relTime(s.updated_at_ms)}</span>
-      <button class="thread-del" data-id="${esc(s.id)}" title="Excluir conversa">✕</button>
-    </div>`;
-  }
-
-  function renderTimeline() {
-    const sess = activeSession();
-    const msgs = (sess && sess.messages) || [];
-    $("empty-stage").hidden = msgs.length > 0 || state.running;
-    const list = $("messages-list");
-    const dots = $("turn-dots");
-
-    let html = "";
-    let dotCount = 0;
-
-    for (let i = 0; i < msgs.length; i++) {
-      const m = msgs[i];
-      if (m.role === "user") {
-        dotCount++;
-        html += `<div class="msg-user-wrap" id="turn-${dotCount}">
-          <div class="msg-user-pill">${esc(m.content)}</div>
-        </div>`;
-      } else if (m.role === "assistant") {
-        const isLast = i === msgs.length - 1;
-        const timeline = sess.failover_timeline || "completed";
-        const snap = sess.snapshots && sess.snapshots.length ? sess.snapshots[0] : "";
-        const attemptsHtml = (sess.attempts || [])
-          .map(
-            (a) => `<div class="mono">• [${esc(a.status)}] ${esc(a.worker_id)} (${esc(a.model)}) · ${a.elapsed_ms}ms · ${a.prompt_tokens + a.completion_tokens} tok${a.error_message ? ` — ${esc(a.error_message)}` : ""}</div>`
-          )
-          .join("");
-        html += `<div class="msg-assistant">
-          ${isLast && (sess.attempts || []).length ? `<details class="turn-trace">
-            <summary>▸ Executado via <span class="mono">${esc(timeline)}</span> · ${(sess.total_prompt_tokens || 0) + (sess.total_completion_tokens || 0)} tok</summary>
-            <div class="turn-trace-body">${attemptsHtml}</div>
-          </details>` : ""}
-          <div class="md-body">${renderMarkdown(m.content)}</div>
-          <div class="msg-actions">
-            <button class="msg-act-btn" data-copy-idx="${i}">Copiar</button>
-            ${snap ? `<button class="msg-act-btn danger" data-undo-snap="${esc(snap)}">Desfazer snapshot</button>` : ""}
-            <button class="msg-act-btn" data-open-xray="1">Raio-X</button>
-            <span class="mono">${relTime(m.created_at_ms)}</span>
-          </div>
-        </div>`;
-      } else if (m.role === "tool" || m.role === "system") {
-        html += `<details class="turn-trace">
-          <summary>▸ ${m.role === "tool" ? `Ferramenta: ${esc(m.tool_name || "tool")}` : "Atualização do Harness"}</summary>
-          <div class="turn-trace-body mono">${esc(m.content.slice(0, 1200))}</div>
-        </details>`;
-      }
-    }
-
-    if (state.running) {
-      html += `<div class="working-line">
-        <span class="spinner-dot"></span>
-        <span>${state.swarmMode ? "Orquestrando Universal Swarm em worktrees paralelos..." : "Trabalhando com Auto-Failover & Snapshot ativo..."}</span>
-      </div>`;
-    }
-
-    list.innerHTML = html;
-
-    // Render subtle vertical turn dots (like Antigravity print)
-    dots.innerHTML = Array.from({ length: Math.min(dotCount, 18) }, (_, idx) => {
-      const n = idx + 1;
-      return `<div class="turn-dot ${n === dotCount ? "active" : ""}" data-jump="turn-${n}" title="Ir para turno ${n}"></div>`;
-    }).join("");
-    dots.querySelectorAll("[data-jump]").forEach((d) => {
-      d.addEventListener("click", () => {
-        const target = $(d.dataset.jump);
-        if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
-      });
-    });
-
-    list.querySelectorAll("[data-copy-idx]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const msg = msgs[Number(btn.dataset.copyIdx)];
-        if (msg && navigator.clipboard) {
-          navigator.clipboard.writeText(msg.content);
-          toast("Copiado para a área de transferência");
-        }
-      });
-    });
-    list.querySelectorAll("[data-undo-snap]").forEach((btn) => {
-      btn.addEventListener("click", () => rollbackSnapshot(btn.dataset.undoSnap));
-    });
-    list.querySelectorAll("[data-open-xray]").forEach((btn) => {
-      btn.addEventListener("click", () => selectInspectorPanel("overview"));
-    });
-
-    const sc = $("timeline-scroll");
-    sc.scrollTop = sc.scrollHeight;
-  }
-
-  function renderOverviewPanel() {
-    const m = (state.status && state.status.manifest) || {};
-    const chain = (m.routing && m.routing.default_chain) || [];
-    $("overview-chain").innerHTML = chain.length
-      ? chain.map((w) => `<span class="chain-pill">${esc(w)}</span>`).join("<span>→</span>")
-      : `<span class="muted-xs">Sem cadeia configurada</span>`;
-
-    const sess = activeSession();
-    const snaps = (sess && sess.snapshots) || [];
-    $("overview-snapshots").innerHTML = snaps.length
-      ? snaps.slice(-3).reverse().map((s) => `<div>• ${esc(s.slice(0, 12))}</div>`).join("")
-      : "Nenhum snapshot capturado ainda.";
-
-    const ctx = state.latestContext;
-    const colors = ["#DC2626", "#E11D48", "#F97316", "#38BDF8", "#A855F7"];
-    if (!ctx) {
-      $("insp-tokens-badge").textContent = sess
-        ? String((sess.total_prompt_tokens || 0) + (sess.total_completion_tokens || 0))
-        : "0";
-      $("xray-pct").textContent = "pronto";
-      $("xray-bar").innerHTML = `<div style="width:100%;background:#18181D;"></div>`;
-      $("xray-buckets").innerHTML = `<div class="muted-xs">Envie uma mensagem para medir tokens por categoria.</div>`;
-      return;
-    }
-    $("insp-tokens-badge").textContent = String(ctx.total_tokens);
-    $("xray-pct").textContent = `${ctx.utilization_pct.toFixed(1)}%`;
-    const total = Math.max(ctx.total_tokens, 1);
-    $("xray-bar").innerHTML = (ctx.buckets || [])
-      .map((b, i) => `<div style="width:${Math.max((b.tokens / total) * 100, b.tokens ? 3 : 0)}%;background:${colors[i % colors.length]};"></div>`)
-      .join("");
-    $("xray-buckets").innerHTML = (ctx.buckets || [])
-      .map((b, i) => `<div class="ctx-bucket-row mono">
-        <span><span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${colors[i % colors.length]};margin-right:6px;"></span>${esc(b.label)}</span>
-        <span>${b.tokens}</span>
-      </div>`)
-      .join("");
-  }
-
-  function renderDiffPanel() {
-    if (!state.diff) return;
-    $("diff-branch").textContent = `git · ${state.diff.branch || "no-git"}`;
-    const changed = state.diff.changed || [];
-    $("diff-files-list").innerHTML = changed.length
-      ? changed.map((c) => `<div class="file-row mono"><span style="color:#FCA5A5;">${esc(c.code)}</span> ${esc(c.path)}</div>`).join("")
-      : `<div class="muted-xs">Working tree limpo.</div>`;
-
-    const raw = state.diff.diff || "";
-    if (!raw.trim()) {
-      $("diff-viewer").textContent = "Sem alterações pendentes no workspace.";
-      return;
-    }
-    $("diff-viewer").innerHTML = raw
-      .split("\n")
-      .map((line) => {
-        if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-add">${esc(line)}</span>`;
-        if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-del">${esc(line)}</span>`;
-        if (line.startsWith("@@")) return `<span class="diff-hunk">${esc(line)}</span>`;
-        return esc(line);
-      })
-      .join("\n");
-  }
-
-  function renderFilesTree() {
-    const q = ($("files-filter").value || "").trim().toLowerCase();
-    const list = state.files
-      .filter((f) => !f.is_dir && (!q || f.path.toLowerCase().includes(q)))
-      .slice(0, 140);
-    $("files-tree").innerHTML = list.length
-      ? list.map((f) => `<button class="file-row mono" data-open-file="${esc(f.path)}">${esc(f.path)}</button>`).join("")
-      : `<div class="muted-xs">Nenhum arquivo encontrado.</div>`;
-    $("files-tree").querySelectorAll("[data-open-file]").forEach((btn) => {
-      btn.addEventListener("click", () => openFilePreview(btn.dataset.openFile));
-    });
-  }
-
-  async function openFilePreview(path) {
-    try {
-      const res = await api(`/api/file?path=${encodeURIComponent(path)}`);
-      state.previewFilePath = path;
-      $("file-preview-wrap").hidden = false;
-      $("file-preview-name").textContent = path;
-      $("file-preview-content").textContent = res.content;
-    } catch (err) {
-      toast("Erro ao ler arquivo", err.message, false);
-    }
-  }
-
-  function renderSwarmPanel() {
-    const el = $("insp-swarm-lanes");
-    if (!state.swarmRuns.length) {
-      el.innerHTML = `<div class="muted-xs">Nenhum Swarm executado nesta sessão. Ative ⚡ Swarm no compositor ou digite /swarm.</div>`;
-      return;
-    }
-    const latest = state.swarmRuns[0];
-    el.innerHTML = (latest.workers || [])
-      .map(
-        (w) => `<div class="modal-card">
-          <div class="panel-title">
-            <span class="mono">${esc(w.task_id)}</span>
-            <span class="muted-xs mono">${esc(w.status)}</span>
-          </div>
-          <div class="muted-xs">${esc(w.title)}</div>
-          <div class="muted-xs mono">${esc(w.isolation_mode)} · ${esc(w.failover_timeline)}</div>
-        </div>`
-      )
-      .join("");
-  }
-
-  function renderTelemetryPanel() {
-    const el = $("insp-telemetry-feed");
-    if (!state.telemetry.length) {
-      el.innerHTML = `<div class="muted-xs">Sem eventos recentes.</div>`;
-      return;
-    }
-    el.innerHTML = state.telemetry
-      .slice(0, 25)
-      .map(
-        (t) => `<div class="file-row mono" title="${esc(t.detail)}">
-          <span style="color:${t.category === "failover" ? "#FCA5A5" : "#A1A1AA"};">[${esc(t.category)}]</span> ${esc(t.name)} · ${t.elapsed_ms}ms
-        </div>`
-      )
-      .join("");
-  }
-
-  // ---- ACTIONS ----
-  function selectInspectorPanel(name) {
-    state.activePanel = name;
-    $("right-rail").classList.remove("collapsed");
-    document.querySelectorAll(".insp-row").forEach((r) => r.classList.toggle("active", r.dataset.panel === name));
-    document.querySelectorAll(".insp-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${name}`));
-    if (name === "review" || name === "files") loadFilesAndDiff();
-  }
-
-  async function createNewThread() {
-    try {
-      const res = await api("/api/sessions/new", {
-        method: "POST",
-        body: { profile: $("composer-profile").value || "default-coder" },
-      });
-      state.activeSessionId = res.session.id;
-      await loadAll();
-      $("composer-input").focus();
-    } catch (err) {
-      toast("Erro ao criar conversa", err.message, false);
-    }
-  }
-
-  async function rollbackSnapshot(treeId) {
-    try {
-      const res = await api("/api/rollback", { method: "POST", body: { tree_id: treeId } });
-      toast("Rollback concluído", `${(res.restored || []).length} arquivo(s) restaurado(s)`);
-      loadFilesAndDiff();
-    } catch (err) {
-      toast("Falha no rollback", err.message, false);
-    }
-  }
-
-  async function sendComposer() {
-    const input = $("composer-input");
-    const raw = input.value.trim();
-    if (!raw || state.running) return;
-    hideSlashPopover();
-
-    // Handle slash commands directly (OpenCode style!)
-    if (raw.startsWith("/")) {
-      const [cmd, ...rest] = raw.split(/\s+/);
-      const argText = rest.join(" ").trim();
-      input.value = "";
-      autoResizeComposer();
-      switch (cmd.toLowerCase()) {
-        case "/new": return createNewThread();
-        case "/harness": return openForgeModal();
-        case "/models": return openWorkersModal();
-        case "/diff": return selectInspectorPanel("review");
-        case "/files": return selectInspectorPanel("files");
-        case "/terminal": return selectInspectorPanel("terminal");
-        case "/probe": return runSmartProbe();
-        case "/cd":
-          if (argText) return switchWorkdir(argText);
-          return openWorkdirModal();
-        case "/undo": {
-          const s = activeSession();
-          const snap = s && s.snapshots && s.snapshots[0];
-          if (!snap) return toast("Nenhum snapshot disponível nesta conversa", "", false);
-          return rollbackSnapshot(snap);
-        }
-        case "/compact": {
-          if (!state.activeSessionId) return toast("Nenhuma conversa ativa", "", false);
-          const res = await api("/api/sessions/compact", {
-            method: "POST",
-            body: { session_id: state.activeSessionId },
-          });
-          toast("Conversa compactada", `${res.before} → ${res.after} mensagens`);
-          return loadAll();
-        }
-        case "/image":
-          if (argText) return generateImageQuick(argText);
-          return openImagesModal();
-        case "/swarm":
-          if (argText) return launchSwarm(argText, false);
-          return openSwarmModal();
-        default:
-          break;
-      }
-    }
-
-    input.value = "";
-    autoResizeComposer();
-
-    if (state.swarmMode) {
-      return launchSwarm(raw, false);
-    }
-
-    state.running = true;
-    $("btn-send").disabled = true;
-    renderTimeline();
-
-    try {
-      const data = await api("/api/run", {
-        method: "POST",
-        body: {
-          session_id: state.activeSessionId || "",
-          prompt: raw,
-          profile: $("composer-profile").value || "default-coder",
-          worker: $("composer-worker").value || "",
-          smart_route: true,
-          auto_approve: $("composer-mode").value === "turbo",
-        },
-      });
-      const r = data.result;
-      state.activeSessionId = r.session_id;
-      state.latestContext = r.context_usage;
-      if (r.exit_code === 2) {
-        toast("Limite de cota atingido em toda a cadeia", r.failover_timeline, false);
-      } else if (r.exit_code !== 0) {
-        toast("Turno finalizado com alerta", r.failover_timeline, false);
-      }
-    } catch (err) {
-      toast("Erro na execução", err.message, false);
-    } finally {
-      state.running = false;
-      $("btn-send").disabled = false;
-      await loadAll();
-    }
-  }
-
-  async function launchSwarm(goal, merge) {
-    state.running = true;
-    $("btn-send").disabled = true;
-    selectInspectorPanel("swarm");
-    renderTimeline();
-    try {
-      const data = await api("/api/swarm", { method: "POST", body: { goal, merge } });
-      state.swarmRuns.unshift(data.swarm);
-      toast("Universal Swarm concluído", data.swarm.merge_summary);
-    } catch (err) {
-      toast("Falha no Swarm", err.message, false);
-    } finally {
-      state.running = false;
-      $("btn-send").disabled = false;
-      await loadAll();
-    }
-  }
-
-  async function runSmartProbe() {
-    try {
-      const res = await api("/api/probe", { method: "POST", body: {} });
-      const total = (res.results || []).reduce((acc, r) => acc + (r.models || []).length, 0);
-      toast("Smart Probing concluído (0 tokens)", `${total} modelo(s) descoberto(s)`);
-      loadAll();
-    } catch (err) {
-      toast("Erro no Smart Probing", err.message, false);
-    }
-  }
-
-  async function switchWorkdir(path) {
-    try {
-      await api("/api/workdir", { method: "POST", body: { path } });
-      toast("Workspace atualizado", path);
-      closeModal();
-      loadAll();
-    } catch (err) {
-      toast("Pasta inválida", err.message, false);
-    }
-  }
-
-  async function generateImageQuick(prompt) {
-    toast("Gerando imagem via sweat-mcp-image...", prompt.slice(0, 60));
-    try {
-      const res = await api("/api/image", { method: "POST", body: { prompt, aspect_ratio: "1:1" } });
-      toast("Imagem salva no workspace", res.image.output_path);
-      loadAll();
-    } catch (err) {
-      toast("Falha na geração de imagem", err.message, false);
-    }
-  }
-
-  // ---- SLASH & @MENTION POPOVER ----
-  function updateSlashPopover() {
-    const val = $("composer-input").value;
-    if (val.startsWith("/") && !val.includes("\n") && !val.includes(" ")) {
-      const q = val.toLowerCase();
-      state.slashItems = SLASH_COMMANDS.filter((c) => c.name.startsWith(q)).map((c) => ({
-        kind: "slash",
-        label: c.name,
-        desc: c.desc,
-        insert: c.args ? `${c.name} ` : c.name,
-      }));
-      state.slashIndex = 0;
-      renderSlashPopover();
-      return;
-    }
-    const atMatch = val.match(/@([\w./-]*)$/);
-    if (atMatch) {
-      const q = atMatch[1].toLowerCase();
-      state.slashItems = state.files
-        .filter((f) => !f.is_dir && (!q || f.path.toLowerCase().includes(q)))
-        .slice(0, 12)
-        .map((f) => ({
-          kind: "file",
-          label: `@${f.path}`,
-          desc: `${f.size} B`,
-          insert: `@${f.path} `,
-        }));
-      state.slashIndex = 0;
-      renderSlashPopover();
-      return;
-    }
-    hideSlashPopover();
-  }
-
-  function renderSlashPopover() {
-    const pop = $("slash-popover");
-    if (!state.slashItems.length) {
-      pop.hidden = true;
-      return;
-    }
-    pop.hidden = false;
-    pop.innerHTML = state.slashItems
-      .map(
-        (it, idx) => `<button class="slash-item ${idx === state.slashIndex ? "selected" : ""}" data-sidx="${idx}">
-          <span class="slash-name">${esc(it.label)}</span>
-          <span class="muted-xs">${esc(it.desc)}</span>
-        </button>`
-      )
-      .join("");
-    pop.querySelectorAll("[data-sidx]").forEach((btn) => {
-      btn.addEventListener("click", () => applySlashItem(Number(btn.dataset.sidx)));
-    });
-  }
-
-  function applySlashItem(idx) {
-    const it = state.slashItems[idx];
-    if (!it) return;
-    const inp = $("composer-input");
-    if (it.kind === "slash") {
-      inp.value = it.insert;
-      hideSlashPopover();
-      if (!it.insert.endsWith(" ")) sendComposer();
-      else inp.focus();
     } else {
-      inp.value = inp.value.replace(/@[\w./-]*$/, it.insert);
-      hideSlashPopover();
-      inp.focus();
+      run.approvals.delete(p.approval_id);
     }
-    autoResizeComposer();
+    renderApprovals();
+    renderThreads();
+    return;
   }
-
-  function hideSlashPopover() {
-    state.slashItems = [];
-    $("slash-popover").hidden = true;
+  if (kind === "run.completed") return onRunCompleted(ev);
+  if (kind === "run.started" && ["test", "edit", "shell", "forge"].includes(p.kind)) return;
+  // Tests and shell commands are not tracked, so their later events are ignored here.
+  if (kind !== "run.started" && !state.runs.has(p.run_id)) return;
+  const run = track(p.run_id);
+  if (p.lane) {
+    const lane = run.lanes.get(p.lane) || { text: "", tool: "", worker: "" };
+    if (kind === "run.delta") lane.text = (lane.text + p.text).slice(-1500);
+    if (kind === "run.tool.started") lane.tool = `${p.name} ${p.detail}`;
+    if (kind === "run.attempt.started") lane.worker = p.worker;
+    run.lanes.set(p.lane, lane);
+    if (run.kind === "swarm") scheduleSwarm();
+    else if (run.session_id === state.activeSessionId) scheduleLive();
+    return;
   }
+  HANDLERS[kind](run, p, ev.session_id);
+  if (run.session_id && run.session_id === state.activeSessionId) scheduleLive();
+}
 
-  function autoResizeComposer() {
-    const inp = $("composer-input");
-    inp.style.height = "auto";
-    inp.style.height = `${Math.min(inp.scrollHeight, 180)}px`;
+async function onRunCompleted(ev) {
+  const p = ev.payload;
+  const run = state.runs.get(p.run_id);
+  state.runs.delete(p.run_id);
+  if (p.kind === "swarm") {
+    if (p.ok) toast("Universal Swarm concluído", p.result.merge_summary, p.result.status === "completed");
+    else toast("Falha no Swarm", p.error, false);
+    loadSwarms();
   }
-
-  // ---- MODALS (Power features kept clean out of the main canvas) ----
-  function openModal(title, html) {
-    $("modal-title").textContent = title;
-    $("modal-body").innerHTML = html;
-    $("modal-backdrop").hidden = false;
-  }
-  function closeModal() {
-    $("modal-backdrop").hidden = true;
-  }
-
-  function openWorkdirModal() {
-    const cur = (state.status && state.status.workdir) || "";
-    openModal(
-      "Abrir Pasta / Trocar Projeto",
-      `<div class="field">
-        <label>Caminho absoluto do projeto (carrega automaticamente sweat.yaml se existir)</label>
-        <input id="m-workdir-path" class="mono" value="${esc(cur)}" />
-      </div>
-      <div class="btn-row">
-        <button class="btn btn-ghost" id="m-cancel">Cancelar</button>
-        <button class="btn btn-primary" id="m-workdir-go">Abrir Pasta</button>
-      </div>`
-    );
-    $("m-cancel").onclick = closeModal;
-    $("m-workdir-go").onclick = () => switchWorkdir($("m-workdir-path").value.trim());
-  }
-
-  function openWorkersModal() {
-    const m = (state.status && state.status.manifest) || {};
-    const probed = (state.status && state.status.probed_routers) || {};
-    const workersHtml = Object.entries(m.workers || {})
-      .map(
-        ([id, w]) => `<div class="modal-card">
-          <div class="panel-title">
-            <span class="mono">${esc(id)}</span>
-            <span class="muted-xs mono">${esc(w.type)} · ${esc(w.role || "general")}</span>
-          </div>
-          <div class="muted-xs mono">${esc(w.type === "cli-bridge" ? `${w.command || ""} ${(w.args || []).join(" ")}` : `${w.model || "auto"} @ ${w.router || w.base_url || ""}`)}</div>
-        </div>`
-      )
-      .join("");
-    const probedHtml = Object.values(probed)
-      .map(
-        (r) => `<div class="modal-card">
-          <div class="panel-title"><span class="mono">${esc(r.router_id)}</span><span class="muted-xs mono">${(r.models || []).length} modelos · ${r.elapsed_ms}ms</span></div>
-          <div class="muted-xs mono">${esc((r.models || []).slice(0, 12).join(", ") || r.error || "sem modelos")}</div>
-        </div>`
-      )
-      .join("");
-
-    openModal(
-      "Workers Híbridos & Smart Probing (0 Tokens)",
-      `<div class="modal-card">
-        <div class="panel-title"><span>Adicionar Router OpenAI / OpenRouter / Ollama</span><button class="link-btn" id="m-probe-all">Probar Todos (0 Tokens)</button></div>
-        <div class="row-2">
-          <div class="field"><label>ID</label><input id="m-rid" class="mono" placeholder="openrouter" /></div>
-          <div class="field"><label>API Key Env</label><input id="m-rkey" class="mono" placeholder="OPENROUTER_API_KEY" /></div>
-        </div>
-        <div class="field"><label>Base URL</label><input id="m-rurl" class="mono" placeholder="https://openrouter.ai/api/v1" /></div>
-        <div class="btn-row"><button class="btn btn-primary" id="m-rsave">Salvar &amp; Descobrir Modelos</button></div>
-      </div>
-      <div><strong>Workers configurados</strong></div>
-      ${workersHtml || `<div class="muted-xs">Nenhum worker configurado.</div>`}
-      <div><strong>Modelos descobertos (cache local)</strong></div>
-      ${probedHtml || `<div class="muted-xs">Clique em "Probar Todos" para listar modelos sem gastar tokens.</div>`}`
-    );
-
-    $("m-probe-all").onclick = async () => {
-      await runSmartProbe();
-      openWorkersModal();
-    };
-    $("m-rsave").onclick = async () => {
-      const id = $("m-rid").value.trim();
-      const base_url = $("m-rurl").value.trim();
-      const api_key_env = $("m-rkey").value.trim();
-      if (!id || !base_url) return toast("Informe ID e Base URL", "", false);
-      try {
-        await api("/api/config/router", { method: "POST", body: { id, base_url, api_key_env, auto_discover_models: true } });
-        toast(`Router '${id}' salvo e sondado`);
-        await loadAll();
-        openWorkersModal();
-      } catch (err) {
-        toast("Erro ao salvar router", err.message, false);
-      }
-    };
-  }
-
-  function openForgeModal() {
-    const listHtml = state.profiles
-      .map(
-        (p) => `<div class="modal-card">
-          <div class="panel-title"><span>${esc(p.name)}</span><span class="muted-xs mono">${esc(p.source)} · ${esc(p.area)}</span></div>
-          <div class="muted-xs">${esc(p.description)}</div>
-        </div>`
-      )
-      .join("");
-    openModal(
-      "Instruction Forge (/harness)",
-      `<div class="modal-card">
-        <div class="row-2">
-          <div class="field"><label>Slug do Perfil</label><input id="m-fid" class="mono" placeholder="rust-reviewer" /></div>
-          <div class="field"><label>Área</label>
-            <select id="m-farea">
-              <option>Backend</option><option>Frontend</option><option>DevOps</option>
-              <option>SQL/Dados</option><option>Game Dev</option><option>Security</option><option>Custom</option>
-            </select>
-          </div>
-        </div>
-        <div class="field"><label>Objetivo e regras do agente</label><textarea id="m-fgoal" rows="3" placeholder="Descreva o perfil especialista..."></textarea></div>
-        <div class="btn-row"><button class="btn btn-primary" id="m-fforge">Forjar em ~/.sweat/profiles/</button></div>
-      </div>
-      <div><strong>Templates Nativos (MIT OpenCode Attribution) &amp; Perfis Salvos</strong></div>
-      ${listHtml}`
-    );
-    $("m-fforge").onclick = async () => {
-      const id = $("m-fid").value.trim();
-      const area = $("m-farea").value;
-      const goal = $("m-fgoal").value.trim();
-      if (!id || !goal) return toast("Informe slug e objetivo", "", false);
-      try {
-        const res = await api("/api/forge", { method: "POST", body: { id, area, goal } });
-        toast(`Perfil '${res.profile.id}' forjado`, res.profile.file_path);
-        await loadAll();
-        openForgeModal();
-      } catch (err) {
-        toast("Erro no Instruction Forge", err.message, false);
-      }
-    };
-  }
-
-  function openSwarmModal() {
-    openModal(
-      "Universal Swarm (git worktree)",
-      `<div class="field">
-        <label>Objetivo para decompor entre múltiplos agentes em paralelo</label>
-        <textarea id="m-swgoal" rows="3" placeholder="Ex: Implementar endpoints, adicionar testes unitários e atualizar documentação em fatias sem conflito..."></textarea>
-      </div>
-      <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;">
-        <input type="checkbox" id="m-swmerge" /> Auto-merge das branches de worktree após concluir (--merge)
-      </label>
-      <div class="btn-row">
-        <button class="btn btn-ghost" id="m-swcancel">Cancelar</button>
-        <button class="btn btn-primary" id="m-swgo">Lançar Swarm Paralelo</button>
-      </div>`
-    );
-    $("m-swcancel").onclick = closeModal;
-    $("m-swgo").onclick = () => {
-      const goal = $("m-swgoal").value.trim();
-      if (!goal) return toast("Informe o objetivo do Swarm", "", false);
-      const merge = $("m-swmerge").checked;
-      closeModal();
-      launchSwarm(goal, merge);
-    };
-  }
-
-  function openImagesModal() {
-    const m = (state.status && state.status.manifest) || {};
-    const imgWorkers = Object.entries(m.image_workers || {}).filter(([k]) => k !== "default");
-    const opts = imgWorkers.map(([k, w]) => `<option value="${esc(k)}">${esc(k)} (${esc(w.provider)} / ${esc(w.model)})</option>`).join("");
-    const gal = state.images.length
-      ? `<div class="gallery-grid">${state.images
-          .map(
-            (img) => `<div class="gallery-card">
-              <img src="/api/image-file?path=${encodeURIComponent(img.output_path)}" alt="${esc(img.prompt)}" />
-              <div class="cap mono">${esc(img.provider)} · ${esc(img.aspect_ratio)}</div>
-            </div>`
-          )
-          .join("")}</div>`
-      : `<div class="muted-xs">Nenhuma imagem gerada ainda.</div>`;
-
-    openModal(
-      "Ponte Multimodal (sweat-mcp-image)",
-      `<div class="modal-card">
-        <div class="row-2">
-          <div class="field"><label>Image Worker</label><select id="m-iworker">${opts}</select></div>
-          <div class="field"><label>Proporção</label><select id="m-iaspect"><option>1:1</option><option>16:9</option><option>9:16</option></select></div>
-        </div>
-        <div class="field"><label>Prompt Visual</label><textarea id="m-iprompt" rows="2" placeholder="Diagrama de arquitetura minimalista dark mode..."></textarea></div>
-        <div class="btn-row"><button class="btn btn-primary" id="m-igo">Gerar Imagem</button></div>
-      </div>
-      <div><strong>Galeria do Workspace</strong></div>
-      ${gal}`
-    );
-    $("m-igo").onclick = async () => {
-      const prompt = $("m-iprompt").value.trim();
-      if (!prompt) return toast("Informe o prompt visual", "", false);
-      try {
-        const res = await api("/api/image", {
-          method: "POST",
-          body: { prompt, worker: $("m-iworker").value, aspect_ratio: $("m-iaspect").value },
-        });
-        toast("Imagem gerada", res.image.output_path);
-        await loadAll();
-        openImagesModal();
-      } catch (err) {
-        toast("Erro na imagem", err.message, false);
-      }
-    };
-  }
-
-  function openSettingsModal() {
-    const st = state.status || {};
-    openModal(
-      "Configurações do Sweat Harness",
-      `<div class="modal-card">
-        <div class="panel-title"><span>Ambiente &amp; Manifesto</span></div>
-        <div class="muted-xs mono">Workspace: ${esc(st.workdir || "")}</div>
-        <div class="muted-xs mono">Manifesto: ${esc(st.manifest_path || "")}</div>
-        <div class="muted-xs mono">Proxy OpenAI: ${esc(st.bind_url || "")}/v1</div>
-        <div class="muted-xs mono">Proxy Anthropic: ${esc(st.bind_url || "")}</div>
-      </div>
-      <div class="btn-row">
-        <button class="btn btn-ghost" id="m-sreload">Recarregar sweat.yaml</button>
-        <button class="btn btn-primary" id="m-sworkers">Gerenciar Workers &amp; Routers</button>
-      </div>`
-    );
-    $("m-sreload").onclick = async () => {
-      await api("/api/config/reload", { method: "POST", body: {} });
-      toast("sweat.yaml recarregado");
-      loadAll();
-    };
-    $("m-sworkers").onclick = openWorkersModal;
-  }
-
-  // ---- SSE LIVE CONNECTION ----
-  function connectSSE() {
-    const es = new EventSource("/api/events");
-    es.addEventListener("connected", () => $("sse-dot").classList.add("online"));
-    es.onerror = () => $("sse-dot").classList.remove("online");
-    ["telemetry.recorded", "session.finished", "swarm.finished", "router.probed", "image.generated"].forEach((ev) => {
-      es.addEventListener(ev, () => loadAll());
-    });
-  }
-
-  // ---- EVENT WIRING ----
-  $("btn-toggle-left").onclick = () => $("left-rail").classList.toggle("collapsed");
-  $("btn-toggle-right").onclick = () => $("right-rail").classList.toggle("collapsed");
-  $("btn-new-thread").onclick = createNewThread;
-  $("btn-switch-workdir").onclick = openWorkdirModal;
-  $("btn-open-folder-modal").onclick = openWorkdirModal;
-  $("btn-open-swarm-modal").onclick = openSwarmModal;
-  $("btn-launch-swarm-inline").onclick = openSwarmModal;
-  $("btn-open-forge-modal").onclick = openForgeModal;
-  $("btn-open-workers-modal").onclick = openWorkersModal;
-  $("btn-open-images-modal").onclick = openImagesModal;
-  $("btn-open-settings").onclick = openSettingsModal;
-  $("btn-close-modal").onclick = closeModal;
-  $("modal-backdrop").addEventListener("click", (e) => {
-    if (e.target === $("modal-backdrop")) closeModal();
-  });
-
-  $("btn-cmd-palette").onclick = () => {
-    $("composer-input").value = "/";
-    $("composer-input").focus();
-    updateSlashPopover();
-  };
-  $("btn-composer-plus").onclick = () => {
-    $("composer-input").value = "/";
-    $("composer-input").focus();
-    updateSlashPopover();
-  };
-
-  $("btn-copy-proxy").onclick = () => {
-    const url = (state.status && state.status.bind_url) || "http://127.0.0.1:3444";
-    const snippet = `OPENAI_BASE_URL=${url}/v1\nANTHROPIC_BASE_URL=${url}`;
-    if (navigator.clipboard) navigator.clipboard.writeText(snippet);
-    toast("Variáveis do Proxy /v1 copiadas", `${url}/v1`);
-  };
-
-  $("btn-toggle-swarm-mode").onclick = () => {
-    state.swarmMode = !state.swarmMode;
-    $("btn-toggle-swarm-mode").classList.toggle("active", state.swarmMode);
-    $("btn-send").classList.toggle("swarm-active", state.swarmMode);
-  };
-
-  $("btn-send").onclick = sendComposer;
-
-  $("composer-input").addEventListener("input", () => {
-    autoResizeComposer();
-    updateSlashPopover();
-  });
-  $("composer-input").addEventListener("keydown", (e) => {
-    if (!$("slash-popover").hidden && state.slashItems.length) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        state.slashIndex = (state.slashIndex + 1) % state.slashItems.length;
-        renderSlashPopover();
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        state.slashIndex = (state.slashIndex - 1 + state.slashItems.length) % state.slashItems.length;
-        renderSlashPopover();
-        return;
-      }
-      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
-        e.preventDefault();
-        applySlashItem(state.slashIndex);
-        return;
-      }
-      if (e.key === "Escape") {
-        hideSlashPopover();
-        return;
-      }
+  const sid = ev.session_id;
+  if (sid && sid === state.activeSessionId) {
+    if (p.result) state.latestContext = p.result.context_usage;
+    await loadSession().catch(() => {});
+    const last = state.session && state.session.messages.at(-1);
+    if (last && run && run.segments.some((s) => s.type !== "text")) {
+      state.traces.set(last.id, run.segments.filter((s) => s.type !== "text"));
+      renderTimeline();
     }
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      sendComposer();
+  }
+  if (p.kind === "chat") {
+    if (p.error) toast("Erro na execução", p.error, false);
+    else if (p.result.status === "rate_limited") toast("Limite de cota em toda a cadeia", p.result.failover_timeline, false);
+    else if (!p.ok && !["cancelled", "denied"].includes(p.result.status)) {
+      toast("A execução terminou com problema", p.result.failover_timeline, false);
+    }
+  }
+  renderRunState();
+  renderLive();
+  renderApprovals();
+  refreshSessions();
+  refreshFiles();
+  const next = sid && (state.queue.get(sid) || []).shift();
+  if (next) startChat(next, sid);
+}
+
+let liveFrame = 0;
+function scheduleLive() {
+  if (liveFrame) return;
+  liveFrame = requestAnimationFrame(() => {
+    liveFrame = 0;
+    renderLive();
+  });
+}
+let swarmFrame = 0;
+function scheduleSwarm() {
+  if (swarmFrame) return;
+  swarmFrame = requestAnimationFrame(() => {
+    swarmFrame = 0;
+    renderSwarmPanel();
+  });
+}
+
+// ---- RENDER: shell ----
+
+function renderShell() {
+  const st = state.status;
+  const m = manifest();
+  $("crumb-project-name").textContent = $("empty-project").textContent = st.project_name || "workspace";
+  $("btn-switch-workdir").title = `${st.workdir} — trocar pasta (/cd)`;
+  $("proxy-short").textContent = `Proxy ${st.bind_url.replace("http://", "")}/v1`;
+  $("left-workers-count").textContent = Object.values(workers()).filter((w) => w.enabled !== false).length;
+  $("left-swarm-badge").textContent = m.swarm && m.swarm.isolation === "subdir" ? "DIR" : "WT";
+  const chain = (m.routing && m.routing.default_chain) || [];
+  const ready = chain.some((id) => workers()[id] && workers()[id].enabled !== false);
+  $("setup-hint").hidden = ready;
+  $("setup-hint").innerHTML = ready
+    ? ""
+    : `Nenhum agente ativo ainda. <button class="link-btn" data-act="open-settings" data-tab="clis">Ativar um CLI instalado</button> ou <button class="link-btn" data-act="open-settings" data-tab="routers">conectar uma API</button>.`;
+  renderComposerSelects();
+  renderOverview();
+}
+
+function renderComposerSelects() {
+  const chain = (manifest().routing && manifest().routing.default_chain) || [];
+  const sel = $("composer-worker");
+  const current = sel.dataset.ready ? sel.value : prefs.get("worker", "");
+  const list = Object.entries(workers()).filter(([, w]) => w.enabled !== false);
+  const lead = manifest().routing && manifest().routing.lead_worker;
+  sel.innerHTML = options(
+    [["", list.some(([id]) => id === lead) ? `${lead} + equipe` : `Auto-Failover (${chain.slice(0, 2).join(" → ") || "vazio"}${chain.length > 2 ? "…" : ""})`]].concat(
+      list.map(([id, w]) => [id, `${id} · ${w.model || w.preset || w.command || w.type}`])
+    ),
+    list.some(([id]) => id === current) ? current : ""
+  );
+  if (state.status) sel.dataset.ready = "1";
+  const prof = $("composer-profile");
+  const wanted = prof.value || prefs.get("profile", "default-coder");
+  prof.innerHTML = options(state.profiles.map((p) => [p.id, p.name || p.id]), wanted);
+  $("left-profiles-count").textContent = state.profiles.length;
+}
+
+function renderRunState() {
+  const running = !!activeRun() || (state.swarmMode && !!swarmRun());
+  $("btn-stop").hidden = !running;
+  $("btn-send").title = running ? "Enviar quando a execução atual terminar" : "Enviar (Enter)";
+  renderThreads();
+}
+
+function renderThreads() {
+  const isRunning = (s) => !!runOf(s.id);
+  const item = (s) => {
+    const run = runOf(s.id);
+    const waiting = run && run.approvals.size;
+    return `<div class="thread-item ${s.id === state.activeSessionId ? "active" : ""}" data-act="open-thread" data-id="${esc(s.id)}" title="${esc(s.workdir)}">
+      ${run ? `<span class="thread-running-dot"></span>` : ""}
+      <span class="thread-title">${esc(s.title || "Nova conversa")}</span>
+      ${waiting ? `<span class="badge warn">aprovar</span>` : ""}
+      <span class="thread-time mono">${relTime(s.updated_at_ms)}</span>
+      <button class="thread-del" data-act="delete-thread" data-id="${esc(s.id)}" data-confirm="Excluir?" title="Excluir conversa">✕</button>
+    </div>`;
+  };
+  const running = state.sessions.filter(isRunning);
+  const idle = state.sessions.filter((s) => !isRunning(s));
+  $("group-running-wrap").hidden = running.length === 0;
+  $("threads-running").innerHTML = running.map(item).join("");
+  $("threads-idle").innerHTML = idle.map(item).join("") || `<div class="muted-xs pad">Nenhuma conversa ainda.</div>`;
+  const cur = state.sessions.find((s) => s.id === state.activeSessionId);
+  $("crumb-thread-title").textContent = (cur && cur.title) || "Nova conversa";
+}
+
+// ---- RENDER: conversation ----
+
+const TOOL_ICON = { running: "◌", ok: "✓", error: "✕" };
+
+function toolCard(t) {
+  if (t.name === "delegate") t = { ...t, name: "repassado para" };
+  return `<details class="tool-card ${esc(t.status)}">
+    <summary><span class="tool-status">${TOOL_ICON[t.status] || "•"}</span><span class="mono tool-name">${esc(t.name)}</span><span class="mono tool-detail">${esc(t.detail || "")}</span></summary>
+    ${t.detail ? `<pre class="mono">${esc(t.detail)}</pre>` : ""}${t.output ? `<pre class="mono">${esc(t.output)}</pre>` : ""}
+  </details>`;
+}
+
+function segmentHtml(s) {
+  if (s.type === "tool") return toolCard(s);
+  if (s.type === "failover") {
+    return `<div class="failover-note"><strong>${esc(s.from)}</strong> → <strong>${esc(s.to)}</strong><span>${esc(s.reason)}</span></div>`;
+  }
+  // The handoff block is addressed to the harness; its result appears as a card.
+  const text = s.text.replace(/<sweat-handoff>[\s\S]*?(<\/sweat-handoff>|$)/g, "").replace(/<(s(w(e(a(t(-[a-z]*)?)?)?)?)?)?$/, "");
+  return text.trim() ? `<div class="md-body">${renderMarkdown(text)}</div>` : "";
+}
+
+/** What another agent is doing right now with the task it received. */
+function laneHtml(lane) {
+  if (!lane) return "";
+  return `<div class="lane-live"><div class="mono"><span class="spinner-dot"></span> ${esc(lane.worker)}</div>${lane.tool ? `<div class="muted-xs mono clip">${esc(lane.tool)}</div>` : ""}<div class="muted-xs lane-text">${esc(lane.text.slice(-400))}</div></div>`;
+}
+
+const imagesHtml = (paths) =>
+  (paths || [])
+    .map((p) => `<figure class="chat-image"><img src="${esc(imageUrl(p))}" alt="Imagem gerada" loading="lazy" data-act="zoom-image" data-path="${esc(p)}" /><figcaption class="mono" title="${esc(p)}">${esc(p.split(/[\\/]/).pop())}</figcaption></figure>`)
+    .join("");
+
+/** The stored result does not repeat its arguments; they are in the message that made the call. */
+function callDetail(msgs, i) {
+  const id = msgs[i].tool_call_id;
+  const from = msgs.slice(0, i).findLast((m) => (m.tool_calls || []).some((c) => c.id === id));
+  const a = (from && from.tool_calls.find((c) => c.id === id).arguments) || {};
+  return a.to ? `${a.to}: ${a.task}` : a.path || a.command || a.prompt || a.query || a.pattern || "";
+}
+
+function userBubble(text, snapshot, extra = "") {
+  const long = text.length > 1600;
+  const body = long
+    ? `<details class="long-prompt"><summary>${esc(text.slice(0, 500))}…</summary>${esc(text.slice(500))}</details>`
+    : esc(text);
+  return `<div class="msg-user-pill">${body}</div>${
+    snapshot ? `<button class="msg-act-btn danger undo-turn" data-act="rollback" data-tree="${esc(snapshot)}" data-confirm="Restaurar os arquivos?" title="Volta os arquivos do projeto para antes desta mensagem">↶ Desfazer</button>` : ""
+  }${extra}`;
+}
+
+function renderTimeline() {
+  const sess = state.session;
+  const msgs = (sess && sess.messages) || [];
+  const box = $("timeline-scroll");
+  const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  let turns = 0;
+  let html = "";
+  msgs.forEach((m, i) => {
+    if (m.role === "user") {
+      turns++;
+      html += `<div class="msg-user-wrap" id="turn-${turns}">${userBubble(m.content, m.snapshot)}</div>`;
+    } else if (m.role === "assistant") {
+      const isLast = i === msgs.length - 1;
+      const attempts = isLast ? sess.attempts || [] : [];
+      const trace = (state.traces.get(m.id) || []).map(segmentHtml).join("");
+      html += `<div class="msg-assistant">
+        ${trace}
+        ${m.content.trim() ? `<div class="md-body">${renderMarkdown(m.content)}</div>` : ""}
+        ${imagesHtml(m.images)}
+        ${attempts.length ? `<details class="turn-trace"><summary>▸ <span class="mono">${esc(sess.failover_timeline)}</span></summary>
+          <div class="turn-trace-body">${attempts
+            .map((a) => `<div class="mono">[${esc(a.status)}] ${esc(a.worker_id)} (${esc(a.model)}) · ${(a.elapsed_ms / 1000).toFixed(1)}s · ${a.prompt_tokens + a.completion_tokens} tok${a.error_message ? ` — ${esc(a.error_message)}` : ""}</div>`)
+            .join("")}</div></details>` : ""}
+        ${m.content.trim() ? `<div class="msg-actions">
+          <button class="msg-act-btn" data-act="copy-message" data-idx="${i}">Copiar</button>
+          ${m.worker ? `<span class="mono">${esc(m.worker)}</span>` : ""}<span class="mono">${relTime(m.created_at_ms)}</span>
+        </div>` : ""}
+      </div>`;
+    } else if (m.role === "tool") {
+      html += toolCard({ name: m.tool_name || "tool", detail: callDetail(msgs, i), output: m.content.slice(0, 4000), status: "ok" }) + imagesHtml(m.images);
+    } else {
+      html += `<details class="turn-trace"><summary>▸ Atualização do Harness</summary><div class="turn-trace-body mono">${esc(m.content.slice(0, 1500))}</div></details>`;
     }
   });
+  $("messages-list").innerHTML = html;
+  $("turn-dots").innerHTML = Array.from({ length: Math.min(turns, 18) }, (_, k) => {
+    const n = turns > 18 ? turns - 17 + k : k + 1;
+    return `<div class="turn-dot ${n === turns ? "active" : ""}" data-act="jump-turn" data-turn="turn-${n}" title="Ir para a mensagem ${n}"></div>`;
+  }).join("");
+  renderLive();
+  if (stick || !msgs.length) box.scrollTop = box.scrollHeight;
+}
 
-  document.querySelectorAll(".quick-chip").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      const txt = chip.dataset.quick || "";
-      $("composer-input").value = txt;
-      $("composer-input").focus();
-      if (!txt.endsWith(" ")) sendComposer();
-    });
+function renderLive() {
+  const run = activeRun();
+  const box = $("timeline-scroll");
+  const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  const msgs = (state.session && state.session.messages) || [];
+  $("empty-stage").hidden = msgs.length > 0 || !!run;
+  if (!run) {
+    $("live-run").innerHTML = "";
+    return;
+  }
+  // The server stores the prompt before the first token, so it may already be in the transcript.
+  const last = msgs.findLast((m) => m.role === "user");
+  const shown = last && last.content.slice(0, 200) === run.prompt.slice(0, 200) && msgs.at(-1).role !== "assistant";
+  const open = [...document.querySelectorAll("#live-run details[open]")].map((d) => d.dataset.key);
+  const queued = state.queue.get(run.session_id) || [];
+  $("live-run").innerHTML = `${shown ? "" : `<div class="msg-user-wrap">${userBubble(run.prompt)}</div>`}
+    <div class="msg-assistant">
+      ${run.segments.map((s, i) => (s.type === "tool" ? segmentHtml(s).replace("<details ", `<details data-key="${i}" `) + (s.status === "running" ? laneHtml(run.lanes.get(s.id)) : "") : segmentHtml(s))).join("")}
+      ${run.kind === "image" ? laneHtml(run.lanes.get("image")) : ""}
+      <div class="working-line"><span class="spinner-dot"></span><span>${run.approvals.size ? "Aguardando sua aprovação" : run.kind === "image" ? "Gerando imagem…" : `Trabalhando${run.worker ? ` com ${esc(run.worker)}` : ""}…`}</span></div>
+    </div>
+    ${queued.map((q) => `<div class="msg-user-wrap queued">${userBubble(q.prompt)}<span class="muted-xs">na fila</span></div>`).join("")}`;
+  open.forEach((k) => {
+    const d = document.querySelector(`#live-run details[data-key="${k}"]`);
+    if (d) d.open = true;
   });
+  if (stick) box.scrollTop = box.scrollHeight;
+}
 
-  document.querySelectorAll(".insp-row").forEach((r) => {
-    r.addEventListener("click", () => selectInspectorPanel(r.dataset.panel));
-  });
+const ACTION_LABEL = {
+  cli_worker: "Iniciar agente", shell: "Executar comando", edit: "Editar arquivo", write: "Gravar arquivo",
+  read: "Ler arquivo", generate_image: "Gerar imagem", external_directory: "Acessar fora do projeto",
+};
 
-  $("btn-quick-probe").onclick = runSmartProbe;
-  $("btn-refresh-diff").onclick = loadFilesAndDiff;
-  $("files-filter").addEventListener("input", renderFilesTree);
-  $("btn-mention-preview").onclick = () => {
-    if (!state.previewFilePath) return;
-    $("composer-input").value += ` @${state.previewFilePath} `;
-    $("composer-input").focus();
-  };
+function renderApprovals() {
+  // Kept apart from the streaming block so typing in the pattern field survives new tokens.
+  const list = [...state.runs.values()]
+    .filter((r) => !r.session_id || r.session_id === state.activeSessionId)
+    .flatMap((r) => [...r.approvals.values()]);
+  const box = $("live-approvals");
+  const wanted = new Set(list.map((a) => a.approval_id));
+  [...box.children].forEach((el) => wanted.has(el.dataset.approval) || el.remove());
+  for (const a of list) {
+    if (box.querySelector(`[data-approval="${a.approval_id}"]`)) continue;
+    const el = document.createElement("div");
+    el.className = "approval-card";
+    el.dataset.approval = a.approval_id;
+    el.setAttribute("role", "alertdialog");
+    el.innerHTML = `<div class="approval-head"><span class="badge warn">Permissão</span><strong>${esc(ACTION_LABEL[a.action] || a.action)}</strong>${a.lane ? `<span class="muted-xs mono">lane ${esc(a.lane)}</span>` : ""}</div>
+      <div class="mono approval-resource">${esc(a.resource)}</div>
+      ${a.detail && a.detail !== a.resource ? `<pre class="mono approval-detail">${esc(a.detail)}</pre>` : ""}
+      <label class="field"><span class="field-label">Padrão usado em "Permitir sempre" (* vale para qualquer trecho)</span><input class="mono" value="${esc(a.pattern)}" /></label>
+      <div class="btn-row">
+        <button class="btn btn-ghost" data-act="approve" data-decision="deny">Negar</button>
+        <button class="btn btn-ghost" data-act="approve" data-decision="always">Permitir sempre</button>
+        <button class="btn btn-primary" data-act="approve" data-decision="once">Permitir 1x</button>
+      </div>`;
+    box.appendChild(el);
+    $("timeline-scroll").scrollTop = $("timeline-scroll").scrollHeight;
+  }
+  scheduleLive();
+}
 
-  $("btn-capture-snap-mini").onclick = async () => {
+// ---- RENDER: inspector ----
+
+function renderOverview() {
+  const chain = (manifest().routing && manifest().routing.default_chain) || [];
+  $("overview-chain").innerHTML = chain.length
+    ? chain.map((w) => `<span class="chain-pill ${workers()[w] && workers()[w].enabled === false ? "off" : ""}">${esc(w)}</span>`).join("<span>→</span>")
+    : `<span class="muted-xs">Sem cadeia configurada</span>`;
+  const sess = state.session;
+  const snaps = [...new Set((sess && sess.snapshots) || [])].slice(-5).reverse();
+  $("overview-snapshots").innerHTML = snaps.length
+    ? snaps.map((s) => `<div class="snap-row"><span>${esc(s.slice(0, 12))}</span><button class="link-btn" data-act="rollback" data-tree="${esc(s)}" data-confirm="Confirmar?">Restaurar</button></div>`).join("")
+    : "Nenhum snapshot capturado ainda.";
+  const ctx = state.latestContext;
+  const total = sess ? (sess.total_prompt_tokens || 0) + (sess.total_completion_tokens || 0) : 0;
+  $("insp-tokens-badge").textContent = total > 9999 ? `${Math.round(total / 1000)}k` : total;
+  if (!ctx) {
+    $("xray-pct").textContent = "";
+    $("xray-bar").innerHTML = "";
+    $("xray-buckets").innerHTML = `<div class="muted-xs">Envie uma mensagem para medir tokens por categoria.</div>`;
+    return;
+  }
+  const colors = ["#7AB7FF", "#5EEAD4", "#C4A5FF", "#FBBF24", "#F0445E"];
+  $("xray-pct").textContent = `${ctx.utilization_pct.toFixed(1)}%`;
+  const sum = Math.max(ctx.total_tokens, 1);
+  $("xray-bar").innerHTML = ctx.buckets
+    .map((b, i) => `<div style="width:${b.tokens ? Math.max((b.tokens / sum) * 100, 3) : 0}%;background:${colors[i % 5]}"></div>`)
+    .join("");
+  $("xray-buckets").innerHTML = ctx.buckets
+    .map((b, i) => `<div class="ctx-bucket-row mono"><span><i class="dot" style="background:${colors[i % 5]}"></i>${esc(b.label)}</span><span>${b.tokens}</span></div>`)
+    .join("");
+}
+
+function renderDiffPanel() {
+  const d = state.diff;
+  $("diff-branch").textContent = d.branch ? `git · ${d.branch}` : "sem repositório Git";
+  $("diff-files-list").innerHTML =
+    (d.changed || []).map((c) => `<div class="file-row mono"><span class="diff-code">${esc(c.code)}</span> ${esc(c.path)}</div>`).join("") ||
+    `<div class="muted-xs">Nenhum arquivo alterado.</div>`;
+  $("diff-viewer").innerHTML = (d.diff || "").trim() ? renderDiff(d.diff) : "Sem alterações pendentes no workspace.";
+}
+
+function renderFilesTree() {
+  const q = $("files-filter").value.trim().toLowerCase();
+  $("files-tree").innerHTML =
+    state.files
+      .filter((f) => !f.is_dir && (!q || f.path.toLowerCase().includes(q)))
+      .slice(0, 200)
+      .map((f) => `<button class="file-row mono" data-act="open-file" data-path="${esc(f.path)}">${esc(f.path)}</button>`)
+      .join("") || `<div class="muted-xs">Nenhum arquivo encontrado.</div>`;
+}
+
+function renderTelemetry() {
+  $("insp-tasks-badge").textContent = state.telemetry.length;
+  $("insp-telemetry-feed").innerHTML =
+    state.telemetry
+      .slice(0, 60)
+      .map((t) => `<div class="file-row mono" title="${esc(t.detail)}"><span class="${t.status === "ok" || t.status === "completed" ? "" : "bad"}">[${esc(t.category)}]</span> ${esc(t.name)} · ${esc(t.status)} · ${t.elapsed_ms}ms</div>`)
+      .join("") || `<div class="muted-xs">Sem eventos recentes.</div>`;
+}
+
+const LANE_STATUS = {
+  completed: "concluída", merged: "mesclada", failed: "falhou", rate_limited: "sem cota", cancelled: "cancelada",
+};
+
+const rejected = (w) => w.status === "completed" && !!w.review && !w.review.approved;
+
+function renderSwarmPanel() {
+  const el = $("insp-swarm-lanes");
+  const live = swarmRun();
+  $("insp-swarm-badge").textContent = live ? "●" : state.swarms.length;
+  const open = new Set([...el.querySelectorAll("details[open]")].map((d) => d.dataset.key));
+  const det = (key, title, body) => `<details data-key="${esc(key)}" ${open.has(key) ? "open" : ""}><summary>${title}</summary>${body}</details>`;
+  let html = "";
+  if (live) {
+    html += `<div class="modal-card"><div class="panel-title"><span>Em execução</span><button class="link-btn" data-act="cancel-run" data-id="${esc(live.run_id)}">Parar</button></div>
+      <div class="muted-xs">${esc(live.prompt)}</div>
+      ${[...live.lanes].map(([id, l]) => `<div class="lane-live"><div class="mono"><span class="spinner-dot"></span> ${esc(id)} · ${esc(l.worker)}</div>
+        ${l.tool ? `<div class="muted-xs mono clip">${esc(l.tool)}</div>` : ""}<div class="muted-xs lane-text">${esc(l.text.slice(-280))}</div></div>`).join("") || `<div class="muted-xs">Planejando subtarefas…</div>`}</div>`;
+  }
+  html += state.swarms
+    .map((s) => {
+      const pending = !s.discarded && s.workers.some((w) => w.status !== "merged" && w.workdir);
+      return `<div class="modal-card"><div class="panel-title"><span class="clip" title="${esc(s.goal)}">${esc(s.goal)}</span></div>
+        <div class="muted-xs">${esc(s.merge_summary)}</div>
+        ${s.workers.map((w) => det(`${s.swarm_id}-${w.task_id}`,
+          `<span class="badge ${w.status === "merged" || (w.status === "completed" && !rejected(w)) ? "ok" : "bad"}">${esc(rejected(w) ? "reprovada" : LANE_STATUS[w.status] || w.status)}</span> ${esc(w.title || w.task_id)}`,
+          `<div class="muted-xs mono">${esc(w.failover_timeline)}</div>
+           ${w.review ? `<div class="muted-xs"><strong>${w.review.approved ? "Aprovada" : "Reprovada"} por ${esc(w.review.reviewer)}</strong> ${esc(w.review.notes)}</div>` : ""}
+           <div class="md-body small">${renderMarkdown(w.output.slice(0, 3000))}</div>
+           ${w.git_diff ? `<pre class="diff-viewer mono">${renderDiff(w.git_diff)}</pre>` : `<div class="muted-xs">Sem alterações de arquivo.</div>`}
+           ${rejected(w) && !s.discarded ? `<button class="btn btn-ghost sm" data-act="swarm-merge" data-id="${esc(s.swarm_id)}" data-task="${esc(w.task_id)}" data-confirm="Mesclar reprovada?">Mesclar mesmo assim</button>` : ""}`)).join("")}
+        ${pending ? `<div class="btn-row"><button class="btn btn-ghost sm" data-act="swarm-discard" data-id="${esc(s.swarm_id)}" data-confirm="Descartar tudo?">Descartar</button>
+          <button class="btn btn-primary sm" data-act="swarm-merge" data-id="${esc(s.swarm_id)}">Mesclar aprovadas</button></div>` : ""}</div>`;
+    })
+    .join("");
+  el.innerHTML = html || `<div class="muted-xs">Nenhum Swarm ainda. Ative ⚡ Swarm no compositor ou digite /swarm.</div>`;
+}
+
+function selectPanel(name) {
+  $("right-rail").classList.remove("collapsed");
+  document.querySelectorAll(".insp-row").forEach((r) => r.classList.toggle("active", r.dataset.panel === name));
+  document.querySelectorAll(".insp-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${name}`));
+  if (name === "review" || name === "files") loadFilesAndDiff();
+  if (name === "terminal") $("terminal-cmd").focus();
+}
+
+// ---- ACTIONS ----
+
+function newThread() {
+  state.activeSessionId = null;
+  state.session = null;
+  state.latestContext = null;
+  renderTimeline();
+  renderApprovals();
+  renderRunState();
+  renderOverview();
+  $("composer-input").focus();
+}
+
+async function openThread(id) {
+  state.activeSessionId = id;
+  state.latestContext = null;
+  const sess = state.sessions.find((s) => s.id === id);
+  if (sess && state.status && sess.workdir !== state.status.workdir) {
+    // The next message must run in the project this conversation belongs to.
     try {
-      const res = await api("/api/snapshot", { method: "POST", body: {} });
-      toast("Shadow Snapshot capturado", res.snapshot.tree_id.slice(0, 12));
-      loadAll();
-    } catch (err) {
-      toast("Erro no snapshot", err.message, false);
+      await api("/api/workdir", { body: { path: sess.workdir } });
+      toast("Projeto trocado", sess.workdir);
+    } catch {
+      toast("A pasta original desta conversa não existe mais", sess.workdir, false);
     }
-  };
-  $("btn-undo-latest").onclick = () => {
-    const s = activeSession();
-    const snap = s && s.snapshots && s.snapshots[0];
-    if (!snap) return toast("Nenhum snapshot nesta conversa", "", false);
-    rollbackSnapshot(snap);
-  };
+  }
+  await loadSession(id);
+  $("timeline-scroll").scrollTop = $("timeline-scroll").scrollHeight;
+  renderRunState();
+  renderApprovals();
+}
 
-  $("terminal-form").addEventListener("submit", async (e) => {
+async function startChat(job, sessionId) {
+  const run_id = newRunId();
+  const sid = sessionId || `sess_${run_id.slice(4)}`;
+  if (!sessionId) state.activeSessionId = sid;
+  track(run_id, { session_id: sid, prompt: job.prompt || "Revisar o diff atual", pending: true });
+  renderRunState();
+  renderLive();
+  $("timeline-scroll").scrollTop = $("timeline-scroll").scrollHeight;
+  try {
+    await api("/api/run", { body: { ...job, run_id, session_id: sid } });
+  } catch (err) {
+    state.runs.delete(run_id);
+    if (!sessionId && state.activeSessionId === sid) state.activeSessionId = null;
+    renderRunState();
+    renderLive();
+    if (job.typed && !$("composer-input").value) $("composer-input").value = job.typed;
+    toast("Não foi possível iniciar", err.message, false);
+  }
+}
+
+function chatJob(prompt, extra = {}) {
+  return {
+    prompt,
+    typed: prompt,
+    profile: $("composer-profile").value || "default-coder",
+    worker: $("composer-worker").value || "",
+    auto_approve: $("composer-mode").value === "turbo",
+    ...extra,
+  };
+}
+
+function submitChat(job) {
+  if (activeRun()) {
+    const q = state.queue.get(state.activeSessionId) || [];
+    q.push(job);
+    state.queue.set(state.activeSessionId, q);
+    renderLive();
+    return;
+  }
+  startChat(job, state.activeSessionId);
+}
+
+export async function launchSwarm(goal, merge) {
+  if (swarmRun()) return toast("Já existe um Swarm em execução", "", false);
+  const run_id = newRunId();
+  selectPanel("swarm");
+  track(run_id, { kind: "swarm", prompt: goal, pending: true });
+  renderSwarmPanel();
+  renderRunState();
+  try {
+    await api("/api/swarm", { body: { goal, merge, run_id, auto_approve: $("composer-mode").value === "turbo" } });
+  } catch (err) {
+    state.runs.delete(run_id);
+    renderSwarmPanel();
+    renderRunState();
+    throw err;
+  }
+}
+
+async function imageInChat(prompt) {
+  if (activeRun()) return toast("Espere a execução atual terminar", "", false);
+  const ratio = prompt.match(/\s(\d+:\d+)$/);
+  const run_id = newRunId();
+  const sid = state.activeSessionId;
+  // Shown right away; the server creates the conversation when there is none.
+  track(run_id, { kind: "image", session_id: sid || run_id, prompt: `/image ${prompt}`, pending: true });
+  if (!sid) state.activeSessionId = run_id;
+  const mine = state.activeSessionId;
+  renderLive();
+  renderRunState();
+  try {
+    const res = await api("/api/image", {
+      raw: true,
+      body: { prompt: ratio ? prompt.slice(0, ratio.index) : prompt, aspect_ratio: ratio ? ratio[1] : "1:1", session_id: sid || "", chat: true, run_id },
+    });
+    if (state.activeSessionId === mine) state.activeSessionId = res.session_id;
+    if (!res.ok) toast("Falha ao gerar imagem", res.error, false);
+  } catch (err) {
+    if (state.activeSessionId === mine) state.activeSessionId = sid;
+    toast("Falha ao gerar imagem", err.message, false);
+  } finally {
+    state.runs.delete(run_id);
+    await Promise.allSettled([loadSessions(), loadSession(), loadImages()]);
+    renderRunState();
+  }
+}
+
+export async function switchWorkdir(path) {
+  await api("/api/workdir", { body: { path } });
+  closeModal();
+  state.activeSessionId = null;
+  state.session = null;
+  await loadAll();
+  toast("Projeto aberto", state.status.workdir);
+}
+
+async function openWorkdirModal() {
+  const { current, recent } = await api("/api/workdirs");
+  openModal(
+    "Abrir pasta do projeto",
+    `<label class="field"><span class="field-label">Caminho completo</span>
+      <div class="inline-row"><input id="m-workdir" class="mono" value="${esc(current)}" /><button class="btn btn-ghost" data-act="pick-folder">Procurar…</button></div>
+      <span class="field-hint">Se a pasta tiver um sweat.yaml, ele passa a valer automaticamente.</span></label>
+    ${recent.length ? `<div class="mini-list"><div class="group-label">Recentes</div>${recent.map((d) => `<button class="file-row mono" data-act="open-recent" data-path="${esc(d)}">${esc(d)}</button>`).join("")}</div>` : ""}
+    <div class="btn-row"><button class="btn btn-ghost" data-act="close-modal">Cancelar</button><button class="btn btn-primary" data-act="workdir-go">Abrir</button></div>`
+  );
+}
+
+export async function probeAll() {
+  const { results } = await api("/api/probe", { body: {} });
+  if (!results.length) return toast("Nenhum router configurado", "", false);
+  const total = results.reduce((n, r) => n + r.models.length, 0);
+  const failed = results.filter((r) => r.error);
+  toast(`${total} modelo(s) descoberto(s) sem gastar tokens`, failed.map((r) => `${r.router_id}: ${r.error}`).join("\n"), !failed.length);
+  await loadStatus();
+}
+
+async function rollback(tree) {
+  const { restored } = await api("/api/rollback", { body: { tree_id: tree } });
+  toast("Arquivos restaurados", `${(restored || []).length} arquivo(s)`);
+  loadFilesAndDiff();
+}
+
+async function runCommand(cmd, arg) {
+  switch (cmd) {
+    case "/new": return newThread();
+    case "/harness": return openForge();
+    case "/models": return openSettings("workers");
+    case "/keys": return openSettings("keys");
+    case "/hub": return openSettings("hub");
+    case "/diff": return selectPanel("review");
+    case "/files": return selectPanel("files");
+    case "/terminal": return selectPanel("terminal");
+    case "/probe": return probeAll();
+    case "/review": return submitChat(chatJob(arg, { mode: "review", worker: "", typed: `/review ${arg}` }));
+    case "/cd": return arg ? switchWorkdir(arg) : openWorkdirModal();
+    case "/image": return arg ? imageInChat(arg) : openImages();
+    case "/swarm": return arg ? launchSwarm(arg, false) : openSwarm();
+    case "/undo": {
+      const msg = state.session && state.session.messages.findLast((m) => m.role === "user" && m.snapshot);
+      if (!msg) return toast("Nenhum snapshot nesta conversa", "", false);
+      return rollback(msg.snapshot);
+    }
+    case "/compact": {
+      if (!state.session) return toast("Nenhuma conversa ativa", "", false);
+      const r = await api("/api/sessions/compact", { body: { session_id: state.session.id } });
+      toast("Conversa compactada", `${r.before} → ${r.after} mensagens`);
+      return loadSession();
+    }
+    default: return false;
+  }
+}
+
+async function sendComposer() {
+  const input = $("composer-input");
+  const raw = input.value.trim();
+  if (!raw) return;
+  hideSlash();
+  const cmd = raw.match(/^(\/[a-z]+)(?:\s+([\s\S]*))?$/i);
+  input.value = "";
+  autoResize();
+  if (cmd && SLASH_COMMANDS.some((c) => c.name === cmd[1].toLowerCase())) {
+    return busy(null, () => runCommand(cmd[1].toLowerCase(), (cmd[2] || "").trim()));
+  }
+  if (state.swarmMode) return busy(null, () => launchSwarm(raw, false));
+  submitChat(chatJob(raw));
+}
+
+async function stopRun() {
+  const run = activeRun() || swarmRun();
+  if (!run) return;
+  if (run.session_id) state.queue.delete(run.session_id);
+  await api("/api/run/cancel", { raw: true, body: { run_id: run.run_id } });
+}
+
+Object.assign(actions, {
+  "open-settings": (el) => openSettings(el.dataset.tab),
+  "open-thread": (el) => openThread(el.dataset.id),
+  "delete-thread": async (el) => {
+    await api("/api/sessions/delete", { body: { session_id: el.dataset.id } });
+    if (state.activeSessionId === el.dataset.id) newThread();
+    await loadSessions();
+  },
+  "jump-turn": (el) => $(el.dataset.turn).scrollIntoView({ behavior: "smooth", block: "start" }),
+  "copy-message": (el) => copyText(state.session.messages[Number(el.dataset.idx)].content, "Mensagem copiada"),
+  rollback: (el) => rollback(el.dataset.tree),
+  approve: async (el) => {
+    const card = el.closest(".approval-card");
+    await api("/api/run/approve", {
+      body: { approval_id: card.dataset.approval, decision: el.dataset.decision, pattern: card.querySelector("input").value },
+    });
+    card.remove();
+  },
+  "zoom-image": (el) => openModal("Imagem", `<img class="zoomed" src="${esc(imageUrl(el.dataset.path))}" alt="Imagem gerada" /><div class="mono muted-xs">${esc(el.dataset.path)}</div>`, true),
+  "open-file": async (el) => {
+    const { content } = await api(`/api/file?path=${encodeURIComponent(el.dataset.path)}`);
+    state.previewFilePath = el.dataset.path;
+    $("file-preview-wrap").hidden = false;
+    $("file-preview-name").textContent = el.dataset.path;
+    $("file-preview-content").textContent = content;
+  },
+  "pick-folder": async () => {
+    const { path } = await api("/api/pick-folder", { body: {} });
+    if (path) await switchWorkdir(path);
+  },
+  "open-recent": (el) => switchWorkdir(el.dataset.path),
+  "workdir-go": () => switchWorkdir($("m-workdir").value.trim()),
+  "cancel-run": (el) => api("/api/run/cancel", { raw: true, body: { run_id: el.dataset.id } }),
+  "swarm-merge": async (el) => {
+    const { swarm } = await api("/api/swarm/merge", { body: { swarm_id: el.dataset.id, task_id: el.dataset.task } });
+    toast("Resultado da mesclagem", swarm.merge_summary, swarm.merged);
+    await loadSwarms();
+    loadFilesAndDiff();
+  },
+  "swarm-discard": async (el) => {
+    await api("/api/swarm/discard", { body: { swarm_id: el.dataset.id } });
+    await loadSwarms();
+  },
+  quick: (el) => {
+    const text = el.dataset.quick;
+    $("composer-input").value = text;
+    $("composer-input").focus();
+    if (!text.endsWith(" ")) sendComposer();
+  },
+  "slash-pick": (el) => applySlash(Number(el.dataset.idx)),
+});
+
+// ---- SLASH & @MENTION POPOVER ----
+
+function updateSlash() {
+  const input = $("composer-input");
+  const before = input.value.slice(0, input.selectionStart);
+  const at = before.match(/(?:^|\s)@([^\s@]*)$/);
+  if (/^\/\S*$/.test(input.value)) {
+    state.slashItems = SLASH_COMMANDS.filter((c) => c.name.startsWith(input.value.toLowerCase())).map((c) => ({
+      label: c.name, desc: c.desc, insert: c.args ? `${c.name} ` : c.name,
+    }));
+  } else if (at) {
+    const q = at[1].toLowerCase();
+    state.slashItems = state.files
+      .filter((f) => !f.is_dir && f.path.toLowerCase().includes(q))
+      .slice(0, 12)
+      .map((f) => ({ file: true, label: `@${f.path}`, desc: `${f.size} B`, insert: `@${f.path} `, replace: at[1].length + 1 }));
+  } else {
+    return hideSlash();
+  }
+  state.slashIndex = 0;
+  renderSlash();
+}
+
+function renderSlash() {
+  const pop = $("slash-popover");
+  pop.hidden = !state.slashItems.length;
+  pop.innerHTML = state.slashItems
+    .map((it, i) => `<button class="slash-item ${i === state.slashIndex ? "selected" : ""}" data-act="slash-pick" data-idx="${i}"><span class="slash-name">${esc(it.label)}</span><span class="muted-xs">${esc(it.desc)}</span></button>`)
+    .join("");
+  const sel = pop.querySelector(".selected");
+  if (sel) sel.scrollIntoView({ block: "nearest" });
+}
+
+function applySlash(idx) {
+  const it = state.slashItems[idx];
+  if (!it) return;
+  const input = $("composer-input");
+  hideSlash();
+  if (it.file) {
+    const pos = input.selectionStart;
+    input.setRangeText(it.insert, pos - it.replace, pos, "end");
+  } else {
+    input.value = it.insert;
+    if (!it.insert.endsWith(" ")) return sendComposer();
+  }
+  input.focus();
+  autoResize();
+}
+
+function hideSlash() {
+  state.slashItems = [];
+  $("slash-popover").hidden = true;
+}
+
+function autoResize() {
+  const input = $("composer-input");
+  input.style.height = "auto";
+  input.style.height = `${Math.min(input.scrollHeight, 180)}px`;
+}
+
+// ---- LIVE EVENTS ----
+
+function connectEvents() {
+  const es = new EventSource("/api/events");
+  let first = true;
+  es.addEventListener("connected", () => {
+    $("sse-dot").classList.add("online");
+    // Anything may have happened while disconnected.
+    if (!first) loadAll();
+    first = false;
+  });
+  es.onerror = () => $("sse-dot").classList.remove("online");
+  es.addEventListener("resync", () => loadAll());
+  const on = (kind, fn) => es.addEventListener(kind, (e) => fn(JSON.parse(e.data)));
+  ["run.started", "run.attempt.started", "run.delta", "run.tool.started", "run.tool.finished", "run.failover",
+    "run.approval_required", "run.approval_resolved", "run.completed"].forEach((k) => on(k, (ev) => onRunEvent(k, ev)));
+  on("telemetry.recorded", (ev) => {
+    state.telemetry.unshift(ev.payload);
+    state.telemetry.length = Math.min(state.telemetry.length, 200);
+    renderTelemetry();
+  });
+  on("config.changed", () => refreshStatus());
+  on("router.probed", () => refreshStatus());
+  on("workdir.changed", () => refreshStatus());
+  on("image.generated", () => loadImages().then(drawGallery).catch(() => {}));
+  on("swarm.planned", (ev) => {
+    const run = state.runs.get(ev.payload.run_id);
+    if (run) ev.payload.subtasks.forEach((t) => run.lanes.set(t.id, { text: t.title, tool: "", worker: t.worker }));
+    scheduleSwarm();
+  });
+}
+
+// ---- WIRING ----
+
+const click = (id, fn) => $(id).addEventListener("click", (ev) => busy(null, () => fn(ev)));
+const toggle = (id) => $(id).classList.toggle("collapsed");
+const palette = () => {
+  $("composer-input").value = "/";
+  $("composer-input").focus();
+  updateSlash();
+};
+
+click("btn-toggle-left", () => toggle("left-rail"));
+click("btn-toggle-right", () => toggle("right-rail"));
+click("btn-new-thread", newThread);
+click("btn-switch-workdir", openWorkdirModal);
+click("btn-open-folder-modal", openWorkdirModal);
+click("btn-open-swarm-modal", openSwarm);
+click("btn-launch-swarm-inline", openSwarm);
+click("btn-open-forge-modal", openForge);
+click("btn-open-workers-modal", () => openSettings("workers"));
+click("btn-open-images-modal", openImages);
+click("btn-open-settings", () => openSettings());
+click("btn-close-modal", closeModal);
+click("btn-cmd-palette", palette);
+click("btn-composer-plus", palette);
+click("btn-send", sendComposer);
+click("btn-stop", stopRun);
+click("btn-quick-probe", probeAll);
+click("btn-refresh-diff", loadFilesAndDiff);
+click("btn-copy-proxy", () => {
+  const url = state.status.bind_url;
+  return copyText(`OPENAI_BASE_URL=${url}/v1\nANTHROPIC_BASE_URL=${url}`, "Variáveis do proxy copiadas");
+});
+click("btn-toggle-swarm-mode", () => {
+  state.swarmMode = !state.swarmMode;
+  $("btn-toggle-swarm-mode").classList.toggle("active", state.swarmMode);
+  $("btn-send").classList.toggle("swarm-active", state.swarmMode);
+  renderRunState();
+});
+click("btn-mention-preview", () => {
+  $("composer-input").value += ` @${state.previewFilePath} `;
+  $("composer-input").focus();
+});
+click("btn-capture-snap-mini", async () => {
+  const { snapshot } = await api("/api/snapshot", { body: {} });
+  toast("Snapshot capturado", snapshot.tree_id.slice(0, 12));
+});
+click("btn-undo-latest", () => runCommand("/undo", ""));
+$("modal-backdrop").addEventListener("mousedown", (e) => {
+  if (e.target === $("modal-backdrop")) closeModal();
+});
+$("files-filter").addEventListener("input", renderFilesTree);
+$("composer-worker").addEventListener("change", (e) => prefs.set("worker", e.target.value));
+$("composer-profile").addEventListener("change", (e) => prefs.set("profile", e.target.value));
+$("composer-mode").value = prefs.get("mode", "ask");
+$("composer-mode").addEventListener("change", (e) => prefs.set("mode", e.target.value));
+document.querySelectorAll(".quick-chip").forEach((el) => (el.dataset.act = "quick"));
+document.querySelectorAll(".insp-row").forEach((r) => r.addEventListener("click", () => selectPanel(r.dataset.panel)));
+
+$("composer-input").addEventListener("input", () => {
+  autoResize();
+  updateSlash();
+});
+$("composer-input").addEventListener("keydown", (e) => {
+  if (e.isComposing) return;
+  if (state.slashItems.length) {
+    const n = state.slashItems.length;
+    const move = { ArrowDown: 1, ArrowUp: n - 1 }[e.key];
+    if (move) {
+      e.preventDefault();
+      state.slashIndex = (state.slashIndex + move) % n;
+      return renderSlash();
+    }
+    if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+      e.preventDefault();
+      return applySlash(state.slashIndex);
+    }
+  }
+  if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
-    const cmd = $("terminal-cmd").value.trim();
-    if (!cmd) return;
-    $("terminal-cmd").value = "";
-    const out = $("terminal-out");
-    out.textContent += `\n$ ${cmd}\n`;
-    out.scrollTop = out.scrollHeight;
-    try {
-      const res = await api("/api/shell", { method: "POST", body: { command: cmd } });
-      out.textContent += `${res.result.output || "(sem saída)"}\n`;
-    } catch (err) {
-      out.textContent += `error: ${err.message}\n`;
-    }
-    out.scrollTop = out.scrollHeight;
-  });
+    sendComposer();
+  }
+});
 
-  window.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-      e.preventDefault();
-      $("composer-input").value = "/";
-      $("composer-input").focus();
-      updateSlashPopover();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
-      e.preventDefault();
-      $("left-rail").classList.toggle("collapsed");
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "i") {
-      e.preventDefault();
-      $("right-rail").classList.toggle("collapsed");
-    } else if (e.key === "Escape") {
-      closeModal();
-      hideSlashPopover();
-    }
-  });
+const termHistory = [];
+let termPos = 0;
+$("terminal-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = $("terminal-cmd");
+  const command = input.value.trim();
+  if (!command) return;
+  termPos = termHistory.push(command);
+  input.value = "";
+  const out = $("terminal-out");
+  const write = (t) => {
+    out.textContent += t;
+    out.scrollTop = out.scrollHeight;
+  };
+  write(`\n$ ${command}\n`);
+  try {
+    const { result } = await api("/api/shell", { body: { command } });
+    write(`${result.output || "(sem saída)"}\n${result.exit_code ? `[código ${result.exit_code}]\n` : ""}`);
+  } catch (err) {
+    write(`erro: ${err.message}\n`);
+  }
+  refreshFiles();
+});
+$("terminal-cmd").addEventListener("keydown", (e) => {
+  const step = { ArrowUp: -1, ArrowDown: 1 }[e.key];
+  if (!step) return;
+  e.preventDefault();
+  termPos = Math.max(0, Math.min(termHistory.length, termPos + step));
+  e.target.value = termHistory[termPos] || "";
+});
 
-  connectSSE();
-  loadAll();
-})();
+window.addEventListener("keydown", (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  const key = e.key.toLowerCase();
+  if (mod && ["k", "b", "i"].includes(key)) {
+    e.preventDefault();
+    if (key === "k") palette();
+    else toggle(key === "b" ? "left-rail" : "right-rail");
+  } else if (e.key === "Escape") {
+    if (modalOpen()) closeModal();
+    else if (state.slashItems.length) hideSlash();
+    else busy(null, stopRun);
+  }
+});
+
+connectEvents();
+loadAll().then(() => refreshSettings());

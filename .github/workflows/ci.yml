@@ -25,7 +25,18 @@ jobs:
       - name: Build release binary
         run: cargo build --release
       - name: Check UI JS syntax
-        run: node --check ui/app.js
+        shell: bash
+        # The UI files are ES modules, so they are checked with the .mjs rules.
+        run: |
+          for f in core app settings; do
+            cp "ui/$f.js" "${RUNNER_TEMP}/$f.mjs"
+            node --check "${RUNNER_TEMP}/$f.mjs"
+          done
+      - name: Test the desktop shell (without Tauri)
+        shell: bash
+        run: |
+          rustc --edition 2021 --test src-tauri/src/lib.rs -o "${RUNNER_TEMP}/tauri_lib_test"
+          "${RUNNER_TEMP}/tauri_lib_test"
       - name: Smoke test CLI
         shell: bash
         run: |
@@ -33,3 +44,4 @@ jobs:
           if [ "${RUNNER_OS}" = "Windows" ]; then BIN="target/release/sweat-harness.exe"; fi
           "$BIN" --version
           "$BIN" status --manifest examples/sweat.yaml --json
+          echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | "$BIN" mcp-image | grep -q generate_image
