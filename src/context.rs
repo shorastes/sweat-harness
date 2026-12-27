@@ -1,0 +1,446 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use crate::config::{sweat_root_dir, HarnessManifest};
+use crate::store::SessionMessage;
+
+/// Reserve thresholds adapted from our OpenCode clean-room specification:
+/// keep at least 15% of the model context window (and at least 16,000 tokens) free.
+pub const RESERVE_SHARE: f64 = 0.15;
+pub const RESERVE_MIN_TOKENS: u64 = 16_000;
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
+pub const SHRINK_STEPS: &[f64] = &[0.85, 0.70, 0.50, 0.35];
+pub const TRANSCRIPT_CLIP_CHARS: usize = 2_000;
+
+/// Fast character-based token estimate (~4 chars/token, floor 1 for non-empty text).
+pub fn estimate_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    ((text.len() as u64) + 3) / 4
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextBucket {
+    pub id: String,
+    pub label: String,
+    pub tokens: u64,
+    pub chars: usize,
+    pub count: usize,
+    pub items: Vec<ContextItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextItem {
+    pub id: String,
+    pub label: String,
+    pub tokens: u64,
+    pub chars: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextUsageReport {
+    pub context_window: u64,
+    pub reserve_tokens: u64,
+    pub total_tokens: u64,
+    pub utilization_pct: f64,
+    pub needs_compaction: bool,
+    pub buckets: Vec<ContextBucket>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InjectedContext {
+    pub system_appendix: String,
+    pub selected_skills: Vec<ContextItem>,
+    pub selected_instructions: Vec<ContextItem>,
+    pub selected_mcps: Vec<String>,
+    pub total_tokens: u64,
+}
+
+/// Computes OpenCode-inspired X-Ray token attribution across System, Instructions, Skills, Tools, Files, and Messages.
+pub fn analyze_context_usage(
+    system_prompt: &str,
+    injected: &InjectedContext,
+    tool_schemas_chars: usize,
+    messages: &[SessionMessage],
+    context_window: u64,
+) -> ContextUsageReport {
+    let window = if context_window == 0 {
+        DEFAULT_CONTEXT_WINDOW
+    } else {
+        context_window
+    };
+    let reserve = ((window as f64 * RESERVE_SHARE) as u64).max(RESERVE_MIN_TOKENS);
+
+    let sys_tokens = estimate_tokens(system_prompt);
+    let instr_tokens: u64 = injected.selected_instructions.iter().map(|i| i.tokens).sum();
+    let instr_chars: usize = injected.selected_instructions.iter().map(|i| i.chars).sum();
+    let skill_tokens: u64 = injected.selected_skills.iter().map(|i| i.tokens).sum();
+    let skill_chars: usize = injected.selected_skills.iter().map(|i| i.chars).sum();
+    let tools_tokens = ((tool_schemas_chars as u64) + 3) / 4;
+
+    let mut msg_tokens = 0u64;
+    let mut msg_chars = 0usize;
+    let mut tool_out_tokens = 0u64;
+    let mut tool_out_chars = 0usize;
+    let mut msg_items = Vec::new();
+    let mut tool_items = Vec::new();
+
+    for m in messages {
+        let tok = if m.tokens_est > 0 {
+            m.tokens_est
+        } else {
+            estimate_tokens(&m.content)
+        };
+        if m.role == "tool" {
+            tool_out_tokens += tok;
+            tool_out_chars += m.content.len();
+            tool_items.push(ContextItem {
+                id: m.id.clone(),
+                label: m.tool_name.clone().unwrap_or_else(|| "tool".into()),
+                tokens: tok,
+                chars: m.content.len(),
+            });
+        } else {
+            msg_tokens += tok;
+            msg_chars += m.content.len();
+            msg_items.push(ContextItem {
+                id: m.id.clone(),
+                label: format!("{}: {}", m.role, snip(&m.content, 48)),
+                tokens: tok,
+                chars: m.content.len(),
+            });
+        }
+    }
+
+    let buckets = vec![
+        ContextBucket {
+            id: "system".into(),
+            label: "System Prompt".into(),
+            tokens: sys_tokens,
+            chars: system_prompt.len(),
+            count: 1,
+            items: vec![ContextItem {
+                id: "system".into(),
+                label: "Active Harness System Prompt".into(),
+                tokens: sys_tokens,
+                chars: system_prompt.len(),
+            }],
+        },
+        ContextBucket {
+            id: "instructions".into(),
+            label: "Instructions".into(),
+            tokens: instr_tokens,
+            chars: instr_chars,
+            count: injected.selected_instructions.len(),
+            items: injected.selected_instructions.clone(),
+        },
+        ContextBucket {
+            id: "skills".into(),
+            label: "Skills (Dynamic)".into(),
+            tokens: skill_tokens,
+            chars: skill_chars,
+            count: injected.selected_skills.len(),
+            items: injected.selected_skills.clone(),
+        },
+        ContextBucket {
+            id: "tools".into(),
+            label: "Tools & MCP Outputs".into(),
+            tokens: tools_tokens + tool_out_tokens,
+            chars: tool_schemas_chars + tool_out_chars,
+            count: tool_items.len() + injected.selected_mcps.len(),
+            items: tool_items,
+        },
+        ContextBucket {
+            id: "messages".into(),
+            label: "Conversation".into(),
+            tokens: msg_tokens,
+            chars: msg_chars,
+            count: msg_items.len(),
+            items: msg_items,
+        },
+    ];
+
+    let total_tokens: u64 = buckets.iter().map(|b| b.tokens).sum();
+    let utilization_pct = ((total_tokens as f64 / window as f64) * 100.0).min(100.0);
+    let threshold = window.saturating_sub(reserve);
+
+    ContextUsageReport {
+        context_window: window,
+        reserve_tokens: reserve,
+        total_tokens,
+        utilization_pct,
+        needs_compaction: total_tokens >= threshold,
+        buckets,
+    }
+}
+
+/// Dynamic Context Loading (Part 2.5):
+/// Scores Sweat Hub skills/instructions installed in `sweat.yaml` / `~/.sweat/packages/`
+/// against the active prompt keywords so only relevant items are injected (saving tokens).
+pub fn load_dynamic_context(
+    manifest: &HarnessManifest,
+    prompt: &str,
+    max_skills: usize,
+) -> InjectedContext {
+    let prompt_tokens = tokenize_keywords(prompt);
+    let packages_root = sweat_root_dir().join("packages");
+
+    let mut scored_skills: Vec<(usize, ContextItem, String)> = Vec::new();
+    for sk in &manifest.skills {
+        if !sk.enabled {
+            continue;
+        }
+        let score = score_relevance(&prompt_tokens, &sk.id, sk.description.as_deref(), &sk.tags);
+        if score == 0 && !prompt_tokens.is_empty() {
+            continue;
+        }
+        let body = read_item_markdown(&packages_root, &sk.id, sk.path.as_deref());
+        let chars = body.len();
+        let tokens = estimate_tokens(&body);
+        scored_skills.push((
+            score,
+            ContextItem {
+                id: sk.id.clone(),
+                label: sk.id.clone(),
+                tokens,
+                chars,
+            },
+            body,
+        ));
+    }
+    scored_skills.sort_by(|a, b| b.0.cmp(&a.0));
+    scored_skills.truncate(max_skills);
+
+    let mut selected_instructions = Vec::new();
+    let mut appendix = String::new();
+
+    for ins in &manifest.instructions {
+        if !ins.enabled {
+            continue;
+        }
+        let body = read_item_markdown(&packages_root, &ins.id, ins.path.as_deref());
+        if body.is_empty() {
+            continue;
+        }
+        let tokens = estimate_tokens(&body);
+        selected_instructions.push(ContextItem {
+            id: ins.id.clone(),
+            label: ins.id.clone(),
+            tokens,
+            chars: body.len(),
+        });
+        appendix.push_str(&format!("\n\n<instruction id=\"{}\">\n{}\n</instruction>", ins.id, body));
+    }
+
+    let mut selected_skills = Vec::new();
+    for (_, item, body) in scored_skills {
+        if !body.is_empty() {
+            appendix.push_str(&format!("\n\n<skill id=\"{}\">\n{}\n</skill>", item.id, body));
+        }
+        selected_skills.push(item);
+    }
+
+    let selected_mcps: Vec<String> = manifest
+        .mcp_servers
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| m.id.clone())
+        .collect();
+
+    if !selected_mcps.is_empty() {
+        appendix.push_str(&format!(
+            "\n\n<mcp-servers available=\"{}\" />",
+            selected_mcps.join(", ")
+        ));
+    }
+
+    let total_tokens = estimate_tokens(&appendix);
+    InjectedContext {
+        system_appendix: appendix,
+        selected_skills,
+        selected_instructions,
+        selected_mcps,
+        total_tokens,
+    }
+}
+
+fn read_item_markdown(packages_root: &Path, id: &str, explicit_path: Option<&str>) -> String {
+    if let Some(p) = explicit_path {
+        if let Ok(text) = fs::read_to_string(p) {
+            return text;
+        }
+    }
+    let candidates = [
+        packages_root.join(id).join("SKILL.md"),
+        packages_root.join(id).join("README.md"),
+        packages_root.join(format!("{}.md", id)),
+    ];
+    for c in candidates {
+        if let Ok(text) = fs::read_to_string(c) {
+            return text;
+        }
+    }
+    String::new()
+}
+
+fn tokenize_keywords(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s.len() >= 3)
+        .collect()
+}
+
+fn score_relevance(
+    prompt_words: &HashSet<String>,
+    id: &str,
+    description: Option<&str>,
+    tags: &[String],
+) -> usize {
+    let mut score = 0usize;
+    for part in tokenize_keywords(id) {
+        if prompt_words.contains(&part) {
+            score += 4;
+        }
+    }
+    for tag in tags {
+        if prompt_words.contains(&tag.to_ascii_lowercase()) {
+            score += 3;
+        }
+    }
+    if let Some(desc) = description {
+        for word in tokenize_keywords(desc) {
+            if prompt_words.contains(&word) {
+                score += 1;
+            }
+        }
+    }
+    score
+}
+
+/// Progressive Transcript Compaction (clean-room OpenCode-inspired degradation):
+/// Level 0: whole; Level 1: clip tool outputs; Level 2: drop tool outputs; Level 3: user-only clipped.
+pub fn compact_messages(messages: &[SessionMessage], target_tokens: u64) -> Vec<SessionMessage> {
+    let current: u64 = messages.iter().map(|m| estimate_tokens(&m.content)).sum();
+    if current <= target_tokens || messages.len() <= 2 {
+        return messages.to_vec();
+    }
+
+    // Keep last 4 messages verbatim, compact older history progressively using SHRINK_STEPS
+    let split = messages.len().saturating_sub(4);
+    let (older, tail) = messages.split_at(split);
+
+    for (idx, &ratio) in SHRINK_STEPS.iter().enumerate() {
+        let level = idx + 1;
+        let step_budget = ((target_tokens as f64) * ratio) as u64;
+        let mut compacted_older = Vec::new();
+        for m in older {
+            match level {
+                1 => {
+                    let mut clone = m.clone();
+                    if clone.role == "tool" && clone.content.len() > TRANSCRIPT_CLIP_CHARS {
+                        clone.content = clip_middle(&clone.content, TRANSCRIPT_CLIP_CHARS);
+                        clone.tokens_est = estimate_tokens(&clone.content);
+                    }
+                    compacted_older.push(clone);
+                }
+                2 => {
+                    if m.role == "tool" {
+                        continue;
+                    }
+                    let mut clone = m.clone();
+                    if clone.content.len() > TRANSCRIPT_CLIP_CHARS {
+                        clone.content = clip_middle(&clone.content, TRANSCRIPT_CLIP_CHARS);
+                        clone.tokens_est = estimate_tokens(&clone.content);
+                    }
+                    compacted_older.push(clone);
+                }
+                _ => {
+                    if m.role != "user" {
+                        continue;
+                    }
+                    let mut clone = m.clone();
+                    clone.content = clip_middle(&clone.content, 600);
+                    clone.tokens_est = estimate_tokens(&clone.content);
+                    compacted_older.push(clone);
+                }
+            }
+        }
+
+        let summary_text = build_compaction_summary(&compacted_older);
+        let summary_msg = SessionMessage {
+            id: format!("compact_lvl{}", level),
+            role: "system".into(),
+            content: summary_text,
+            tool_name: None,
+            tool_call_id: None,
+            tokens_est: 0,
+            created_at_ms: older.last().map(|m| m.created_at_ms).unwrap_or(0),
+        };
+        let mut out = vec![summary_msg];
+        out.extend_from_slice(tail);
+
+        let est: u64 = out.iter().map(|m| estimate_tokens(&m.content)).sum();
+        if est <= step_budget || est <= target_tokens || level == SHRINK_STEPS.len() {
+            return out;
+        }
+    }
+
+    messages.to_vec()
+}
+
+fn build_compaction_summary(older: &[SessionMessage]) -> String {
+    let mut s = String::from(
+        "<system-update kind=\"compaction\">\n## Compacted Session Summary\n### Objective & Recent Turns\n",
+    );
+    for m in older.iter().take(12) {
+        s.push_str(&format!("- [{}] {}\n", m.role, snip(&m.content, 160)));
+    }
+    s.push_str("</system-update>");
+    s
+}
+
+fn clip_middle(s: &str, max_chars: usize) -> String {
+    if s.len() <= max_chars {
+        return s.to_string();
+    }
+    let half = max_chars / 2;
+    let start: String = s.chars().take(half).collect();
+    let end: String = s.chars().rev().take(half).collect::<String>().chars().rev().collect();
+    format!("{}\n... [compacted {} chars] ...\n{}", start, s.len().saturating_sub(max_chars), end)
+}
+
+fn snip(s: &str, max: usize) -> String {
+    let cleaned: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.len() <= max {
+        cleaned
+    } else {
+        format!("{}...", cleaned.chars().take(max).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compaction_shrinks_large_history() {
+        let mut msgs = Vec::new();
+        for i in 0..10 {
+            msgs.push(SessionMessage {
+                id: format!("m{}", i),
+                role: if i % 2 == 0 { "user".into() } else { "tool".into() },
+                content: "x".repeat(4000),
+                tool_name: Some("shell".into()),
+                tool_call_id: None,
+                tokens_est: 1000,
+                created_at_ms: i as u64,
+            });
+        }
+        let compacted = compact_messages(&msgs, 5000);
+        assert!(compacted.len() < msgs.len());
+        assert!(compacted[0].content.contains("Compacted Session Summary"));
+    }
+}

@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-desktop-and-cli:
+    name: Build CLI & Desktop App (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x86_64
+            os: windows-latest
+            ext: ".exe"
+            bundles: nsis,msi
+          - label: linux-x86_64
+            os: ubuntu-latest
+            ext: ""
+            bundles: appimage,deb
+          - label: macos-arm64
+            os: macos-latest
+            ext: ""
+            bundles: dmg
+    steps:
+      - name: Configure Git LF endings (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            src-tauri
+
+      - name: Run Sweat Harness unit tests
+        run: cargo test
+
+      - name: Build Sweat Harness CLI release binary
+        run: cargo build --release
+
+      - name: Stage sidecar & package CLI archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          BIN="target/release/sweat-harness${{ matrix.ext }}"
+          mkdir -p src-tauri/binaries "dist/sweat-harness-${TAG}-${{ matrix.label }}" release-assets
+          cp "$BIN" "src-tauri/binaries/sweat-harness${{ matrix.ext }}"
+          cp "$BIN" "dist/sweat-harness-${TAG}-${{ matrix.label }}/"
+          cp LICENSE README.md "dist/sweat-harness-${TAG}-${{ matrix.label }}/"
+          cp -r ui "dist/sweat-harness-${TAG}-${{ matrix.label }}/ui"
+          cp -r examples "dist/sweat-harness-${TAG}-${{ matrix.label }}/examples"
+
+          "$BIN" --version
+          "$BIN" status --manifest examples/sweat.yaml --json
+
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            powershell -Command "Compress-Archive -Path 'dist/sweat-harness-${TAG}-${{ matrix.label }}/*' -DestinationPath 'release-assets/sweat-harness-${TAG}-${{ matrix.label }}.zip' -Force"
+          else
+            chmod +x "src-tauri/binaries/sweat-harness"
+            tar -czf "release-assets/sweat-harness-${TAG}-${{ matrix.label }}.tar.gz" -C dist "sweat-harness-${TAG}-${{ matrix.label }}"
+          fi
+
+      - name: Install Tauri CLI v2
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build Tauri Desktop App (${{ matrix.bundles }})
+        working-directory: src-tauri
+        run: cargo tauri build --bundles ${{ matrix.bundles }}
+
+      - name: Collect release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for f in \
+            src-tauri/target/release/bundle/nsis/*.exe \
+            src-tauri/target/release/bundle/msi/*.msi \
+            src-tauri/target/release/bundle/appimage/*.AppImage \
+            src-tauri/target/release/bundle/deb/*.deb \
+            src-tauri/target/release/bundle/dmg/*.dmg; do
+            cp "$f" release-assets/
+          done
+          ls -lh release-assets/
+
+      - name: Attest build provenance (Sigstore)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.label }}
+          path: release-assets/*
+
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Sweat Harness ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*
+
+  checksums:
+    name: Publish SHA256SUMS.txt
+    runs-on: ubuntu-latest
+    needs: [build-desktop-and-cli]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd all-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: all-assets/SHA256SUMS.txt

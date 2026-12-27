@@ -1,0 +1,117 @@
+# Sweat Harness Unified Configuration Example (Part 2.9 compatible with Sweat Hub)
+project: sweat-harness-demo
+version: "0.1"
+
+routers:
+  custom-router:
+    base_url: "https://api.router-alternativo.com"
+    api_key_env: "CUSTOM_ROUTER_KEY"
+    auto_discover_models: true   # GET /v1/models (zero token cost)
+
+  ollama-local:
+    base_url: "http://localhost:11434/v1"
+    api_key_env: ""
+    auto_discover_models: true   # GET /api/tags & /v1/models
+
+workers:
+  local-fast:
+    type: "local"
+    base_url: "http://localhost:11434/v1"
+    model: "qwen2.5-coder:14b"
+    role: "mechanical"
+
+  my-api:
+    type: "api"
+    router: "custom-router"
+    model: "deepseek/deepseek-chat"
+    role: "general"
+
+  claude-sub:
+    type: "cli-bridge"
+    command: "claude"
+    args: ["-p", "{prompt}", "--output-format", "json"]
+    role: "architect"
+
+  codex-sub:
+    type: "cli-bridge"
+    command: "codex"
+    args: ["exec", "{prompt}"]
+    role: "general"
+
+  opencode-sub:
+    type: "cli-bridge"
+    command: "opencode"
+    args: ["run", "{prompt}"]
+    role: "general"
+
+swarm:
+  orchestrator: "claude-sub"     # User-chosen model to coordinate
+  isolation: "git-worktree"      # Prevents concurrent file conflicts
+  workers: ["codex-sub", "my-api", "local-fast"]
+
+routing:
+  smart_routing: true
+  mechanical_worker: "local-fast"
+  default_chain:
+    - "claude-sub"   # 1st: existing Claude subscription (no double billing)
+    - "codex-sub"    # 2nd: failover to Codex subscription
+    - "my-api"       # 3rd: failover to configured API router
+    - "local-fast"   # 4th: offline fallback via Ollama
+
+  failover:
+    include_git_diff: true
+    max_retries: 1
+
+permissions:
+  default: "ask"
+  rules:
+    - action: "read"
+      resource: "*"
+      effect: "allow"
+    - action: "glob"
+      resource: "*"
+      effect: "allow"
+    - action: "grep"
+      resource: "*"
+      effect: "allow"
+    - action: "git_diff"
+      resource: "*"
+      effect: "allow"
+    - action: "edit"
+      resource: "*"
+      effect: "ask"
+    - action: "shell"
+      resource: "git status*"
+      effect: "allow"
+    - action: "shell"
+      resource: "rm -rf *"
+      effect: "deny"
+
+mcp_gateway:
+  backend: "native"              # "native" (cross-platform) | "mcpfs" (optional Linux)
+  mount_dir: "~/.sweat/mnt/mcp"
+  enable_image_tool: true        # injects native sweat-mcp-image
+
+image_workers:
+  default: "gemini-imagen"
+
+  gemini-imagen:
+    type: "api"
+    provider: "gemini"
+    model: "imagen-3.0-generate-002"
+    api_key_env: "GEMINI_API_KEY"
+    output_dir: "./assets/images"
+
+  dall-e:
+    type: "api"
+    provider: "openai"
+    model: "dall-e-3"
+    api_key_env: "OPENAI_API_KEY"
+    output_dir: "./assets/images"
+
+  fal-flux:
+    type: "api"
+    provider: "fal-ai"
+    model: "fal-ai/flux/schnell"
+    api_key_env: "FAL_KEY"
+    output_dir: "./assets/images"

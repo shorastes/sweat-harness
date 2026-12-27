@@ -1,0 +1,35 @@
+name: CI & Provenance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests
+        run: cargo test
+      - name: Build release binary
+        run: cargo build --release
+      - name: Check UI JS syntax
+        run: node --check ui/app.js
+      - name: Smoke test CLI
+        shell: bash
+        run: |
+          BIN="target/release/sweat-harness"
+          if [ "${RUNNER_OS}" = "Windows" ]; then BIN="target/release/sweat-harness.exe"; fi
+          "$BIN" --version
+          "$BIN" status --manifest examples/sweat.yaml --json

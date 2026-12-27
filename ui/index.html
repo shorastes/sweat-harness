@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sweat Harness — Written in Blood and Sweat</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <img src="/assets/logo.svg" alt="Sweat Harness Logo" class="brand-logo" />
+        <div class="brand-text">
+          <span class="brand-title">SWEAT HARNESS</span>
+          <span class="brand-sub mono">WRITTEN IN BLOOD</span>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-view="deck">
+          <span class="nav-dot"></span>
+          <span>Command Deck</span>
+          <span class="badge mono" id="badge-sessions">0</span>
+        </button>
+        <button class="nav-item" data-view="swarm">
+          <span class="nav-dot"></span>
+          <span>Universal Swarm</span>
+          <span class="badge mono" id="badge-swarm">WT</span>
+        </button>
+        <button class="nav-item" data-view="xray">
+          <span class="nav-dot"></span>
+          <span>X-Ray &amp; Telemetry</span>
+          <span class="badge mono" id="badge-telemetry">0</span>
+        </button>
+        <button class="nav-item" data-view="workers">
+          <span class="nav-dot"></span>
+          <span>Workers &amp; Routers</span>
+          <span class="badge mono" id="badge-workers">0</span>
+        </button>
+        <button class="nav-item" data-view="forge">
+          <span class="nav-dot"></span>
+          <span>Instruction Forge</span>
+          <span class="badge mono" id="badge-profiles">0</span>
+        </button>
+        <button class="nav-item" data-view="multimodal">
+          <span class="nav-dot"></span>
+          <span>Multimodal Bridge</span>
+          <span class="badge mono" id="badge-images">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="live-pill">
+          <span class="pulse" id="sse-dot"></span>
+          <span id="sse-status" class="mono">SSE: Connecting...</span>
+        </div>
+        <div class="proxy-pill mono" id="proxy-endpoint" title="Local /v1 OpenAI & Anthropic Proxy">
+          http://127.0.0.1:3444/v1
+        </div>
+        <button class="btn btn-ghost btn-sm" id="btn-capture-snapshot">Capture Snapshot</button>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="view-title">Command Deck</h1>
+          <p class="muted mono" id="workspace-meta">Loading workspace...</p>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-ghost" id="btn-probe-all">Smart Probe (0 Tokens)</button>
+          <button class="btn btn-primary" id="btn-refresh">Refresh</button>
+        </div>
+      </header>
+
+      <!-- VIEW 1: COMMAND DECK -->
+      <section class="view active" id="view-deck">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>Durable Session Runner</h2>
+              <span class="chip chip-blood mono" id="active-chain-chip">chain: --</span>
+            </div>
+            <div class="form-row">
+              <label>Instruction Profile</label>
+              <select id="run-profile"></select>
+            </div>
+            <div class="form-row-2">
+              <div class="form-row">
+                <label>Worker Override (blank = Auto-Failover Chain)</label>
+                <select id="run-worker"></select>
+              </div>
+              <div class="form-row toggles">
+                <label class="toggle-line">
+                  <input type="checkbox" id="run-smart-route" checked />
+                  <span>Hybrid Smart Routing (Ollama mechanical)</span>
+                </label>
+                <label class="toggle-line">
+                  <input type="checkbox" id="run-auto-approve" />
+                  <span>Auto-approve ask-gated tools (--yes)</span>
+                </label>
+              </div>
+            </div>
+            <div class="form-row">
+              <label>Prompt</label>
+              <textarea id="run-prompt" rows="4" placeholder="Describe the task. Shadow-git snapshot is captured automatically before tools mutate files..."></textarea>
+            </div>
+            <div class="actions-end">
+              <button class="btn btn-primary" id="btn-run-session">Run Session Turn</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Latest Turn &amp; Failover Timeline</h2>
+              <button class="btn btn-ghost btn-sm" id="btn-rollback-latest" disabled>Rollback Snapshot</button>
+            </div>
+            <div class="timeline-bar mono" id="latest-timeline">No turn executed yet.</div>
+            <div class="meta-row mono" id="latest-meta"></div>
+            <pre class="output-box mono" id="latest-output">Output will stream here...</pre>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-head">
+            <h2>Durable Sessions History</h2>
+            <span class="muted mono">~/.sweat/harness/sessions/</span>
+          </div>
+          <div id="sessions-list" class="list-stack"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: UNIVERSAL SWARM -->
+      <section class="view" id="view-swarm">
+        <div class="card">
+          <div class="card-head">
+            <h2>Universal Swarm Orchestrator</h2>
+            <span class="chip chip-blood mono" id="swarm-config-chip">isolation: git-worktree</span>
+          </div>
+          <p class="muted">Combine any CLI subscription (Claude, Codex, OpenCode) with API routers and local Ollama workers in parallel isolated git worktrees with integrated Auto-Failover.</p>
+          <div class="form-row">
+            <label>Swarm Objective</label>
+            <textarea id="swarm-goal" rows="3" placeholder="e.g. Build the telemetry endpoint, add unit tests, and update documentation across non-overlapping slices..."></textarea>
+          </div>
+          <div class="actions-between">
+            <label class="toggle-line">
+              <input type="checkbox" id="swarm-merge" />
+              <span>Auto-merge clean worktree branches after execution (--merge)</span>
+            </label>
+            <button class="btn btn-primary" id="btn-run-swarm">Launch Parallel Swarm</button>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-head">
+            <h2>Parallel Worker Lanes &amp; Diffs</h2>
+            <span class="muted mono" id="swarm-status-label">Idle</span>
+          </div>
+          <div id="swarm-lanes" class="lanes-grid"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: X-RAY & TELEMETRY -->
+      <section class="view" id="view-xray">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>Context Usage X-Ray</h2>
+              <span class="mono muted" id="xray-window-label">200k window · 15% reserve</span>
+            </div>
+            <div class="context-bar" id="context-bar"></div>
+            <div id="context-buckets" class="bucket-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Local /v1 Model Proxy</h2>
+              <span class="chip mono">OpenAI ↔ Anthropic SSE</span>
+            </div>
+            <p class="muted">Point any CLI agent or SDK at Sweat Harness for dynamic context injection, hybrid Ollama routing, and unified failover:</p>
+            <pre class="code-snippet mono" id="proxy-env-snippet"></pre>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-head">
+            <h2>Live Tool, MCP, Proxy &amp; Failover Telemetry</h2>
+            <span class="muted mono" id="telemetry-count-label">0 events</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Category</th>
+                  <th>Name</th>
+                  <th>Status</th>
+                  <th>Tokens</th>
+                  <th>Latency</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody id="telemetry-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: WORKERS & ROUTERS -->
+      <section class="view" id="view-workers">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>Hybrid Workers (No Double Billing)</h2>
+              <span class="muted mono">api · local · cli-bridge</span>
+            </div>
+            <div id="workers-list" class="list-stack"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Add Router &amp; Zero-Cost Smart Probe</h2>
+              <span class="chip chip-blood mono">0 Tokens</span>
+            </div>
+            <div class="form-row">
+              <label>Router ID</label>
+              <input id="router-id" class="mono" placeholder="openrouter-custom" />
+            </div>
+            <div class="form-row">
+              <label>Base URL</label>
+              <input id="router-url" class="mono" placeholder="https://openrouter.ai/api/v1" />
+            </div>
+            <div class="form-row">
+              <label>API Key Env Var (optional for Ollama)</label>
+              <input id="router-key-env" class="mono" placeholder="OPENROUTER_API_KEY" />
+            </div>
+            <div class="actions-end">
+              <button class="btn btn-primary" id="btn-save-probe-router">Save &amp; Probe Models</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-head">
+            <h2>Discovered Router Models Catalog</h2>
+            <input id="model-filter" class="input-sm mono" placeholder="Search probed models..." />
+          </div>
+          <div id="probed-models-list" class="list-stack"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: INSTRUCTION FORGE (/harness) -->
+      <section class="view" id="view-forge">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>Instruction Forge (/harness)</h2>
+              <span class="chip chip-blood mono">~/.sweat/profiles/</span>
+            </div>
+            <div class="form-row-2">
+              <div class="form-row">
+                <label>Profile Slug / ID</label>
+                <input id="forge-id" class="mono" placeholder="rust-systems-reviewer" />
+              </div>
+              <div class="form-row">
+                <label>Domain Preset</label>
+                <select id="forge-area">
+                  <option value="Backend">Backend</option>
+                  <option value="Frontend">Frontend</option>
+                  <option value="DevOps">DevOps</option>
+                  <option value="SQL/Dados">SQL / Data</option>
+                  <option value="Game Dev">Game Dev</option>
+                  <option value="Security">Security</option>
+                  <option value="Custom">Custom</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row">
+              <label>Mission &amp; Specialization</label>
+              <textarea id="forge-goal" rows="3" placeholder="Describe the agent persona, strict quality gates, and workflows..."></textarea>
+            </div>
+            <div class="actions-end">
+              <button class="btn btn-primary" id="btn-forge-profile">Forge &amp; Save Profile</button>
+            </div>
+            <pre class="code-snippet mono mt-12" id="forge-registry-output" hidden></pre>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Native Templates &amp; Forged Profiles</h2>
+              <span class="muted mono">MIT OpenCode Attribution</span>
+            </div>
+            <div id="profiles-list" class="list-stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 6: MULTIMODAL BRIDGE -->
+      <section class="view" id="view-multimodal">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>sweat-mcp-image Bridge</h2>
+              <span class="chip chip-blood mono">generate_image</span>
+            </div>
+            <p class="muted">Give text-only CLI agents (Claude Code, Codex, OpenCode) visual superpowers via Gemini Imagen, OpenAI DALL-E, or fal.ai Flux.</p>
+            <div class="form-row-2">
+              <div class="form-row">
+                <label>Image Worker</label>
+                <select id="img-worker"></select>
+              </div>
+              <div class="form-row">
+                <label>Aspect Ratio</label>
+                <select id="img-aspect">
+                  <option value="1:1">1:1 (Square)</option>
+                  <option value="16:9">16:9 (Widescreen)</option>
+                  <option value="9:16">9:16 (Vertical)</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row">
+              <label>Output Path (optional)</label>
+              <input id="img-path" class="mono" placeholder="./assets/images/architecture.png" />
+            </div>
+            <div class="form-row">
+              <label>Visual Prompt</label>
+              <textarea id="img-prompt" rows="3" placeholder="Minimalist dark-mode architecture diagram with matte black background and crimson highlights..."></textarea>
+            </div>
+            <div class="actions-end">
+              <button class="btn btn-primary" id="btn-generate-image">Generate Image</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Workspace Image Preview Gallery</h2>
+              <span class="muted mono" id="gallery-count">0 assets</span>
+            </div>
+            <div id="images-gallery" class="gallery-grid"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast-root" class="toast-root"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

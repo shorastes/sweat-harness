@@ -1,0 +1,11 @@
+/target
+/src-tauri/target
+/src-tauri/binaries/*
+!/src-tauri/binaries/.gitkeep
+*.exe
+*.msi
+*.AppImage
+*.deb
+*.dmg
+.DS_Store
+.sweat-tmp/

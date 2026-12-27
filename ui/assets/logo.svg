@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img" aria-label="Sweat Harness Logo">
+  <defs>
+    <clipPath id="sweat-drop">
+      <path d="M 64.00 4.00 C 80.56 27.52, 99.96 57.06, 103.25 78.34 L 82.49 66.39 C 77.55 55.81, 72.34 46.77, 64.00 34.23 C 57.71 43.69, 53.20 51.17, 49.24 58.81 L 103.33 89.93 A 39.74 39.74 0 0 1 24.26 84.26 C 24.26 81.61, 24.59 78.79, 25.20 75.82 L 41.01 84.91 A 23.00 23.00 0 0 0 82.87 97.41 L 28.07 65.89 C 35.06 46.43, 50.48 23.21, 64.00 4.00 Z" />
+    </clipPath>
+    <linearGradient id="sweat-crossbar-fade" gradientUnits="userSpaceOnUse" x1="58.94" y1="74.06" x2="93.83" y2="94.18">
+      <stop offset="0%" stop-color="#E01D48" stop-opacity="1" />
+      <stop offset="100%" stop-color="#E01D48" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#sweat-drop)">
+    <rect x="0" y="0" width="128" height="128" fill="#D92627" />
+    <polygon points="0,0 128,0 128,129.17 0,55.54" fill="url(#sweat-crossbar-fade)" />
+    <polygon points="64,0 128,0 128,98.35 64,61.53" fill="#E01D48" />
+  </g>
+</svg>
