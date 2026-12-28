@@ -1,6 +1,6 @@
 import {
   $, state, manifest, workers, esc, relTime, toast, api, newRunId, copyText, prefs, renderMarkdown, renderDiff,
-  imageUrl, options, actions, busy, openModal, closeModal, modalOpen,
+  imageUrl, options, actions, busy, openModal, closeModal, modalOpen, sessionToken,
 } from "/core.js";
 import { openSettings, openForge, openSwarm, openImages, drawGallery, refreshSettings } from "/settings.js";
 import { openSetup } from "/setup.js";
@@ -311,6 +311,29 @@ function renderShell() {
   renderOverview();
 }
 
+/** Widths a select to its widest option (capped in CSS by max-width) so a short label never looks
+ *  like an empty pill and the chevron always sits right after the text. */
+function autoSizePill(select) {
+  if (!select) return;
+  const probe = document.createElement("span");
+  probe.className = "pill-measure";
+  probe.style.cssText = "position:absolute;visibility:hidden;white-space:nowrap;font:inherit;letter-spacing:inherit;padding-left:12px;padding-right:26px;";
+  document.body.appendChild(probe);
+  let widest = 0;
+  // A blank option (the "Modelo: automático" placeholder) still needs room for its chevron; a
+  // short label must never leave a pill that looks empty.
+  for (const opt of select.options) {
+    probe.textContent = (opt.textContent || "").trim();
+    widest = Math.max(widest, probe.getBoundingClientRect().width);
+  }
+  if (!widest) {
+    probe.textContent = select.getAttribute("aria-label") || " ";
+    widest = probe.getBoundingClientRect().width;
+  }
+  probe.remove();
+  select.style.width = widest ? Math.ceil(widest) + "px" : "";
+}
+
 function renderComposerSelects() {
   const chain = (manifest().routing && manifest().routing.default_chain) || [];
   const sel = $("composer-worker");
@@ -325,10 +348,13 @@ function renderComposerSelects() {
     list.some(([id]) => id === current) || current === "forger" ? current : ""
   );
   if (state.status) sel.dataset.ready = "1";
+  autoSizePill(sel);
   const prof = $("composer-profile");
   const wanted = prof.value || prefs.get("profile", "default-coder");
   prof.innerHTML = options(state.profiles.map((p) => [p.id, p.name || p.id]), wanted);
+  autoSizePill(prof);
   $("left-profiles-count").textContent = state.profiles.length;
+  autoSizePill($("composer-mode"));
 
   // Models found on the user's keys + local LLMs, so a model can be picked right in the chat.
   const mdl = $("composer-model");
@@ -343,6 +369,7 @@ function renderComposerSelects() {
     }
     mdl.innerHTML = options([["", "Modelo: automático (worker)"], ...groups], groups.some(([v]) => v === saved) ? saved : "");
     mdl.dataset.ready = "1";
+    autoSizePill(mdl);
   }
 }
 
@@ -1027,19 +1054,20 @@ async function connectEvents() {
   });
   es.onerror = () => $("sse-dot").classList.remove("online");
   es.addEventListener("resync", () => loadAll());
-  const on = (kind, fn) => es.addEventListener(kind, (e) => fn(JSON.parse(e.data)));
+  const bind = (kind, fn) => es.addEventListener(kind, (e) => fn(JSON.parse(e.data)));
+  for (const [kind, fn] of listeners) bind(kind, fn);
   ["run.started", "run.attempt.started", "run.delta", "run.tool.started", "run.tool.finished", "run.failover",
-    "run.approval_required", "run.approval_resolved", "run.completed"].forEach((k) => on(k, (ev) => onRunEvent(k, ev)));
-  on("telemetry.recorded", (ev) => {
+    "run.approval_required", "run.approval_resolved", "run.completed"].forEach((k) => bind(k, (ev) => onRunEvent(k, ev)));
+  bind("telemetry.recorded", (ev) => {
     state.telemetry.unshift(ev.payload);
     state.telemetry.length = Math.min(state.telemetry.length, 200);
     renderTelemetry();
   });
-  on("config.changed", () => refreshStatus());
-  on("router.probed", () => refreshStatus());
-  on("workdir.changed", () => refreshStatus());
-  on("image.generated", () => loadImages().then(drawGallery).catch(() => {}));
-  on("swarm.planned", (ev) => {
+  bind("config.changed", () => refreshStatus());
+  bind("router.probed", () => refreshStatus());
+  bind("workdir.changed", () => refreshStatus());
+  bind("image.generated", () => loadImages().then(drawGallery).catch(() => {}));
+  bind("swarm.planned", (ev) => {
     const run = state.runs.get(ev.payload.run_id);
     if (run) ev.payload.subtasks.forEach((t) => run.lanes.set(t.id, { text: t.title, tool: "", worker: t.worker }));
     scheduleSwarm();
@@ -1048,6 +1076,9 @@ async function connectEvents() {
 
 // ---- WIRING ----
 
+const listeners = [];
+/** Subscribes to server events; the SSE connection replays every subscription once it is open. */
+const on = (kind, fn) => listeners.push([kind, fn]);
 const click = (id, fn) => $(id).addEventListener("click", (ev) => busy(null, () => fn(ev)));
 const toggle = (id) => $(id).classList.toggle("collapsed");
 const palette = () => {

@@ -147,16 +147,19 @@
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                 </button>
 
-                <div class="select-pill-wrap" title="Worker ou Cadeia de Auto-Failover">
-                  <select id="composer-worker" class="pill-select"></select>
+                <div class="select-pill-wrap" id="wrap-composer-worker" title="Worker ou Cadeia de Auto-Failover">
+                  <span class="pill-chevron" aria-hidden="true"></span>
+                  <select id="composer-worker" class="pill-select" aria-label="Worker ou Cadeia de Auto-Failover"></select>
                 </div>
 
-                <div class="select-pill-wrap" title="Modelo: os modelos das suas chaves (routers) e dos LLMs locais">
-                  <select id="composer-model" class="pill-select"></select>
+                <div class="select-pill-wrap" id="wrap-composer-model" title="Modelo: os modelos das suas chaves (routers) e dos LLMs locais">
+                  <span class="pill-chevron" aria-hidden="true"></span>
+                  <select id="composer-model" class="pill-select" aria-label="Modelo"></select>
                 </div>
 
-                <div class="select-pill-wrap" title="Perfil de Instruções (Instruction Forge)">
-                  <select id="composer-profile" class="pill-select"></select>
+                <div class="select-pill-wrap" id="wrap-composer-profile" title="Perfil de Instruções (Instruction Forge)">
+                  <span class="pill-chevron" aria-hidden="true"></span>
+                  <select id="composer-profile" class="pill-select" aria-label="Perfil de Instruções"></select>
                 </div>
               </div>
 
@@ -166,8 +169,9 @@
                   <span>Swarm</span>
                 </button>
 
-                <div class="select-pill-wrap" title="Ask pede aprovação antes de agir; Turbo executa sem perguntar (regras deny continuam valendo)">
-                  <select id="composer-mode" class="pill-select">
+                <div class="select-pill-wrap" id="wrap-composer-mode" title="Ask pede aprovação antes de agir; Turbo executa sem perguntar (regras deny continuam valendo)">
+                  <span class="pill-chevron" aria-hidden="true"></span>
+                  <select id="composer-mode" class="pill-select" aria-label="Modo de aprovação">
                     <option value="ask" selected>Ask</option>
                     <option value="turbo">Turbo</option>
                   </select>

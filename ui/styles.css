@@ -336,25 +336,43 @@ svg { flex-shrink: 0; }
 
 .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; }
 .composer-left, .composer-right { display: flex; align-items: center; gap: 2px; min-width: 0; }
-.composer-left { flex: 1 1 auto; overflow: hidden; }
+.composer-left { flex: 1 1 auto; overflow: hidden; gap: 6px; }
+.pill-select option { background: var(--raised); color: var(--text); }
 .composer-right { flex-shrink: 0; }
 .composer-icon-btn { border-radius: 50%; }
-.select-pill-wrap { display: inline-flex; align-items: center; min-width: 0; flex: 0 1 auto; border-radius: 999px; transition: background 0.15s; }
+/* Each pill is a flex row: [select][chevron]. The select keeps a minimum readable width (widest
+   option capped by max-width); the chevron is a separate element, so it can never be clipped or
+   squeezed into a sliver when the label is long or the window is narrow. */
+.select-pill-wrap { position: relative; display: inline-flex; align-items: center; min-width: 0; flex: 0 1 auto; border-radius: 999px; transition: background 0.15s; }
 .select-pill-wrap:hover { background: var(--hover); }
 .pill-select, .mode-pill { height: 32px; border-radius: 999px; font-size: 12.5px; color: var(--text-dim); }
 .pill-select {
   appearance: none;
+  -webkit-appearance: none;
   border: none;
+  background: transparent;
   flex: 0 1 auto;
   min-width: 0;
   width: auto;
   max-width: 180px;
-  padding: 0 27px 0 12px;
+  padding: 0 26px 0 12px;
   white-space: nowrap;
   text-overflow: ellipsis;
   overflow: hidden;
   cursor: pointer;
-  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%2386868F' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") no-repeat right 11px center;
+  /* Cut-off labels still fade toward the chevron instead of ending on a hard edge. */
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 22px), rgba(0, 0, 0, 0.25) calc(100% - 3px));
+  mask-image: linear-gradient(90deg, #000 calc(100% - 22px), rgba(0, 0, 0, 0.25) calc(100% - 3px));
+}
+.pill-chevron {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  margin-top: -5px;
+  pointer-events: none;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%2386868F' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") no-repeat center / 10px 10px;
 }
 .pill-select:hover, .mode-pill:hover { color: var(--text); }
 .mode-pill { display: inline-flex; align-items: center; gap: 6px; padding: 0 12px; transition: background 0.15s, color 0.15s; }
