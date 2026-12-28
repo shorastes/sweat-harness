@@ -9,6 +9,28 @@ Sweat Harness is a standalone, local-first, zero-server **Meta-Harness** enginee
 
 It operates as an **independent program** alongside [Sweat Hub](https://github.com/shorastes/sweat), seamlessly sharing `sweat.yaml`, `~/.sweat/global.yaml`, `~/.sweat/packages/`, and `~/.sweat/profiles/`.
 
+## Preview
+
+<p align="center">
+  <img src="docs/screenshots/harness-workspace.png" alt="Sweat Harness Studio — 3-pane workspace with Auto-Failover timeline and Shadow Snapshots" width="100%" />
+</p>
+<p align="center">
+  <em>3-pane Telemetry X-Ray Studio with multi-project sessions, Auto-Failover timeline (<code>codex-sub → claude-sub</code>), and Shadow-Git rollback.</em>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/harness-setup.png" alt="Guided 5-step Setup Wizard" width="100%" /><br />
+      <sub><strong>Guided Onboarding Wizard</strong> — detect installed CLIs &amp; local LLMs, order failover chains, and pick Ask/Turbo &amp; Instruction Forge profiles.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/harness-hub.png" alt="Live Sweat Hub integration tab inside Sweat Harness" width="100%" /><br />
+      <sub><strong>Live Sweat Hub Integration</strong> — toggle synced skills, instructions, and MCP servers and inspect <code>SKILL.md</code> content inline.</sub>
+    </td>
+  </tr>
+</table>
+
 ## Key Capabilities
 
 - **Hybrid Workers (No Double Billing):** Execute native `api` / `local` (Ollama) tool-calling loops alongside headless `cli-bridge` workers (`codex`, `hermes`, `claude`, `opencode`, `agy`, `gemini`, `grok`, `zcode`, or any program of your own). CLIs keep their own login: nothing is redirected to the local proxy unless you turn on `use_local_proxy`.
