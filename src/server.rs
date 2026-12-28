@@ -253,16 +253,19 @@ fn token_matches(req: &Request, state: &ServerState) -> bool {
 
 /// The static UI (page, module scripts, styles, icons) is public so the webview can always draw
 /// itself: browsers request those without the token, and a 401 on a stylesheet leaves the whole
-/// interface unstyled. Nothing behind these paths does any work.
+/// interface unstyled. The document at "/" is a page load the browser marks `Sec-Fetch-Site:
+/// none`, which must be served too or the webview shows the 401 body as the app. Nothing behind
+/// these paths does any work.
 fn is_static_asset_path(path: &str) -> bool {
+    if path == "/" {
+        return true;
+    }
     if path.starts_with("/api/") || path.starts_with("/v1/") {
         return false;
     }
-    let safe = path
-        .split('/')
+    path.split('/')
         .skip(1)
-        .all(|part| !part.is_empty() && part != ".." && !part.contains('\\'));
-    safe && path != "/"
+        .all(|part| !part.is_empty() && part != ".." && !part.contains('\\'))
 }
 
 /// curl and scripts on this machine send no Origin and may skip the token. A browser request that
@@ -272,10 +275,10 @@ fn is_authorized(req: &Request, state: &ServerState) -> bool {
     if token_matches(req, state) {
         return true;
     }
-    req.method == "GET" && is_static_asset_path(&req.path)
-        || !is_browser_request(req)
+    (req.method == "GET" && is_static_asset_path(&req.path))
+        || (!is_browser_request(req)
             && !req.headers.contains_key("sec-fetch-site")
-            && req.remote.is_none_or(|r| r.ip().is_loopback())
+            && req.remote.is_none_or(|r| r.ip().is_loopback()))
 }
 
 /// True when a browser tells us the request came from another site. Absent header (old browser,
@@ -2397,6 +2400,15 @@ mod tests {
         assert!(req("GET", "/", &host));
         assert!(req("GET", "/ui/core.js", &host));
         assert!(req("GET", "/ui/styles.css", &host));
+        // What WebView2 actually sends when navigating to the app: Sec-Fetch-Site: none and
+        // Sec-Fetch-Mode: navigate. A 401 here is remembered as the document (v0.6.1 bug).
+        let nav = [
+            ("host", "127.0.0.1:3444"),
+            ("sec-fetch-site", "none"),
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-dest", "document"),
+        ];
+        assert!(req("GET", "/", &nav));
         // The webview requests the page's assets without a token and without an Origin header: they
         // must always be served, or the UI renders unstyled (no CSS). This was the v0.6.0 bug.
         assert!(req("GET", "/styles.css", &host));
