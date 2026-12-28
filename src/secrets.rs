@@ -1,11 +1,24 @@
 //! Local API key vault (`~/.sweat/harness/secrets.json`).
 //!
 //! `sweat.yaml` only ever stores the *name* of a key (`api_key_env`). Values live here, outside the
-//! project tree, with the process environment as fallback. The file is plain JSON protected by the
-//! user profile's file permissions (0600 on Unix), not encrypted.
+//! project tree, with the process environment as fallback.
+//!
+//! Protection is optional and chosen by the user:
+//! - no password: the file is plain JSON (version 1), protected only by the user profile's file
+//!   permissions;
+//! - with a password: the values are sealed with AES-256-GCM under a key derived with
+//!   PBKDF2-HMAC-SHA256 (600k iterations, random 16-byte salt). `env` names stay readable so the UI can list
+//!   entries while locked; values only decrypt once `unlock` succeeds in this process.
+//!
+//! The salt and the iteration count are stored in the file, so the format can be upgraded later
+//! without losing data. Losing the password means losing the keys: there is no recovery.
 
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -16,20 +29,23 @@ use crate::proc::atomic_write;
 use crate::store::now_epoch_ms;
 
 static VAULT_LOCK: Mutex<()> = Mutex::new(());
+static UNLOCKED: Mutex<Option<Unlocked>> = Mutex::new(None);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredSecret {
-    value: String,
-    #[serde(default)]
-    updated_at_ms: u64,
-}
+const PLAIN_VERSION: u32 = 1;
+const ENCRYPTED_VERSION: u32 = 2;
+const KDF: &str = "pbkdf2-hmac-sha256";
+const DEFAULT_ITERATIONS: u32 = 600_000;
+const MIN_PASSWORD_LEN: usize = 4;
+const SALT_LEN: usize = 16;
+const NONCE_LEN: usize = 12;
+/// Bounds a hand-edited file: PBKDF2 cost is linear in the iteration count.
+const MIN_ITERATIONS: u32 = 10_000;
+const MAX_ITERATIONS: u32 = 10_000_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct VaultFile {
-    #[serde(default)]
-    version: u32,
-    #[serde(default)]
-    secrets: BTreeMap<String, StoredSecret>,
+/// The key material of an unlocked vault, kept only in memory for this process.
+struct Unlocked {
+    path: PathBuf,
+    key: [u8; 32],
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -42,31 +58,448 @@ pub struct SecretInfo {
     pub used_by: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OuterSecret {
+    /// Vault name, readable without the password so the list still works when locked.
+    #[serde(default)]
+    env: String,
+    /// Sealed value ("nonce.value", base64url) when the vault has a password, else the key itself.
+    #[serde(default, alias = "value")]
+    value: String,
+    #[serde(default)]
+    updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KdfParams {
+    #[serde(default = "default_kdf")]
+    algorithm: String,
+    #[serde(default = "default_iterations")]
+    iterations: u32,
+    #[serde(default)]
+    salt: String,
+}
+
+fn default_kdf() -> String { KDF.into() }
+fn default_iterations() -> u32 { DEFAULT_ITERATIONS }
+
+/// On-disk shape. `secrets` is plain values for version 1 and sealed values for version 2.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct VaultFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    encrypted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kdf: Option<KdfParams>,
+    #[serde(default)]
+    secrets: BTreeMap<String, OuterSecret>,
+}
+
 pub fn vault_path() -> PathBuf {
     harness_data_dir().join("secrets.json")
 }
 
-fn read_vault() -> Result<VaultFile, String> {
-    let path = vault_path();
-    match std::fs::read_to_string(&path) {
-        Ok(raw) => serde_json::from_str(&raw)
-            .map_err(|e| format!("corrupt vault {}: {}", path.display(), e)),
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+fn forget_if_elsewhere(path: &std::path::Path) {
+    let mut unlocked = UNLOCKED.lock().unwrap_or_else(|p| p.into_inner());
+    if unlocked.as_ref().is_some_and(|u| !same_file(&u.path, path)) {
+        *unlocked = None;
+    }
+}
+
+fn read_vault_from(path: &std::path::Path) -> Result<VaultFile, String> {
+    forget_if_elsewhere(path);
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let mut vault: VaultFile = serde_json::from_str(&raw)
+                .map_err(|e| format!("corrupt vault {}: {}", path.display(), e))?;
+            for (name, entry) in vault.secrets.iter_mut() {
+                if entry.env.is_empty() {
+                    entry.env = name.clone();
+                }
+            }
+            Ok(vault)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(VaultFile::default()),
         Err(e) => Err(format!("cannot read vault {}: {}", path.display(), e)),
     }
 }
 
-fn write_vault(vault: &VaultFile) -> Result<(), String> {
-    let path = vault_path();
+fn read_vault() -> Result<VaultFile, String> {
+    read_vault_from(&vault_path())
+}
+
+fn write_vault_to(path: &std::path::Path, vault: &VaultFile) -> Result<(), String> {
     let body = serde_json::to_string_pretty(vault).map_err(|e| e.to_string())?;
-    atomic_write(&path, body.as_bytes())?;
+    atomic_write(path, body.as_bytes())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("cannot restrict vault permissions: {}", e))?;
     }
     Ok(())
+}
+
+fn write_vault(vault: &VaultFile) -> Result<(), String> {
+    write_vault_to(&vault_path(), vault)
+}
+
+/// Iteration count used when sealing a vault (lowered in tests, always the default otherwise).
+fn test_iterations() -> u32 {
+    #[cfg(test)]
+    {
+        match TEST_ITERATIONS.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => DEFAULT_ITERATIONS,
+            n => n,
+        }
+    }
+    #[cfg(not(test))]
+    {
+        DEFAULT_ITERATIONS
+    }
+}
+
+fn seal_enabled(vault: &VaultFile) -> bool {
+    vault.encrypted == Some(true) || vault.kdf.is_some()
+}
+
+fn b64() -> base64::engine::GeneralPurpose {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    let mut out = [0u8; N];
+    getrandom::fill(&mut out).map_err(|e| format!("no secure randomness available: {}", e))?;
+    Ok(out)
+}
+
+/// SHA-256 (FIPS 180-4), backed by the same rustcrypto stack as TLS.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize().into()
+}
+
+/// HMAC-SHA256 precomputed with one password, so PBKDF2's inner loop does not hash the key again.
+struct HmacKey {
+    inner: [u8; 64],
+    outer: [u8; 64],
+}
+
+impl HmacKey {
+    fn new(password: &[u8]) -> Self {
+        let mut block = [0u8; 64];
+        if password.len() > 64 {
+            block[..32].copy_from_slice(&sha256(password));
+        } else {
+            block[..password.len()].copy_from_slice(password);
+        }
+        let mut inner = [0u8; 64];
+        let mut outer = [0u8; 64];
+        for i in 0..64 {
+            inner[i] = block[i] ^ 0x36;
+            outer[i] = block[i] ^ 0x5c;
+        }
+        Self { inner, outer }
+    }
+
+    fn mac(&self, data: &[u8]) -> [u8; 32] {
+        let mut first = Sha256::new();
+        first.update(self.inner);
+        first.update(data);
+        let inner_hash = first.finalize();
+        let mut second = Sha256::new();
+        second.update(self.outer);
+        second.update(inner_hash);
+        second.finalize().into()
+    }
+}
+
+/// PBKDF2-HMAC-SHA256 (RFC 8018), single block (dkLen = 32).
+fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> Result<[u8; 32], String> {
+    if iterations == 0 {
+        return Err("invalid KDF cost".into());
+    }
+    let key = HmacKey::new(password);
+    let mut first = Vec::with_capacity(salt.len() + 4);
+    first.extend_from_slice(salt);
+    first.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = key.mac(&first);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = key.mac(&u);
+        for (byte, add) in out.iter_mut().zip(u.iter()) {
+            *byte ^= *add;
+        }
+    }
+    Ok(out)
+}
+
+/// Test hook: lets the suite run the KDF at the cheapest allowed cost so the tests stay fast.
+#[cfg(test)]
+static TEST_ITERATIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn derive_key(password: &str, kdf: &KdfParams) -> Result<[u8; 32], String> {
+    if kdf.algorithm != KDF {
+        return Err(format!("vault uses an unknown key derivation: {}", kdf.algorithm));
+    }
+    if kdf.iterations < MIN_ITERATIONS || kdf.iterations > MAX_ITERATIONS {
+        return Err(format!("vault has an invalid KDF cost: {}", kdf.iterations));
+    }
+    #[cfg(test)]
+    let iterations = match TEST_ITERATIONS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => kdf.iterations,
+        n => n,
+    };
+    #[cfg(not(test))]
+    let iterations = kdf.iterations;
+    let salt = b64().decode(kdf.salt.as_bytes()).map_err(|_| "vault salt is corrupted".to_string())?;
+    if salt.len() != SALT_LEN {
+        return Err("vault salt is corrupted".into());
+    }
+    pbkdf2_sha256(password.as_bytes(), &salt, iterations)
+}
+
+fn aad(name: &str, kdf: &KdfParams) -> Vec<u8> {
+    let mut out = b"SWEAT_VAULT\0".to_vec();
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    out.extend_from_slice(kdf.algorithm.as_bytes());
+    out.push(0);
+    out.extend_from_slice(&kdf.iterations.to_be_bytes());
+    out.extend_from_slice(&kdf.salt.as_bytes());
+    out
+}
+
+fn seal_value(key: &[u8; 32], kdf: &KdfParams, name: &str, plain: &str) -> Result<String, String> {
+    let cipher = Aes256Gcm::new(key.into());
+    let nonce = random_bytes::<NONCE_LEN>()?;
+    let ciphertext = cipher
+        .encrypt(&Nonce::from(nonce), Payload { msg: plain.as_bytes(), aad: &aad(name, kdf) })
+        .map_err(|_| "failed to encrypt vault entry".to_string())?;
+    let mut raw = nonce.to_vec();
+    raw.extend_from_slice(&ciphertext);
+    Ok(b64().encode(raw))
+}
+
+fn open_value(key: &[u8; 32], kdf: &KdfParams, name: &str, sealed: &str) -> Result<String, String> {
+    let raw = b64().decode(sealed.as_bytes()).map_err(|_| "sealed value is corrupted".to_string())?;
+    if raw.len() <= NONCE_LEN {
+        return Err("sealed value is corrupted".into());
+    }
+    let (nonce, ciphertext) = raw.split_at(NONCE_LEN);
+    let cipher = Aes256Gcm::new(key.into());
+    let nonce: [u8; NONCE_LEN] = nonce.try_into().map_err(|_| "sealed value is corrupted".to_string())?;
+    let plain = cipher
+        .decrypt(&Nonce::from(nonce), Payload { msg: ciphertext, aad: &aad(name, kdf) })
+        .map_err(|_| "the password is wrong or the vault was modified".to_string())?;
+    String::from_utf8(plain).map_err(|_| "the password is wrong or the vault was modified".to_string())
+}
+
+/// Checks the password against the stored verifier (or, for files without one, against every
+/// entry) and keeps the derived key in memory until the vault is locked or replaced. A tampered
+/// value fails the AEAD check here, so an unlocked vault is known to be intact.
+fn try_unlock(path: &std::path::Path, vault: &VaultFile, password: &str) -> Result<(), String> {
+    let kdf = vault.kdf.as_ref().ok_or("this vault is not encrypted")?;
+    let key = derive_key(password, kdf)?;
+    let wrong = || "wrong password".to_string();
+    let entries: Vec<&OuterSecret> = vault
+        .secrets
+        .iter()
+        .filter(|(name, entry)| name.as_str() != "__verify__" && entry.env != "__verify__")
+        .map(|(_, entry)| entry)
+        .collect();
+    let verifier = vault.secrets.values().find(|entry| entry.env == "__verify__");
+    if let Some(v) = verifier {
+        open_value(&key, kdf, &v.env, &v.value).map_err(|_| wrong())?;
+    } else if entries.is_empty() {
+        return Err("wrong password".into());
+    }
+    for entry in &entries {
+        open_value(&key, kdf, &entry.env, &entry.value)
+            .map_err(|_| "wrong password, or the vault was modified".to_string())?;
+    }
+    let mut unlocked = UNLOCKED.lock().unwrap_or_else(|p| p.into_inner());
+    *unlocked = Some(Unlocked { path: path.to_path_buf(), key });
+    Ok(())
+}
+
+/// True when the vault file has a password and it has not been entered in this process.
+pub fn is_locked() -> bool {
+    let Ok(vault) = read_vault() else { return false };
+    if !seal_enabled(&vault) {
+        return false;
+    }
+    let unlocked = UNLOCKED.lock().unwrap_or_else(|p| p.into_inner());
+    !unlocked.as_ref().is_some_and(|u| same_file(&u.path, &vault_path()))
+}
+
+pub fn unlock(password: &str) -> Result<(), String> {
+    let path = vault_path();
+    let vault = read_vault_from(&path)?;
+    if vault.secrets.is_empty() && !seal_enabled(&vault) {
+        return Err("the vault has no password yet: set one first".into());
+    }
+    try_unlock(&path, &vault, password)
+}
+
+pub fn lock() {
+    // Best effort: overwrite the key material before dropping it.
+    let mut unlocked = UNLOCKED.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(mut u) = unlocked.take() {
+        for b in u.key.iter_mut() {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+    }
+}
+
+/// Decrypts every stored value, or `None` when the vault is encrypted but not unlocked.
+fn open_plain(vault: &VaultFile) -> Result<Option<BTreeMap<String, String>>, String> {
+    if !seal_enabled(vault) {
+        return Ok(Some(
+            vault.secrets.iter().map(|(name, s)| (name.clone(), s.value.clone())).collect(),
+        ));
+    }
+    let kdf = vault.kdf.as_ref().ok_or("the vault has no key derivation parameters")?;
+    let unlocked = UNLOCKED.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(u) = unlocked.as_ref().filter(|u| same_file(&u.path, &vault_path())) else {
+        return Ok(None);
+    };
+    let mut out = BTreeMap::new();
+    for (name, entry) in &vault.secrets {
+        if entry.env == "__verify__" {
+            continue;
+        }
+        out.insert(name.clone(), open_value(&u.key, kdf, &entry.env, &entry.value)?);
+    }
+    Ok(Some(out))
+}
+
+/// Validation for a new vault password. Returns an error message for the UI, or nothing.
+pub fn check_password(password: &str) -> Result<(), String> {
+    if password.chars().count() < MIN_PASSWORD_LEN {
+        return Err(format!("a senha precisa ter pelo menos {} caracteres", MIN_PASSWORD_LEN));
+    }
+    if password.chars().any(char::is_control) {
+        return Err("a senha não pode ter caracteres de controle".into());
+    }
+    Ok(())
+}
+
+/// Turns on (or changes) the vault password, re-encrypting every entry. With a vault already
+/// protected, `current` must be the password in use. The file is replaced atomically only after
+/// the new ciphertext has been built and verified.
+pub fn protect(current: Option<&str>, new_password: &str) -> Result<(), String> {
+    check_password(new_password)?;
+    let _guard = VAULT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let path = vault_path();
+    let vault = read_vault_from(&path)?;
+    if seal_enabled(&vault) {
+        let current = current.filter(|c| !c.is_empty()).ok_or("informe a senha atual do cofre")?;
+        try_unlock(&path, &vault, current)?;
+    }
+    let plain = open_plain(&vault)?.ok_or("unlock the vault first")?;
+    let _ = &plain;
+    let salt = random_bytes::<SALT_LEN>()?;
+    let kdf = KdfParams {
+        algorithm: KDF.into(),
+        iterations: test_iterations(),
+        salt: b64().encode(salt),
+    };
+    let key = derive_key(new_password, &kdf)?;
+    let mut secrets = BTreeMap::new();
+    for (name, value) in &plain {
+        secrets.insert(
+            name.clone(),
+            OuterSecret {
+                env: name.clone(),
+                value: seal_value(&key, &kdf, name, value)?,
+                updated_at_ms: vault.secrets.get(name).map(|s| s.updated_at_ms).unwrap_or(0),
+            },
+        );
+    }
+    // A known non-secret value: lets unlock tell a wrong password apart from a vault with no entries.
+    secrets.insert(
+        "__verify__".into(),
+        OuterSecret {
+            env: "__verify__".into(),
+            value: seal_value(&key, &kdf, "__verify__", "sweat-vault")?,
+            updated_at_ms: now_epoch_ms(),
+        },
+    );
+    let sealed = VaultFile {
+        version: ENCRYPTED_VERSION,
+        encrypted: Some(true),
+        kdf: Some(kdf),
+        secrets,
+    };
+    // Decrypt once more before touching the file, so a bug here cannot seal keys unrecoverably.
+    {
+        let check = sealed
+            .kdf
+            .as_ref()
+            .and_then(|k| open_value(&key, k, "__verify__", &sealed.secrets["__verify__"].value).ok());
+        if check.as_deref() != Some("sweat-vault") {
+            return Err("failed to verify the encrypted vault; the file was not changed".into());
+        }
+    }
+    write_vault_to(&path, &sealed)?;
+    let mut unlocked = UNLOCKED.lock().unwrap_or_else(|p| p.into_inner());
+    *unlocked = Some(Unlocked { path, key });
+    Ok(())
+}
+
+/// Removes the password and writes the values back as plain JSON (version 1).
+pub fn unprotect(password: &str) -> Result<(), String> {
+    let _guard = VAULT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let path = vault_path();
+    let vault = read_vault_from(&path)?;
+    if !seal_enabled(&vault) {
+        lock();
+        return Ok(());
+    }
+    try_unlock(&path, &vault, password)?;
+    let plain = open_plain(&vault)?.ok_or("unlock the vault first")?;
+    let plain_vault = VaultFile {
+        version: PLAIN_VERSION,
+        encrypted: None,
+        kdf: None,
+        secrets: plain
+            .into_iter()
+            .map(|(name, value)| {
+                let updated_at_ms = vault.secrets.get(&name).map(|s| s.updated_at_ms).unwrap_or(0);
+                (name.clone(), OuterSecret { env: name, value, updated_at_ms })
+            })
+            .collect(),
+    };
+    write_vault_to(&path, &plain_vault)?;
+    lock();
+    Ok(())
+}
+
+/// Encrypted? `false` for a missing vault, a plain one, or a file that cannot be read.
+pub fn is_protected() -> bool {
+    read_vault().map(|v| seal_enabled(&v)).unwrap_or(false)
+}
+
+/// One-line description of the vault's protection for the UI and the CLI.
+pub fn state_summary() -> Value {
+    let protected = is_protected();
+    let locked = protected && is_locked();
+    json!({
+        "protected": protected,
+        "locked": locked,
+        "unlocked": protected && !locked,
+        "path": vault_path().to_string_lossy(),
+    })
 }
 
 /// Environment-variable style identifier (`OPENAI_API_KEY`).
@@ -107,7 +540,7 @@ pub fn mask(value: &str) -> String {
 
 pub fn set(name: &str, value: &str) -> Result<(), String> {
     let name = name.trim();
-    if !is_valid_name(name) {
+    if !is_valid_name(name) || name == "__verify__" {
         return Err("nome inválido: use letras, números e _ (ex.: OPENAI_API_KEY)".into());
     }
     let value = value.trim();
@@ -119,14 +552,22 @@ pub fn set(name: &str, value: &str) -> Result<(), String> {
     }
     let _guard = VAULT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut vault = read_vault()?;
-    vault.version = 1;
-    vault.secrets.insert(
-        name.to_string(),
-        StoredSecret {
-            value: value.to_string(),
-            updated_at_ms: now_epoch_ms(),
-        },
-    );
+    let updated_at_ms = now_epoch_ms();
+    if seal_enabled(&vault) {
+        let kdf = vault.kdf.as_ref().ok_or("the vault has no key derivation parameters")?;
+        let unlocked = UNLOCKED.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(u) = unlocked.as_ref().filter(|u| same_file(&u.path, &vault_path())) else {
+            return Err("o cofre está bloqueado: desbloqueie com a senha para adicionar chaves".into());
+        };
+        let value = seal_value(&u.key, kdf, name, value)?;
+        vault.secrets.insert(name.to_string(), OuterSecret { env: name.to_string(), value, updated_at_ms });
+        drop(unlocked);
+    } else {
+        vault.version = PLAIN_VERSION;
+        vault
+            .secrets
+            .insert(name.to_string(), OuterSecret { env: name.to_string(), value: value.to_string(), updated_at_ms });
+    }
     write_vault(&vault)
 }
 
@@ -148,8 +589,10 @@ pub fn resolve(name: &str) -> Option<String> {
         return None;
     }
     if let Ok(vault) = read_vault() {
-        if let Some(s) = vault.secrets.get(name) {
-            return Some(s.value.clone());
+        if let Ok(Some(plain)) = open_plain(&vault) {
+            if let Some(value) = plain.get(name) {
+                return Some(value.clone());
+            }
         }
     }
     if is_valid_name(name) {
@@ -167,12 +610,19 @@ pub fn require(name: &str) -> Result<String, String> {
     if name.trim().is_empty() {
         return Err("nenhuma chave vinculada: escolha uma chave do Cofre para este provedor".into());
     }
-    resolve(name).ok_or_else(|| {
-        format!(
-            "chave {} não encontrada: salve-a em Configurações > Chaves",
+    if let Some(v) = resolve(name) {
+        return Ok(v);
+    }
+    if is_locked() {
+        return Err(format!(
+            "o Cofre está bloqueado: desbloqueie com a senha para usar a chave {}",
             name
-        )
-    })
+        ));
+    }
+    Err(format!(
+        "chave {} não encontrada: salve-a em Configurações > Chaves",
+        name
+    ))
 }
 
 /// Expands `{secret:NAME}` inside worker `env` values.
@@ -220,38 +670,67 @@ fn references(manifest: &HarnessManifest) -> BTreeMap<String, Vec<String>> {
     map
 }
 
+fn listing_entry(
+    name: String,
+    plain_value: Option<String>,
+    env_value: Option<String>,
+    updated_at_ms: u64,
+    used_by: Vec<String>,
+) -> SecretInfo {
+    match (plain_value, env_value) {
+        (Some(v), _) => SecretInfo {
+            masked: mask(&v),
+            source: "vault".into(),
+            updated_at_ms,
+            used_by,
+            name,
+        },
+        (None, Some(v)) => SecretInfo {
+            masked: mask(&v),
+            source: "env".into(),
+            updated_at_ms: 0,
+            used_by,
+            name,
+        },
+        (None, None) => SecretInfo {
+            masked: String::new(),
+            source: "missing".into(),
+            updated_at_ms: 0,
+            used_by,
+            name,
+        },
+    }
+}
+
 /// Vault entries plus every key name referenced by the manifest, so missing ones are visible.
+/// When the vault is encrypted and locked, entries of `source = "vault"` have an empty `masked`.
 pub fn list(manifest: &HarnessManifest) -> Result<Vec<SecretInfo>, String> {
     let vault = read_vault()?;
     let refs = references(manifest);
-    let mut names: Vec<String> = vault.secrets.keys().cloned().collect();
+    let opened = open_plain(&vault)?;
+    let mut names: Vec<String> = vault.secrets.keys().filter(|n| *n != "__verify__").cloned().collect();
+    for (name, entry) in &vault.secrets {
+        if name != "__verify__" && entry.env != *name && !entry.env.is_empty() {
+            names.push(entry.env.clone());
+        }
+    }
     names.extend(
         refs.keys()
             .filter(|n| !looks_like_raw_key(n) && !vault.secrets.contains_key(*n))
             .cloned(),
     );
     names.sort();
+    names.dedup();
     Ok(names
         .into_iter()
         .map(|name| {
             let used_by = refs.get(&name).cloned().unwrap_or_default();
             if let Some(s) = vault.secrets.get(&name) {
-                SecretInfo {
-                    masked: mask(&s.value),
-                    source: "vault".into(),
-                    updated_at_ms: s.updated_at_ms,
-                    used_by,
-                    name,
-                }
+                let plain = opened.as_ref().and_then(|p| p.get(&name).cloned());
+                listing_entry(name, plain, None, s.updated_at_ms, used_by)
             } else {
                 let env = std::env::var(&name).ok().filter(|v| !v.trim().is_empty());
-                SecretInfo {
-                    masked: env.as_deref().map(mask).unwrap_or_default(),
-                    source: if env.is_some() { "env" } else { "missing" }.into(),
-                    updated_at_ms: 0,
-                    used_by,
-                    name,
-                }
+                listing_entry(name, None, env, 0, used_by)
             }
         })
         .collect())
@@ -416,5 +895,149 @@ mod tests {
         assert!(remove("SWEAT_TEST_KEY").unwrap());
         assert!(resolve("SWEAT_TEST_KEY").is_none());
         assert!(expand_refs("{secret:SWEAT_TEST_KEY}").is_err());
+    }
+
+    fn vault_with_password() -> std::sync::MutexGuard<'static, ()> {
+        let guard = crate::config::test_home();
+        lock();
+        TEST_ITERATIONS.store(MIN_ITERATIONS, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_file(vault_path());
+        guard
+    }
+
+    #[test]
+    fn pbkdf2_hmac_sha256_matches_reference_vectors() {
+        let hex_of = |pw: &[u8], salt: &[u8], rounds: u32| hex::encode(pbkdf2_sha256(pw, salt, rounds).unwrap());
+        assert!(hex_of(b"password", b"salt", 1).starts_with("120fb6cffcf8b32c43e7225256c4f837a86548c9"));
+        assert!(hex_of(b"password", b"salt", 2).starts_with("ae4d0c95af6b46d32d0adff928f06dd02a303f8e"));
+        assert!(hex_of(b"password", b"salt", 4096).starts_with("c5e478d59288c841aa530db6845c4c8d962893a0"));
+    }
+
+    #[test]
+    #[ignore = "informational benchmark"]
+    fn pbkdf2_bench_for_ci() {
+        // Informational: prints how long one real derivation takes here.
+        let start = std::time::Instant::now();
+        let _ = pbkdf2_sha256(b"password", b"salt", DEFAULT_ITERATIONS).unwrap();
+        eprintln!("PBKDF2 {} iterations took {:?}", DEFAULT_ITERATIONS, start.elapsed());
+    }
+
+    #[test]
+    fn vault_encryption_tests() {
+        let _home = vault_with_password();
+        set("OPENAI_API_KEY", "sk-plain-1234567890").unwrap();
+        set("ANTHROPIC_API_KEY", "sk-ant-0987654321").unwrap();
+        let path = vault_path();
+        let plain_before = std::fs::read_to_string(&path).unwrap();
+        assert!(plain_before.contains("sk-plain-1234567890"));
+        assert!(!is_protected());
+
+        protect(None, "correct horse battery").unwrap();
+        assert!(is_protected());
+        let sealed = std::fs::read_to_string(&path).unwrap();
+        assert!(!sealed.contains("sk-plain-1234567890"), "key leaked into sealed vault");
+        assert!(!sealed.contains("sk-ant-0987654321"), "key leaked into sealed vault");
+        // The name is still readable while locked, the value is not.
+        assert!(sealed.contains("OPENAI_API_KEY"));
+        assert!(sealed.contains("\"version\": 2"));
+        assert!(!is_locked(), "the vault stays unlocked in the process that set the password");
+
+        // A fresh process cannot read values until it unlocks.
+        lock();
+        assert!(is_locked());
+        assert_eq!(resolve("OPENAI_API_KEY"), None);
+        assert!(require("OPENAI_API_KEY").unwrap_err().contains("bloqueado"));
+        let listed = list(&HarnessManifest::default()).unwrap();
+        assert_eq!(listed.len(), 2, "both vault entries stay listed while locked");
+        for name in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"] {
+            let entry = listed.iter().find(|s| s.name == name).unwrap();
+            assert!(entry.masked.is_empty(), "masked value must not leak while locked");
+        }
+
+        // Wrong password fails; the original file is untouched.
+        assert!(unlock("wrong password").unwrap_err().contains("wrong password"));
+        assert!(is_locked());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), sealed);
+        unlock("correct horse battery").unwrap();
+        assert!(!is_locked());
+        assert_eq!(resolve("OPENAI_API_KEY").as_deref(), Some("sk-plain-1234567890"));
+        assert_eq!(resolve("ANTHROPIC_API_KEY").as_deref(), Some("sk-ant-0987654321"));
+
+        // Setting a new key while unlocked re-seals it.
+        set("THIRD_KEY", "sk-third-abcdefghij").unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(!after.contains("sk-third-abcdefghij"));
+
+        // Changing the password needs the current one.
+        lock();
+        assert!(protect(None, "another password").is_err());
+        assert!(protect(Some("nope"), "another password").is_err());
+        protect(Some("correct horse battery"), "another password").unwrap();
+        lock();
+        assert!(unlock("correct horse battery").is_err());
+        unlock("another password").unwrap();
+        assert_eq!(resolve("THIRD_KEY").as_deref(), Some("sk-third-abcdefghij"));
+
+        // Removing the password goes back to plain JSON.
+        unprotect("another password").unwrap();
+        assert!(!is_protected());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("sk-plain-1234567890"));
+        assert_eq!(resolve("ANTHROPIC_API_KEY").as_deref(), Some("sk-ant-0987654321"));
+    }
+
+    #[test]
+    fn short_and_locked_writes_are_refused() {
+        let _home = vault_with_password();
+        set("T1", "sk-first-1234567890").unwrap();
+        assert!(protect(None, "abc").is_err());
+        assert!(!is_protected());
+        protect(None, "long enough password").unwrap();
+        lock();
+        assert!(set("T2", "sk-second-1234567890").unwrap_err().contains("bloqueado"));
+        assert!(resolve("T2").is_none());
+    }
+
+    /// End-to-end behaviour at a REAL cost: written by hand with the default iteration count.
+    #[test]
+    fn real_cost_vault_round_trip_and_tamper_detection() {
+        let _home = crate::config::test_home();
+        lock();
+        TEST_ITERATIONS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_file(vault_path());
+        set("REAL_KEY", "sk-real-1234567890").unwrap();
+        let started = std::time::Instant::now();
+        protect(None, "a real password").unwrap();
+        let took = started.elapsed();
+        let raw = std::fs::read_to_string(vault_path()).unwrap();
+        assert!(raw.contains("600000"), "default cost must be in the file");
+        assert!(!raw.contains("sk-real-1234567890"));
+        assert!(took.as_secs() < 60, "sealing took {:?}", took);
+        lock();
+        assert!(unlock("a real password").is_ok());
+        assert_eq!(resolve("REAL_KEY").as_deref(), Some("sk-real-1234567890"));
+
+        // Touch the ciphertext of a real entry: the AEAD tag must reject it.
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let name = parsed["secrets"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.as_str() != "__verify__")
+            .map(|(k, _)| k.clone())
+            .unwrap();
+        let sealed_value = parsed["secrets"][&name]["value"].as_str().unwrap().to_string();
+        let mut chars: Vec<char> = sealed_value.chars().collect();
+        let mid = chars.len() / 2;
+        chars[mid] = if chars[mid] == 'A' { 'B' } else { 'A' };
+        let tampered = raw.replacen(&sealed_value, &chars.into_iter().collect::<String>(), 1);
+        assert_ne!(tampered, raw);
+        std::fs::write(vault_path(), tampered).unwrap();
+        lock();
+        assert!(unlock("a real password").is_err(), "tampered entry must not unlock");
+        // The untouched verifier still accepts the password, proving the tamper check was the failure.
+        let mut parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(vault_path()).unwrap()).unwrap();
+        parsed["secrets"].as_object_mut().unwrap().remove(&name);
+        std::fs::write(vault_path(), parsed.to_string()).unwrap();
+        assert!(unlock("a real password").is_ok());
     }
 }

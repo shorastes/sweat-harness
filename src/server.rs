@@ -59,6 +59,8 @@ pub struct ServerState {
     ui_dir: PathBuf,
     bind_url: String,
     loopback: bool,
+    /// Secret the UI must send as `Authorization: Bearer ...`. Without it the local API is open to any page.
+    api_token: String,
 }
 
 struct Reply {
@@ -135,6 +137,7 @@ pub async fn start_http_server(
         ui_dir: opts.ui_dir,
         bind_url,
         loopback: local.ip().is_loopback(),
+        api_token: new_id("st") + &new_id("tk"),
     };
 
     loop {
@@ -162,9 +165,10 @@ struct Request {
     query: HashMap<String, String>,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+    remote: Option<std::net::SocketAddr>,
 }
 
-async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Failure> {
+async fn read_request(stream: &mut TcpStream, remote: Option<std::net::SocketAddr>) -> Result<Option<Request>, Failure> {
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 16_384];
     let header_end = loop {
@@ -212,7 +216,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Failure
         Some((p, q)) => (p.to_string(), parse_query(q)),
         None => (target, HashMap::new()),
     };
-    Ok(Some(Request { method, path: percent_decode(&path), query, headers, body }))
+    Ok(Some(Request { method, path: percent_decode(&path), query, headers, body, remote }))
 }
 
 fn host_name(authority: &str) -> &str {
@@ -225,6 +229,45 @@ fn host_name(authority: &str) -> &str {
 fn is_loopback_name(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Requests a browser makes on behalf of a local web page always carry an Origin (or Referer).
+fn is_browser_request(req: &Request) -> bool {
+    req.headers.contains_key("origin") || req.headers.contains_key("referer")
+}
+
+fn token_matches(req: &Request, state: &ServerState) -> bool {
+    if state.api_token.is_empty() {
+        return true;
+    }
+    let header = req
+        .headers
+        .get("authorization")
+        .map(|v| v.strip_prefix("Bearer ").unwrap_or(v).trim().to_string())
+        .or_else(|| req.headers.get("x-sweat-token").cloned())
+        .or_else(|| req.query.get("token").cloned())
+        .unwrap_or_default();
+    header.len() == state.api_token.len()
+        && header.bytes().zip(state.api_token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+/// curl and scripts on this machine send no Origin and may skip the token. Browsers also send no
+/// Origin when they load a page, so a cross-site form or `<img>` can reach a plain GET with no
+/// token too; that is why GET without Origin is allowed here and the request's `Sec-Fetch-Site`
+/// is checked in `handle_connection` (a cross-site browser request is refused there).
+fn is_authorized(req: &Request, state: &ServerState) -> bool {
+    if token_matches(req, state) {
+        return true;
+    }
+    !is_browser_request(req) && req.remote.is_none_or(|r| r.ip().is_loopback())
+}
+
+/// True when a browser tells us the request came from another site. Absent header (old browser,
+/// curl) is not evidence of anything, so only an explicit cross-site value refuses.
+fn is_cross_site_fetch(req: &Request) -> bool {
+    req.headers
+        .get("sec-fetch-site")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "cross-site" | "same-site"))
 }
 
 /// The API can run commands, so web pages must not reach it: `Origin` blocks cross-site requests
@@ -246,7 +289,8 @@ fn is_allowed_caller(headers: &HashMap<String, String>, loopback: bool) -> bool 
 
 async fn handle_connection(mut stream: TcpStream, state: ServerState) -> Result<(), String> {
     let fail = |(status, msg): Failure| Reply::json(status, &json!({ "ok": false, "error": msg }));
-    let req = match tokio::time::timeout(Duration::from_secs(60), read_request(&mut stream)).await {
+    let peer = stream.peer_addr().ok();
+    let req = match tokio::time::timeout(Duration::from_secs(60), read_request(&mut stream, peer)).await {
         Ok(Ok(Some(r))) => r,
         Ok(Ok(None)) | Err(_) => return Ok(()),
         Ok(Err(e)) => return write_reply(&mut stream, fail(e), None).await,
@@ -256,6 +300,22 @@ async fn handle_connection(mut stream: TcpStream, state: ServerState) -> Result<
     }
     let origin = req.headers.get("origin").cloned();
     let origin = origin.as_deref();
+    // The token is only handed to the page over loopback; every other request must present it.
+    if req.method == "GET" && req.path == "/api/session" {
+        let remote = req.remote.is_none_or(|r| r.ip().is_loopback());
+        let reply = if remote && is_allowed_caller(&req.headers, state.loopback) {
+            Reply::json(200, &json!({ "ok": true, "token": state.api_token, "version": VERSION }))
+        } else {
+            Reply::json(403, &json!({ "ok": false, "error": "a sessão só é entregue a este computador" }))
+        };
+        return write_reply(&mut stream, reply, origin).await;
+    }
+    if is_cross_site_fetch(&req) {
+        return write_reply(&mut stream, fail((403, "origem não permitida".into())), origin).await;
+    }
+    if !is_authorized(&req, &state) {
+        return write_reply(&mut stream, fail((401, "sessão inválida: abra a interface pelo endereço mostrado pelo Sweat Harness".into())), origin).await;
+    }
     if req.method == "OPTIONS" {
         let reply = Reply { status: 204, content_type: JSON.into(), body: vec![] };
         return write_reply(&mut stream, reply, origin).await;
@@ -294,6 +354,7 @@ async fn write_reply(stream: &mut TcpStream, reply: Reply, origin: Option<&str>)
         200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
@@ -1049,7 +1110,8 @@ async fn status(state: &ServerState, manifest: &HarnessManifest, workdir: &Path)
         },
         "runs": state.manager.list(),
         "needs_setup": needs_setup(manifest),
-        "vault_path": secrets::vault_path().to_string_lossy()
+        "vault_path": secrets::vault_path().to_string_lossy(),
+        "vault": secrets::state_summary()
     })
 }
 
@@ -1483,16 +1545,35 @@ async fn config_api(state: &ServerState, req: &Request, body: &Value) -> Result<
         // ---- Vault ----
         ("GET", "/api/secrets") => json!({
             "ok": true, "secrets": secrets::list(&manifest).map_err(bad)?,
-            "raw_keys": secrets::raw_key_locations(&manifest), "path": secrets::vault_path().to_string_lossy()
+            "raw_keys": secrets::raw_key_locations(&manifest), "path": secrets::vault_path().to_string_lossy(),
+            "vault": secrets::state_summary()
         }),
         ("POST", "/api/secrets") => {
             secrets::set(&required(body, "name")?, text(body, "value")).map_err(bad)?;
             state.store.emit("config.changed", None, json!({}));
-            json!({ "ok": true, "secrets": secrets::list(&manifest).map_err(bad)? })
+            json!({ "ok": true, "secrets": secrets::list(&manifest).map_err(bad)?, "vault": secrets::state_summary() })
         }
         ("DELETE", "/api/secrets") => {
             let removed = secrets::remove(&q("name")).map_err(bad)?;
-            json!({ "ok": true, "removed": removed, "secrets": secrets::list(&manifest).map_err(bad)? })
+            json!({ "ok": true, "removed": removed, "secrets": secrets::list(&manifest).map_err(bad)?, "vault": secrets::state_summary() })
+        }
+        ("POST", "/api/secrets/unlock") => {
+            secrets::unlock(text(body, "password")).map_err(bad)?;
+            state.store.emit("config.changed", None, json!({}));
+            json!({ "ok": true, "secrets": secrets::list(&manifest).map_err(bad)?, "vault": secrets::state_summary() })
+        }
+        ("POST", "/api/secrets/lock") => {
+            secrets::lock();
+            json!({ "ok": true, "secrets": secrets::list(&manifest).map_err(bad)?, "vault": secrets::state_summary() })
+        }
+        ("POST", "/api/secrets/protect") => {
+            let current = body["current"].as_str().filter(|s| !s.is_empty());
+            secrets::protect(current, text(body, "password")).map_err(bad)?;
+            json!({ "ok": true, "secrets": secrets::list(&manifest).map_err(bad)?, "vault": secrets::state_summary() })
+        }
+        ("POST", "/api/secrets/unprotect") => {
+            secrets::unprotect(text(body, "password")).map_err(bad)?;
+            json!({ "ok": true, "secrets": secrets::list(&manifest).map_err(bad)?, "vault": secrets::state_summary() })
         }
         ("POST", "/api/secrets/test") => {
             let name = required(body, "name")?;
@@ -2164,6 +2245,7 @@ mod tests {
             ui_dir: dir.to_path_buf(),
             bind_url: "http://127.0.0.1:1".into(),
             loopback: true,
+            api_token: String::new(),
         }
     }
 
@@ -2175,11 +2257,136 @@ mod tests {
             query: parse_query(query),
             headers: HashMap::new(),
             body: vec![],
+            remote: None,
         };
         match route(st, &req, &body).await {
             Ok(r) => (r.status, serde_json::from_slice(&r.body).unwrap_or_default()),
             Err((s, m)) => (s, json!({ "error": m })),
         }
+    }
+
+    #[test]
+    fn vault_password_routes_and_token_gate() {
+        let _home = test_home();
+        secrets::lock();
+        let _ = fs::remove_file(secrets::vault_path());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(new_id("sweat_srv_vault"));
+            fs::create_dir_all(&dir).unwrap();
+            let st = state(&dir);
+            let (s, v) = call(&st, "POST", "/api/secrets", json!({ "name": "OPENAI_API_KEY", "value": "sk-route-1234567890" })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(v["vault"]["protected"], false);
+
+            // No password yet: short passwords are refused and nothing changes.
+            let (s, v) = call(&st, "POST", "/api/secrets/protect", json!({ "password": "abc" })).await;
+            assert_eq!(s, 400, "{}", v);
+            assert!(!secrets::is_protected());
+
+            let (s, v) = call(&st, "POST", "/api/secrets/protect", json!({ "password": "vault password" })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(v["vault"]["protected"], true);
+            assert_eq!(v["vault"]["locked"], false);
+            assert!(!fs::read_to_string(secrets::vault_path()).unwrap().contains("sk-route-1234567890"));
+
+            // Locking hides the values; unlocking with the wrong password is refused.
+            let (s, v) = call(&st, "POST", "/api/secrets/lock", json!({})).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(v["vault"]["locked"], true);
+            let (s, v) = call(&st, "POST", "/api/secrets/unlock", json!({ "password": "wrong" })).await;
+            assert_eq!(s, 400, "{}", v);
+            let (s, v) = call(&st, "POST", "/api/secrets/unlock", json!({ "password": "vault password" })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(v["vault"]["locked"], false);
+            assert_eq!(secrets::resolve("OPENAI_API_KEY").as_deref(), Some("sk-route-1234567890"));
+
+            let (s, v) = call(&st, "POST", "/api/secrets/unprotect", json!({ "password": "vault password" })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(v["vault"]["protected"], false);
+        });
+    }
+
+    #[test]
+    fn api_token_is_required_for_browser_and_remote_callers() {
+        let with = |headers: &[(&str, &str)], query: &[(&str, &str)], remote: Option<&str>| {
+            let req = Request {
+                method: "GET".into(),
+                path: "/api/status".into(),
+                query: query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                body: vec![],
+                remote: remote.and_then(|r| r.parse().ok()),
+            };
+            let st = ServerState {
+                store: HarnessStore::open(std::env::temp_dir().join("sweat_token_probe")).unwrap(),
+                manager: RunManager::default(),
+                manifest: Arc::new(RwLock::new(HarnessManifest::default())),
+                manifest_path: Arc::new(RwLock::new(PathBuf::from("sweat.yaml"))),
+                explicit_manifest: None,
+                workdir: Arc::new(RwLock::new(std::env::temp_dir())),
+                ui_dir: std::env::temp_dir(),
+                bind_url: "http://127.0.0.1:1".into(),
+                loopback: true,
+                api_token: "secret-token".into(),
+            };
+            is_authorized(&req, &st)
+        };
+        // curl / scripts on this machine: no Origin, loopback peer, no token needed.
+        assert!(with(&[], &[], Some("127.0.0.1:5555")));
+        assert!(with(&[("host", "127.0.0.1:3444")], &[], Some("127.0.0.1:5555")));
+        // The browser's own page load (GET, no Origin, no token) may fetch the UI files and nothing else.
+        assert!(with(&[("host", "127.0.0.1:3444")], &[], Some("127.0.0.1:5555")));
+        // A browser on this machine must present the token the page received from /api/session.
+        assert!(!with(&[("origin", "http://127.0.0.1:3444"), ("host", "127.0.0.1:3444")], &[], Some("127.0.0.1:5555")));
+        assert!(with(&[("origin", "http://127.0.0.1:3444"), ("authorization", "Bearer secret-token")], &[], Some("127.0.0.1:5555")));
+        assert!(!with(&[("origin", "http://127.0.0.1:3444"), ("authorization", "Bearer nope")], &[], Some("127.0.0.1:5555")));
+        // EventSource cannot set headers, so the query token is accepted for it.
+        assert!(with(&[("origin", "http://127.0.0.1:3444")], &[("token", "secret-token")], Some("127.0.0.1:5555")));
+        // Another device on the LAN always needs the token, even for a GET without Origin.
+        assert!(!with(&[("host", "pc:3444")], &[], Some("192.168.0.9:5555")));
+        assert!(with(&[("host", "pc:3444"), ("authorization", "Bearer secret-token")], &[], Some("192.168.0.9:5555")));
+        // A cross-site browser request is refused even though it carries no Origin-triggering auth header.
+        let cross = Request {
+            method: "GET".into(),
+            path: "/api/status".into(),
+            query: HashMap::new(),
+            headers: [("sec-fetch-site", "cross-site")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: vec![],
+            remote: Some("127.0.0.1:5555".parse().unwrap()),
+        };
+        assert!(is_cross_site_fetch(&cross));
+        let same = Request { headers: [("sec-fetch-site", "same-origin")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), ..cross };
+        assert!(!is_cross_site_fetch(&same));
+    }
+
+    #[test]
+    fn page_load_without_origin_is_allowed_but_api_without_token_is_not() {
+        let req = |method: &str, path: &str, headers: &[(&str, &str)]| {
+            let st = state(&std::env::temp_dir().join(new_id("sweat_tok_page")));
+            let mut st = st;
+            st.api_token = "secret-token".into();
+            let r = Request {
+                method: method.into(),
+                path: path.into(),
+                query: HashMap::new(),
+                headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                body: vec![],
+                remote: Some("127.0.0.1:5555".parse().unwrap()),
+            };
+            is_authorized(&r, &st)
+        };
+        let host = [("host", "127.0.0.1:3444")];
+        // What the browser sends when loading the app: GET, no Origin.
+        assert!(req("GET", "/", &host));
+        assert!(req("GET", "/ui/core.js", &host));
+        assert!(req("GET", "/ui/styles.css", &host));
+        // The page's own API calls carry Origin and must send the token from /api/session.
+        assert!(!req("GET", "/api/status", &[("host", "127.0.0.1:3444"), ("origin", "http://127.0.0.1:3444")]));
+        assert!(!req("GET", "/api/events", &[("host", "127.0.0.1:3444"), ("origin", "http://127.0.0.1:3444")]));
+        assert!(!req("POST", "/api/secrets", &[("host", "127.0.0.1:3444"), ("origin", "http://127.0.0.1:3444")]));
+        // A hostile page on another origin is already rejected by the Origin check before this.
+        assert!(!req("GET", "/api/status", &[("host", "127.0.0.1:3444"), ("origin", "http://evil.example")]));
     }
 
     #[test]

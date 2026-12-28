@@ -1016,8 +1016,8 @@ function autoResize() {
 
 // ---- LIVE EVENTS ----
 
-function connectEvents() {
-  const es = new EventSource("/api/events");
+async function connectEvents() {
+  const es = new EventSource("/api/events?token=" + encodeURIComponent(await sessionToken()));
   let first = true;
   es.addEventListener("connected", () => {
     $("sse-dot").classList.add("online");

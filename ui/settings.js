@@ -135,20 +135,48 @@ function imageMakerSelect() {
 
 const PANES = {
   async keys() {
-    const { secrets, path } = await api("/api/secrets");
-    return `${section("Cofre de Chaves", "Salvas só neste computador. O arquivo não é criptografado: quem acessa sua conta do sistema consegue lê-lo.")}
+    const { secrets, path, vault } = await api("/api/secrets");
+    const protectedVault = vault.protected;
+    const lockedVault = vault.locked;
+    const vaultNotice = !protectedVault
+      ? `<div class="banner warn"><div><strong>O arquivo de chaves não está criptografado</strong><div class="muted-xs">Quem acessa sua conta do sistema (ou uma cópia do backups) consegue ler as chaves. Ative uma senha de criptografia para protegê-lo.</div></div></div>`
+      : lockedVault
+      ? `<div class="banner warn"><div><strong>Cofre bloqueado</strong><div class="muted-xs">As chaves estão cifradas. Digite a senha para desbloquear nesta sessão; até lá, os provedores que usam o Cofre não conseguem autenticar.</div></div></div>`
+      : "";
+    const vaultControls = protectedVault
+      ? `<form class="modal-card" data-form="vault-unlock">
+          <div class="row-2">
+            ${field("Senha do Cofre", `<input name="password" type="password" class="mono" autocomplete="current-password" placeholder="${lockedVault ? "digite a senha" : "desbloquear de novo"}" />`)}
+          </div>
+          <div class="btn-row">
+            ${lockedVault ? `<button class="btn btn-primary sm" type="submit">Desbloquear</button>` : btn("vault-lock", "Bloquear agora")}
+            ${btn("vault-unprotect", "Remover senha", {}, "btn btn-danger sm")}
+            ${btn("vault-password", "Trocar senha", {}, "btn sm")}
+          </div>
+        </form>`
+      : `<form class="modal-card" data-form="vault-protect">
+          <div class="row-2">
+            ${field("Nova senha de criptografia", `<input name="password" type="password" class="mono" autocomplete="new-password" placeholder="mínimo 4 caracteres" />`, "As chaves passam a ser cifradas com AES-256-GCM e uma chave derivada da senha.")}
+            ${field("Confirmar senha", `<input name="confirm" type="password" class="mono" autocomplete="new-password" />`)}
+          </div>
+          <div class="muted-xs">Se você esquecer a senha, as chaves do Cofre não podem ser recuperadas.</div>
+          <div class="btn-row"><button class="btn btn-primary sm" type="submit">Criptografar o Cofre</button></div>
+        </form>`;
+    return `${section("Cofre de Chaves", protectedVault ? "Criptografado com senha (AES-256-GCM). O desbloqueio vale para esta sessão." : "Salvas só neste computador. Sem senha de criptografia, quem acessa sua conta do sistema consegue lê-las.")}
+      ${vaultNotice}
       ${rawKeyBanner()}
-      <form class="modal-card" data-form="secret">
+      ${vaultControls}
+      ${lockedVault ? "" : `<form class="modal-card" data-form="secret">
         <div class="row-2">
           ${field("Nome", `<input name="name" class="mono" list="key-names" placeholder="OPENAI_API_KEY" autocomplete="off" spellcheck="false" />`)}
           ${field("Chave", `<input name="value" type="password" class="mono" placeholder="cole aqui" autocomplete="new-password" />`)}
         </div>${keyDatalist(secrets)}
         <div class="btn-row"><button class="btn btn-primary sm" type="submit">Salvar</button></div>
-      </form>
+      </form>`}
       ${secrets.map((s) => {
         const test = testResults.get(`key:${s.name}`);
         return `<div class="item-row"><div class="item-main"><div><span class="mono strong">${esc(s.name)}</span> <span class="badge ${SOURCE[s.source][0]}">${SOURCE[s.source][1]}</span></div>
-          <div class="muted-xs mono">${esc([s.masked, s.used_by.join(", ")].filter(Boolean).join(" · "))}</div>
+          <div class="muted-xs mono">${esc([s.masked || (lockedVault && s.source !== "missing" ? "cifrada — bloqueada" : ""), s.used_by.join(", ")].filter(Boolean).join(" · "))}</div>
           ${test ? `<div class="muted-xs ${test.valid ? "good" : "bad"}">${esc(test.message)}</div>` : ""}</div>
           <div class="item-actions">${s.source === "missing" ? "" : btn("test-key", "Testar", { name: s.name })}
           ${btn("copy-name", "Copiar nome", { name: s.name })}
@@ -478,6 +506,28 @@ const FORMS = {
     const f = readForm(form);
     await commit("/api/secrets", f, `Chave ${f.name} salva`);
   },
+  "vault-protect": async (form) => {
+    const password = form.elements.password.value;
+    const confirm = form.elements.confirm.value;
+    if (password !== confirm) throw new Error("As senhas não coincidem");
+    await commit("/api/secrets/protect", { password }, "Cofre criptografado");
+  },
+  "vault-unlock": async (form) => {
+    const password = form.elements.password.value;
+    await commit("/api/secrets/unlock", { password }, "Cofre desbloqueado");
+  },
+  "vault-change": async (form) => {
+    const current = form.elements.current.value;
+    const password = form.elements.password.value;
+    if (password !== form.elements.confirm.value) throw new Error("As senhas não coincidem");
+    await commit("/api/secrets/protect", { current, password }, "Senha do Cofre alterada");
+    closeModal();
+  },
+  "vault-unprotect-form": async (form) => {
+    const password = form.elements.password.value;
+    closeModal();
+    await commit("/api/secrets/unprotect", { password }, "Senha removida: o Cofre voltou a ser texto puro");
+  },
   permissions: async (form) => {
     const rules = [...form.querySelectorAll(".rule-row")].map((row) =>
       Object.fromEntries([...row.querySelectorAll("[data-k]")].map((el) => [el.dataset.k, el.value.trim()]))
@@ -542,6 +592,9 @@ Object.assign(actions, {
   },
   "copy-name": (el) => copyText(el.dataset.name, "Nome copiado"),
   "delete-key": (el) => commit(`/api/secrets?name=${encodeURIComponent(el.dataset.name)}`, null, "Chave removida", "DELETE"),
+  "vault-lock": () => commit("/api/secrets/lock", {}, "Cofre bloqueado"),
+  "vault-password": () => modalPasswordChange(),
+  "vault-unprotect": () => modalVaultUnprotect(),
   rescan: () => {
     clis = null;
     return render();
@@ -843,6 +896,34 @@ Object.assign(actions, {
     if (!lines.includes(el.dataset.id)) area.value = [...lines, el.dataset.id].join("\n");
   },
 });
+
+// ---- Vault password modals ----
+
+function openVaultModal(title, formName, fields, submitLabel, danger = false) {
+  openModal(
+    title,
+    `<form class="modal-card" data-form="${formName}">
+      ${fields}
+      <div class="muted-xs">Se você esquecer a senha, as chaves do Cofre não podem ser recuperadas.</div>
+      <div class="btn-row"><button class="btn btn-ghost" type="button" data-act="close-modal">Cancelar</button><button class="btn ${danger ? "btn-danger" : "btn-primary"}" type="submit">${esc(submitLabel)}</button></div>
+    </form>`
+  );
+}
+
+function modalPasswordChange() {
+  openVaultModal("Trocar senha do Cofre", "vault-change", `
+    <div class="row-2">
+      ${field("Senha atual", `<input name="current" type="password" class="mono" autocomplete="current-password" />`)}
+      ${field("Nova senha", `<input name="password" type="password" class="mono" autocomplete="new-password" placeholder="mínimo 4 caracteres" />`)}
+    </div>
+    ${field("Confirmar nova senha", `<input name="confirm" type="password" class="mono" autocomplete="new-password" />`)}`, "Trocar senha");
+}
+
+function modalVaultUnprotect() {
+  openVaultModal("Remover senha do Cofre", "vault-unprotect-form",
+    field("Senha atual", `<input name="password" type="password" class="mono" autocomplete="current-password" />`),
+    "Remover senha e gravar em texto puro", true);
+}
 
 // ---- Swarm launcher ----
 

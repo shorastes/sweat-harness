@@ -186,7 +186,7 @@ fn print_help() {
             "  init                       Create a starter sweat.yaml in the workspace\n",
             "  status                     Show workers, routers, failover chain, swarm & snapshots\n",
             "  detect                     Find the agent CLIs installed on this machine\n",
-            "  secrets [list|set|remove|test] [NAME]  Local key vault (`set` reads the value from stdin)\n",
+            "  secrets [list|set|remove|test|lock|unlock|protect|unprotect] [NAME]  Local key vault (secrets are read from stdin)\n",
             "  probe [router_id]          Zero-cost Smart Probing (/v1/models, /api/tags)\n",
             "  run <prompt>               Execute a durable session turn with Auto-Failover & Snapshots\n",
             "  swarm <goal> [--merge]     Run Universal Swarm across isolated git worktrees\n",
@@ -744,16 +744,59 @@ async fn secrets_command(flags: &CliFlags, manifest: &config::HarnessManifest) -
         "list" => {
             let all = secrets::list(manifest)?;
             if flags.json_out {
-                return Ok(render(json!({ "ok": true, "secrets": all })));
+                return Ok(render(json!({ "ok": true, "secrets": all, "vault": secrets::state_summary() })));
             }
+            let state = secrets::state_summary();
+            let header = if state["protected"] == true {
+                if state["locked"] == true {
+                    "Vault: encrypted (locked — run `sweat-harness secrets unlock`)"
+                } else {
+                    "Vault: encrypted (unlocked for this process)"
+                }
+            } else {
+                "Vault: not encrypted (run `sweat-harness secrets protect`)"
+            };
             if all.is_empty() {
-                return Ok("The vault is empty.".into());
+                return Ok(format!("{}\nThe vault is empty.", header));
             }
-            Ok(all
-                .iter()
-                .map(|s| format!("  {:28} {:8} {:16} {}", s.name, s.source, s.masked, s.used_by.join(", ")))
-                .collect::<Vec<_>>()
-                .join("\n"))
+            let mut out = String::from(header);
+            out.push('\n');
+            for s in &all {
+                let masked = if s.masked.is_empty() { "(locked)" } else { s.masked.as_str() };
+                out.push_str(&format!("  {:28} {:8} {:16} {}\n", s.name, s.source, masked, s.used_by.join(", ")));
+            }
+            Ok(out.trim_end().to_string())
+        }
+        "lock" => {
+            secrets::lock();
+            Ok(if flags.json_out { render(json!({ "ok": true, "vault": secrets::state_summary() })) } else { "Vault locked.".into() })
+        }
+        "unlock" | "protect" | "unprotect" => {
+            // Passwords are read from stdin, never from the argument list or the shell history.
+            let mut password = String::new();
+            if std::io::stdin().is_terminal() {
+                eprintln!("Password: ");
+            }
+            std::io::stdin().read_line(&mut password).map_err(|e| e.to_string())?;
+            let password = password.trim_end_matches(['\r', '\n']);
+            match action {
+                "unlock" => secrets::unlock(password)?,
+                "protect" => {
+                    let current = if secrets::is_protected() {
+                        let mut current = String::new();
+                        if std::io::stdin().is_terminal() {
+                            eprintln!("Current password: ");
+                        }
+                        std::io::stdin().read_line(&mut current).map_err(|e| e.to_string())?;
+                        Some(current.trim_end_matches(['\r', '\n']).to_string())
+                    } else {
+                        None
+                    };
+                    secrets::protect(current.as_deref(), password)?
+                }
+                _ => secrets::unprotect(password)?,
+            }
+            Ok(if flags.json_out { render(json!({ "ok": true, "vault": secrets::state_summary() })) } else { format!("Vault: {}", action) })
         }
         "set" => {
             let name = name()?;

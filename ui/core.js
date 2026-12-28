@@ -60,10 +60,23 @@ export function toast(title, detail = "", ok = true) {
   setTimeout(() => el.remove(), ok ? 4200 : 8000);
 }
 
+let apiToken = null;
+
+/** The per-launch token the server hands to the local UI; other origins never receive it. */
+export async function sessionToken() {
+  if (apiToken === null) {
+    const resp = await fetch("/api/session");
+    const data = await resp.json().catch(() => ({}));
+    apiToken = data.token || "";
+  }
+  return apiToken;
+}
+
 export async function api(path, opts = {}) {
   const init = { method: opts.method || (opts.body === undefined ? "GET" : "POST") };
+  init.headers = { Authorization: "Bearer " + (await sessionToken()) };
   if (opts.body !== undefined) {
-    init.headers = { "Content-Type": "application/json" };
+    init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(opts.body);
   }
   let resp;
