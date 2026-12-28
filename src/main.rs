@@ -587,13 +587,15 @@ async fn main() -> ExitCode {
         }
         "image" => {
             let prompt = flags.positional[1..].join(" ");
-            let ctx = match cli_ctx(&store, &manager, &flags, "image") {
+            let mut ctx = match cli_ctx(&store, &manager, &flags, "image") {
                 Ok(c) => c,
                 Err(e) => {
                     emit_err(flags.json_out, &e);
                     return ExitCode::from(1);
                 }
             };
+            // The user typed this command: no approval prompt for their own image.
+            ctx.user_asked_image = true;
             let req = ImageGenerateRequest {
                 prompt,
                 aspect_ratio: flags.aspect.clone(),

@@ -1013,6 +1013,10 @@ pub async fn run_cli_worker(
     if ctx.delegated {
         cmd.env(crate::image_bridge::DELEGATED_ENV, "1");
     }
+    if let Some(px) = ctx.proxy_url.as_deref() {
+        // Lets MCP servers started by this CLI (sweat-image) reach the Studio to ask approvals.
+        cmd.env("SWEAT_HARNESS_URL", px.trim_end_matches('/'));
+    }
     if worker.use_local_proxy {
         match ctx.proxy_url.as_deref() {
             Some(px) => {

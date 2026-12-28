@@ -236,7 +236,15 @@ fn describe_call(tool: &str, args: &Value) -> String {
         "shell" => s("command").to_string(),
         "edit" => format!("- {}\n+ {}", s("old_string"), s("new_string")),
         "write" => s("content").to_string(),
-        "generate_image" => s("prompt").to_string(),
+        "generate_image" => {
+            let ratio = if s("aspect_ratio").is_empty() { "1:1" } else { s("aspect_ratio") };
+            let mut out = format!("Proporção: {}\n\n{}", ratio, s("prompt"));
+            let path = s("output_path");
+            if !path.is_empty() {
+                out.push_str(&format!("\n\nArquivo: {}", path));
+            }
+            out
+        }
         _ => args.to_string(),
     }
 }
@@ -560,6 +568,56 @@ fn walk_files(dir: &Path, root: &Path, visit: &mut impl FnMut(&str)) {
 mod tests {
     use super::*;
     use crate::config::{PermissionConfig, PermissionRuleConfig};
+
+    #[tokio::test]
+    async fn generate_image_tool_asks_permission_before_drawing() {
+        let dir = std::env::temp_dir().join(new_id("sweat_img_gate"));
+        fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::HarnessStore::open(dir.join("store")).unwrap();
+        let mut manifest = crate::config::HarnessManifest::default();
+        manifest.image_workers.workers.insert(
+            "gemini".into(),
+            crate::config::ImageWorkerConfig { provider: "gemini".into(), api_key_env: "sk-test-123".into(), ..Default::default() },
+        );
+        manifest.image_workers.default = Some("gemini".into());
+        let mut ctx = crate::run_ctx::RunCtx::detached(&store);
+        let (id, cancel) = ctx.manager.start("chat", None, Some("s1".into()), "p").unwrap();
+        ctx.run_id = id;
+        ctx.cancel = cancel;
+        ctx.session_id = Some("s1".into());
+        ctx.approver = crate::run_ctx::Approver::Ui;
+        let args = json!({ "prompt": "um gato", "aspect_ratio": "16:9" });
+
+        // 1. The agent calls generate_image: the call blocks on an approval card.
+        let call = {
+            let (ctx, manifest, dir) = (ctx.clone(), manifest.clone(), dir.clone());
+            tokio::spawn(async move {
+                dispatch_tool(&ctx, &manifest, &dir, "c1", "generate_image", &args, &[]).await
+            })
+        };
+        let mut approval_id = String::new();
+        let mut card = Value::Null;
+        for _ in 0..400 {
+            if let Some(a) = ctx.manager.list().first().and_then(|r| r["approvals"][0].as_object().cloned()) {
+                approval_id = a["approval_id"].as_str().unwrap().to_string();
+                card = Value::Object(a);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!approval_id.is_empty(), "generate_image did not ask for permission");
+        assert_eq!(card["action"], "generate_image");
+        assert_eq!(card["resource"], "gemini");
+        assert!(card["detail"].as_str().unwrap().contains("Proporção: 16:9"));
+        assert!(card["detail"].as_str().unwrap().contains("um gato"));
+
+        // 2. The user denies it: the tool fails as denied and no image is produced.
+        ctx.manager.decide(&approval_id, crate::run_ctx::Decision::Deny, None).unwrap();
+        let res = call.await.unwrap();
+        assert!(!res.ok && res.denied);
+        assert!(res.output.contains("denied"), "{}", res.output);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn relative_allow_rules_work_and_escapes_do_not() {

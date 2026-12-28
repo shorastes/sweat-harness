@@ -234,7 +234,10 @@ pub async fn run_session_turn(
     let mut extra_env = vec![("SWEAT_SESSION_ID".to_string(), session_id.clone())];
     if let Some(px) = &ctx.proxy_url {
         // Not OPENAI_BASE_URL: that would hijack the login of any CLI started from the shell tool.
-        extra_env.push(("SWEAT_PROXY_URL".into(), px.trim_end_matches('/').to_string()));
+        let base = px.trim_end_matches('/').to_string();
+        // MCP servers started by tools (sweat-image) reach the Studio through this to ask approvals.
+        extra_env.push(("SWEAT_HARNESS_URL".into(), base.clone()));
+        extra_env.push(("SWEAT_PROXY_URL".into(), base));
     }
 
     for step in 0..max_steps {

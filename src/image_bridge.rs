@@ -15,7 +15,7 @@ use crate::config::{expand_tilde, HarnessManifest, ImageWorkerConfig};
 use crate::permission::{Effect, Policy};
 use crate::proc::{atomic_write, tokio_command};
 use crate::providers::build_http_client;
-use crate::run_ctx::{Approver, RunCtx};
+use crate::run_ctx::{Approver, Decision, RunCtx};
 use crate::secrets;
 use crate::store::{new_id, now_epoch_ms, GeneratedImageRecord, HarnessStore, TelemetryEntry};
 
@@ -132,6 +132,42 @@ pub fn image_worker_id(manifest: &HarnessManifest, requested: Option<&str>) -> O
     pick_worker(manifest, requested).ok().map(|(id, _)| id.to_string())
 }
 
+/// What the approval card shows for an image request.
+fn image_approval_detail(req: &ImageGenerateRequest, worker_id: &str) -> String {
+    let ratio = if req.aspect_ratio.trim().is_empty() { "1:1" } else { req.aspect_ratio.trim() };
+    let mut out = format!("Provedor: {} · Proporção: {}\n\n{}", worker_id, ratio, req.prompt.trim());
+    if let Some(path) = req.output_path.as_deref().filter(|p| !p.trim().is_empty()) {
+        out.push_str(&format!("\n\nArquivo: {}", path.trim()));
+    }
+    out
+}
+
+/// Asks the user before an agent-generated image is produced (policy + allow once / always / deny).
+/// Never prompts when the user asked for the image themselves, when the policy already allows the
+/// provider, or when no one can answer (detached callers and tests keep the old behaviour).
+pub async fn approve_image_generation(
+    ctx: &RunCtx,
+    manifest: &HarnessManifest,
+    worker_id: &str,
+    req: &ImageGenerateRequest,
+) -> Result<(), String> {
+    let policy = Policy::from_config(&manifest.permissions, &ctx.store.load_approvals());
+    match policy.evaluate("generate_image", worker_id) {
+        Effect::Deny => return Err(format!("a política de permissões bloqueia gerar imagem com '{}'", worker_id)),
+        Effect::Allow => return Ok(()),
+        Effect::Ask => {}
+    }
+    if ctx.turbo || ctx.user_asked_image || matches!(ctx.approver, Approver::None) {
+        return Ok(());
+    }
+    let detail = image_approval_detail(req, worker_id);
+    match ctx.ask("generate_image", worker_id, &detail).await {
+        Decision::Deny if ctx.cancel.is_cancelled() => Err("geração cancelada".into()),
+        Decision::Deny => Err(format!("você negou gerar imagem com '{}'", worker_id)),
+        _ => Ok(()),
+    }
+}
+
 /// Routes `generate_image(prompt, aspect_ratio, output_path)` to the configured provider.
 pub async fn generate_image_from_manifest(
     ctx: &RunCtx,
@@ -145,6 +181,7 @@ pub async fn generate_image_from_manifest(
     }
     let ratio = parse_ratio(&req.aspect_ratio)?;
     let (worker_id, cfg) = pick_worker(manifest, req.worker.as_deref())?;
+    approve_image_generation(ctx, manifest, worker_id, req).await?;
     let explicit = req.output_path.as_deref().filter(|s| !s.trim().is_empty());
     let mut target = output_path(workdir, cfg, explicit)?;
     let started = Instant::now();
@@ -753,6 +790,48 @@ fn delegate_tool(ctx: &RunCtx, manifest: &HarnessManifest) -> Option<Value> {
     Some(json!({ "name": f["name"], "description": f["description"], "inputSchema": f["parameters"] }))
 }
 
+/// Approval gate for `generate_image` when another agent (not the user) asks for the picture.
+///
+/// Policy says deny/allow first; otherwise the Studio is asked through its HTTP API (the CLI that
+/// spawned this MCP server passes `SWEAT_HARNESS_URL`) so the user can pick allow once, always or
+/// deny. Without a reachable Studio, "ask" falls back to denying and explaining how to allow it.
+async fn approve_mcp_image(
+    ctx: &RunCtx,
+    manifest: &HarnessManifest,
+    req: &ImageGenerateRequest,
+) -> Result<(), String> {
+    let Ok((worker_id, _)) = pick_worker(manifest, req.worker.as_deref()) else {
+        return Ok(());
+    };
+    let policy = Policy::from_config(&manifest.permissions, &ctx.store.load_approvals());
+    match policy.evaluate("generate_image", worker_id) {
+        Effect::Deny => return Err(format!("a política de permissões bloqueia gerar imagem com '{}'", worker_id)),
+        Effect::Allow => return Ok(()),
+        Effect::Ask => {}
+    }
+    let detail = image_approval_detail(req, worker_id);
+    let Some(base) = std::env::var("SWEAT_HARNESS_URL").ok().map(|v| v.trim().trim_end_matches('/').to_string()).filter(|v| !v.is_empty()) else {
+        return Err(format!(
+            "gerar imagem com '{}' precisa da sua permissão. Abra o Sweat Harness e permita (ou use Permitir sempre em Permissões), ou reexecute com o Studio ligado para responder ao pedido.",
+            worker_id
+        ));
+    };
+    let client = build_http_client()?;
+    let body = json!({ "action": "generate_image", "resource": worker_id, "detail": detail, "pattern": worker_id });
+    let resp = client
+        .post(format!("{base}/api/approval/request"))
+        .json(&body)
+        .timeout(Duration::from_secs(660))
+        .send()
+        .await
+        .map_err(|e| format!("não foi possível pedir permissão ao Sweat Harness em {base}: {e}"))?;
+    let value: Value = resp.json().await.unwrap_or_default();
+    match value["decision"].as_str().unwrap_or("deny") {
+        "once" | "always" => Ok(()),
+        _ => Err(format!("você negou gerar imagem com '{}'", worker_id)),
+    }
+}
+
 /// Answers one JSON-RPC 2.0 message; notifications produce no reply.
 async fn handle_rpc(
     ctx: &RunCtx,
@@ -809,7 +888,10 @@ async fn handle_rpc(
                 Err("output_path must stay inside the workspace".to_string())
             } else {
                 match load() {
-                    Ok(m) => generate_image_from_manifest(ctx, &m, workdir, &req).await,
+                    Ok(m) => match approve_mcp_image(ctx, &m, &req).await {
+                        Ok(()) => generate_image_from_manifest(ctx, &m, workdir, &req).await,
+                        Err(e) => Err(e),
+                    },
                     Err(e) => Err(e),
                 }
             };
@@ -1194,6 +1276,115 @@ mod tests {
         // A picture that already existed is not the answer.
         assert_eq!(mentioned_image(&pic.display().to_string(), SystemTime::now() + Duration::from_secs(60)), None);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    fn approving_ctx(store: &HarnessStore) -> RunCtx {
+        let mut ctx = RunCtx::detached(store);
+        let (id, cancel) = ctx.manager.start("chat", None, Some("s1".into()), "p").unwrap();
+        ctx.run_id = id;
+        ctx.cancel = cancel;
+        ctx.session_id = Some("s1".into());
+        ctx.approver = Approver::Ui;
+        ctx
+    }
+
+    async fn next_image_approval(ctx: &RunCtx) -> (String, Value) {
+        loop {
+            for run in ctx.manager.list() {
+                if let Some(a) = run["approvals"].as_array().and_then(|v| v.first()) {
+                    return (a["approval_id"].as_str().unwrap().to_string(), a.clone());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn image_generation_asks_permission_and_honours_once_always_and_deny() {
+        let c = case(api("gemini", "", "http://127.0.0.1:1"));
+        let req = ImageGenerateRequest { prompt: "um gato".into(), aspect_ratio: "16:9".into(), output_path: None, worker: None };
+        let ctx = approving_ctx(&c.store);
+
+        // 1. Ask policy: the card shows provider, ratio and prompt and waits for a decision.
+        let ask = {
+            let (ctx, manifest, req) = (ctx.clone(), c.manifest.clone(), req.clone());
+            tokio::spawn(async move { approve_image_generation(&ctx, &manifest, "w", &req).await })
+        };
+        let (id, card) = next_image_approval(&ctx).await;
+        assert_eq!(card["action"], "generate_image");
+        assert_eq!(card["resource"], "w");
+        assert!(card["detail"].as_str().unwrap().contains("Proporção: 16:9"));
+        assert!(card["detail"].as_str().unwrap().contains("um gato"));
+        ctx.manager.decide(&id, Decision::AllowOnce, None).unwrap();
+        assert!(ask.await.unwrap().is_ok());
+
+        // 2. Deny blocks the generation.
+        let deny = {
+            let (ctx, manifest, req) = (ctx.clone(), c.manifest.clone(), req.clone());
+            tokio::spawn(async move { approve_image_generation(&ctx, &manifest, "w", &req).await })
+        };
+        let (id, _) = next_image_approval(&ctx).await;
+        ctx.manager.decide(&id, Decision::Deny, None).unwrap();
+        let err = deny.await.unwrap().unwrap_err();
+        assert!(err.contains("negou"), "{err}");
+
+        // 3. Allow always saves the rule, so the next call does not ask again.
+        let always = {
+            let (ctx, manifest, req) = (ctx.clone(), c.manifest.clone(), req.clone());
+            tokio::spawn(async move { approve_image_generation(&ctx, &manifest, "w", &req).await })
+        };
+        let (id, _) = next_image_approval(&ctx).await;
+        ctx.manager.decide(&id, Decision::AllowAlways, Some("w".into())).unwrap();
+        assert!(always.await.unwrap().is_ok());
+        let saved = c.store.load_approvals();
+        assert_eq!((saved[0].action.as_str(), saved[0].resource.as_str(), saved[0].effect.as_str()), ("generate_image", "w", "allow"));
+        approve_image_generation(&ctx, &c.manifest, "w", &req).await.unwrap();
+        assert!(ctx.manager.list()[0]["approvals"].as_array().unwrap().is_empty());
+
+        // 4. The user asking directly (gallery, /image) and Turbo never prompt.
+        let mut direct = ctx.clone();
+        direct.user_asked_image = true;
+        approve_image_generation(&direct, &c.manifest, "w", &req).await.unwrap();
+        let mut turbo = ctx.clone();
+        turbo.turbo = true;
+        approve_image_generation(&turbo, &c.manifest, "w", &req).await.unwrap();
+
+        // 5. An explicit deny rule still wins.
+        let mut blocked = c.manifest.clone();
+        blocked.permissions.rules.push(crate::config::PermissionRuleConfig { action: "generate_image".into(), resource: "*".into(), effect: "deny".into() });
+        let err = approve_image_generation(&direct, &blocked, "w", &req).await.unwrap_err();
+        assert!(err.contains("bloqueia"), "{err}");
+        let _ = fs::remove_dir_all(&c.dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_image_asks_the_studio_through_http_when_available() {
+        let c = case(api("gemini", "", "http://127.0.0.1:1"));
+        let req = ImageGenerateRequest { prompt: "um gato".into(), aspect_ratio: "1:1".into(), output_path: None, worker: None };
+        let ctx = RunCtx::detached(&c.store);
+
+        // Without a reachable Studio, an "ask" policy refuses with a helpful message instead of generating.
+        std::env::remove_var("SWEAT_HARNESS_URL");
+        let err = approve_mcp_image(&ctx, &c.manifest, &req).await.unwrap_err();
+        assert!(err.contains("precisa da sua permissão"), "{err}");
+
+        // With the Studio URL, the decision comes from POST /api/approval/request.
+        for (decision, expected) in [("once", true), ("deny", false)] {
+            let (base, log) = mock(vec![("/api/approval/request", format!("{{\"ok\":true,\"decision\":\"{decision}\"}}").into_bytes())]).await;
+            std::env::set_var("SWEAT_HARNESS_URL", &base);
+            let res = approve_mcp_image(&ctx, &c.manifest, &req).await;
+            assert_eq!(res.is_ok(), expected, "{decision}: {:?}", res);
+            let sent: Value = serde_json::from_str(&log.lock().unwrap()[0].1).unwrap();
+            assert_eq!(sent["action"], "generate_image");
+            assert_eq!(sent["resource"], "w");
+            assert!(sent["detail"].as_str().unwrap().contains("um gato"));
+        }
+        std::env::remove_var("SWEAT_HARNESS_URL");
+
+        // An "allow" rule saved by a previous "Permitir sempre" skips the Studio entirely.
+        c.store.add_approval("generate_image", "w", "allow").unwrap();
+        assert!(approve_mcp_image(&ctx, &c.manifest, &req).await.is_ok());
+        let _ = fs::remove_dir_all(&c.dir);
     }
 
     #[tokio::test]

@@ -174,6 +174,51 @@ impl RunManager {
             .collect()
     }
 
+    /// Registers a pending approval for an out-of-process caller (the `sweat-image` MCP server
+    /// running inside a CLI agent) and returns a channel the caller can await for the decision.
+    /// The request is visible in `/api/runs` and announced over SSE like any other approval.
+    pub fn ask_external(
+        &self,
+        store: &HarnessStore,
+        action: &str,
+        resource: &str,
+        detail: &str,
+    ) -> (String, String, oneshot::Receiver<(Decision, Option<String>)>) {
+        let request = ApprovalRequest {
+            approval_id: new_id("apr"),
+            run_id: new_id("mcp"),
+            action: action.into(),
+            resource: resource.into(),
+            detail: detail.chars().take(4000).collect(),
+            pattern: resource.into(),
+        };
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut runs = self.lock();
+            runs.insert(
+                request.run_id.clone(),
+                RunEntry {
+                    kind: "mcp".into(),
+                    session_id: None,
+                    prompt: resource.chars().take(400).collect(),
+                    started_at_ms: now_epoch_ms(),
+                    cancel: CancelToken::new(),
+                    live: RunLive::default(),
+                    approvals: HashMap::from([(
+                        request.approval_id.clone(),
+                        PendingApproval { request: request.clone(), reply: tx },
+                    )]),
+                },
+            );
+        }
+        store.emit(
+            "run.approval_required",
+            None,
+            serde_json::to_value(&request).unwrap_or_default(),
+        );
+        (request.approval_id, request.run_id, rx)
+    }
+
     pub fn decide(
         &self,
         approval_id: &str,
@@ -219,6 +264,8 @@ pub struct RunCtx {
     pub lane: Option<String>,
     /// This run was itself handed over by another agent, so it must not hand work over again.
     pub delegated: bool,
+    /// The user asked for this image themselves (gallery or `/image` in chat): no approval card.
+    pub user_asked_image: bool,
 }
 
 impl RunCtx {
@@ -236,6 +283,7 @@ impl RunCtx {
             proxy_url: None,
             lane: None,
             delegated: false,
+            user_asked_image: false,
         }
     }
 
@@ -450,6 +498,28 @@ mod tests {
         assert_eq!(task.await.unwrap(), Decision::AllowAlways);
         assert_eq!(ctx.store.load_approvals()[0].resource, "git *");
         assert!(mgr.decide(&id, Decision::Deny, None).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn external_approval_is_announced_tracked_and_resolved() {
+        let dir = std::env::temp_dir().join(new_id("sweat_apr"));
+        let store = HarnessStore::open(dir.clone()).unwrap();
+        let mgr = RunManager::default();
+        let mut events = store.subscribe();
+        let (approval_id, run_id, rx) = mgr.ask_external(&store, "generate_image", "gemini", "um gato");
+        let ev = events.recv().await.unwrap();
+        assert_eq!(ev.kind, "run.approval_required");
+        assert_eq!(ev.payload["action"], "generate_image");
+        assert_eq!(ev.payload["run_id"], run_id.as_str());
+        let listed = mgr.list();
+        assert_eq!(listed[0]["kind"], "mcp");
+        assert_eq!(listed[0]["approvals"][0]["approval_id"], approval_id.as_str());
+        mgr.decide(&approval_id, Decision::AllowOnce, None).unwrap();
+        let (decision, _) = rx.await.unwrap();
+        assert_eq!(decision, Decision::AllowOnce);
+        mgr.finish(&run_id);
+        assert!(mgr.list().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -644,7 +644,10 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
         ("POST", "/api/shell") => {
             let cmd = required(body, "command")?;
             let ctx = state.start("shell", body, None, &cmd)?;
-            let env = vec![("SWEAT_PROXY_URL".to_string(), state.bind_url.clone())];
+            let env = vec![
+                ("SWEAT_PROXY_URL".to_string(), state.bind_url.clone()),
+                ("SWEAT_HARNESS_URL".to_string(), state.bind_url.clone()),
+            ];
             let res = run_shell_command(store, &cmd, &workdir, Some(600_000), &env, &ctx.cancel).await;
             state.manager.finish(&ctx.run_id);
             let out = res.map_err(bad)?;
@@ -735,6 +738,44 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
                 .decide(&required(body, "approval_id")?, decision, opt_text(body, "pattern"))
                 .map_err(|e| (409, e))?;
             json!({ "ok": true })
+        }
+        ("POST", "/api/approval/request") => {
+            // Long-poll used by the `sweat-image` MCP server (spawned by CLI agents) so image
+            // generation asks the user in the Studio: allow once, always, or deny.
+            let action = opt_text(body, "action").unwrap_or_else(|| "generate_image".into());
+            let resource = required(body, "resource")?;
+            let detail = opt_text(body, "detail").unwrap_or_default();
+            let (approval_id, run_id, rx) = state.manager.ask_external(&state.store, &action, &resource, &detail);
+            let answer = match tokio::time::timeout(Duration::from_secs(600), rx).await {
+                Ok(Ok((decision, pattern))) => (decision, pattern),
+                _ => (Decision::Deny, None),
+            };
+            state.manager.finish(&run_id);
+            state.store.emit(
+                "run.approval_resolved",
+                None,
+                json!({
+                    "approval_id": approval_id,
+                    "decision": match answer.0 {
+                        Decision::AllowOnce => "once",
+                        Decision::AllowAlways => "always",
+                        Decision::Deny => "deny",
+                    }
+                }),
+            );
+            let (decision, pattern) = answer;
+            if decision == Decision::AllowAlways {
+                let pattern = pattern.filter(|p| !p.trim().is_empty()).unwrap_or_else(|| resource.clone());
+                state.store.add_approval(&action, &pattern, "allow").map_err(bad)?;
+            }
+            json!({
+                "ok": true,
+                "decision": match decision {
+                    Decision::AllowOnce => "once",
+                    Decision::AllowAlways => "always",
+                    Decision::Deny => "deny",
+                }
+            })
         }
         ("GET", "/api/runs") => json!({ "ok": true, "runs": state.manager.list() }),
 
@@ -1293,7 +1334,9 @@ async fn generate_image(state: &ServerState, manifest: &HarnessManifest, workdir
         (None, true) => Some(new_session(workdir, &image_req.prompt.chars().take(64).collect::<String>(), "default-coder")),
         _ => None,
     };
-    let ctx = state.start("image", body, session.as_ref().map(|s| s.id.clone()), &image_req.prompt)?;
+    let mut ctx = state.start("image", body, session.as_ref().map(|s| s.id.clone()), &image_req.prompt)?;
+    // The user asked for this image directly (gallery or `/image` in chat): no approval card.
+    ctx.user_asked_image = true;
     let result = generate_image_from_manifest(&ctx, manifest, workdir, &image_req).await;
     let mut saved = Ok(());
     let session_id = session.as_ref().map(|s| s.id.clone());
@@ -2245,6 +2288,66 @@ mod tests {
             }
             assert_eq!(secrets::resolve("MY_R_API_KEY").as_deref(), Some("sk-raw-key-abcdef-999"));
             let _ = fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn approval_request_long_poll_is_answered_by_run_approve() {
+        let _home = test_home();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(new_id("sweat_srv_apr"));
+            fs::create_dir_all(&dir).unwrap();
+            let st = Arc::new(state(&dir));
+            // 1. An out-of-process caller (sweat-image MCP) asks for image permission.
+            let asker = {
+                let st = st.clone();
+                tokio::spawn(async move {
+                    call(&st, "POST", "/api/approval/request", json!({ "action": "generate_image", "resource": "gemini", "detail": "um gato" })).await
+                })
+            };
+            // 2. The request shows up as a pending approval for the UI card.
+            let mut approval_id = String::new();
+            for _ in 0..400 {
+                if let Some(a) = st.manager.list().first().and_then(|r| r["approvals"][0].as_object().cloned()) {
+                    approval_id = a["approval_id"].as_str().unwrap().to_string();
+                    assert_eq!(a["action"], "generate_image");
+                    assert_eq!(a["resource"], "gemini");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!approval_id.is_empty(), "approval was never announced");
+            // 3. The user picks "always" in the Studio; the rule is saved and the caller gets the decision.
+            let (status, _) = call(&st, "POST", "/api/run/approve", json!({ "approval_id": approval_id, "decision": "always", "pattern": "gemini" })).await;
+            assert_eq!(status, 200);
+            let (status, body) = asker.await.unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(body["decision"], "always");
+            let saved = st.store.load_approvals();
+            assert_eq!((saved[0].action.as_str(), saved[0].resource.as_str(), saved[0].effect.as_str()), ("generate_image", "gemini", "allow"));
+            // The placeholder run is gone once answered.
+            assert!(st.manager.list().is_empty());
+            // 4. Deny is passed back as deny.
+            let asker = {
+                let st = st.clone();
+                tokio::spawn(async move {
+                    call(&st, "POST", "/api/approval/request", json!({ "action": "generate_image", "resource": "openai" })).await
+                })
+            };
+            let mut id2 = String::new();
+            for _ in 0..400 {
+                if let Some(a) = st.manager.list().first().and_then(|r| r["approvals"][0]["approval_id"].as_str()) {
+                    id2 = a.to_string();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(call(&st, "POST", "/api/run/approve", json!({ "approval_id": id2, "decision": "deny" })).await.0, 200);
+            let (status, body) = asker.await.unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(body["decision"], "deny");
+            let _ = fs::remove_dir_all(dir);
         });
     }
 

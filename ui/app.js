@@ -203,6 +203,8 @@ function onRunEvent(kind, ev) {
       }
     } else {
       run.approvals.delete(p.approval_id);
+      // Out-of-process approvals (sweat-image MCP) have no conversation: drop the placeholder.
+      if (!run.session_id && run.approvals.size === 0) state.runs.delete(p.run_id);
     }
     renderApprovals();
     renderThreads();
