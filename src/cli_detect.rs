@@ -235,15 +235,22 @@ async fn read_version(path: String) -> Option<String> {
         .await
         .ok()?
         .ok()?;
-    let text = if out.stdout.is_empty() {
+    let text = if !out.stdout.is_empty() {
+        out.stdout
+    } else if out.status.success() {
         out.stderr
     } else {
-        out.stdout
+        return None;
     };
     String::from_utf8_lossy(&text)
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        .find(|l| {
+            !l.is_empty()
+                && !l.starts_with("node:internal")
+                && !l.starts_with("Error:")
+                && !l.starts_with("Traceback")
+        })
         .map(|l| l.chars().take(120).collect())
 }
 

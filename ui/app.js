@@ -1,6 +1,6 @@
 import {
   $, state, manifest, workers, esc, relTime, toast, api, newRunId, copyText, prefs, renderMarkdown, renderDiff,
-  imageUrl, options, actions, busy, openModal, closeModal, modalOpen, sessionToken,
+  imageUrl, options, actions, busy, openModal, closeModal, modalOpen, sessionToken, resetSessionToken,
 } from "/core.js";
 import { openSettings, openForge, openSwarm, openImages, drawGallery, refreshSettings } from "/settings.js";
 import { openSetup } from "/setup.js";
@@ -31,12 +31,12 @@ export async function loadStatus() {
   renderShell();
 }
 
-async function loadSessions() {
+export async function loadSessions() {
   state.sessions = (await api("/api/sessions")).sessions || [];
   renderThreads();
 }
 
-async function loadProjects() {
+export async function loadProjects() {
   try {
     const { projects } = await api("/api/projects");
     state.projects = projects || [];
@@ -46,14 +46,35 @@ async function loadProjects() {
   renderProjects();
 }
 
+function normDir(p) {
+  return String(p || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function lastSessionKey(workdir) {
+  return `lastSession:${normDir(workdir)}`;
+}
+
+function rememberActiveSession(id, workdir) {
+  const dir = workdir || (state.status && state.status.workdir) || "";
+  if (!dir) return;
+  prefs.set(lastSessionKey(dir), id || "");
+}
+
 async function loadSession(id = state.activeSessionId) {
   if (!id) {
     state.session = null;
   } else {
     try {
-      const { session } = await api(`/api/session?id=${encodeURIComponent(id)}`);
+      const data = await api(`/api/session?id=${encodeURIComponent(id)}`);
       if (state.activeSessionId !== id) return; // the user switched meanwhile
-      state.session = session;
+      const session = data && data.session && typeof data.session === "object" ? data.session : null;
+      if (!session) {
+        if (!runOf(id)) state.session = null;
+      } else {
+        if (!Array.isArray(session.messages)) session.messages = [];
+        state.session = session;
+        rememberActiveSession(session.id, session.workdir);
+      }
     } catch (err) {
       // A brand-new conversation only reaches the disk when its run starts.
       if (!runOf(id)) {
@@ -65,6 +86,7 @@ async function loadSession(id = state.activeSessionId) {
   }
   renderTimeline();
   renderOverview();
+  renderThreads();
 }
 
 export async function loadProfiles() {
@@ -114,9 +136,21 @@ async function loadFilesAndDiff() {
 async function loadAll() {
   try {
     await Promise.all([loadStatus(), loadSessions(), loadProjects(), loadProfiles(), loadModels(), loadTelemetry(), loadImages(), loadSwarms()]);
-    if (!state.activeSessionId) {
-      const here = state.sessions.find((s) => s.workdir === state.status.workdir);
-      if (here) state.activeSessionId = here.id;
+    const curDir = (state.status && state.status.workdir) || "";
+    const projectSessions = curDir
+      ? state.sessions.filter((s) => sameDir(s.workdir, curDir))
+      : state.sessions;
+    // Restore the last active session for this project if none is open (or if the open one was deleted).
+    const activeStillValid = state.activeSessionId && (
+      runOf(state.activeSessionId) || state.sessions.some((s) => s.id === state.activeSessionId)
+    );
+    if (!activeStillValid) {
+      const remembered = curDir ? prefs.get(lastSessionKey(curDir), "") : "";
+      const restored =
+        (remembered && projectSessions.find((s) => s.id === remembered)) ||
+        projectSessions[0] ||
+        null;
+      state.activeSessionId = restored ? restored.id : null;
     }
     await loadSession();
     renderThreads();
@@ -135,6 +169,7 @@ function debounced(fn, ms) {
   };
 }
 const refreshStatus = debounced(loadStatus, 150);
+const refreshModels = debounced(loadModels, 250);
 const refreshSessions = debounced(loadSessions, 200);
 const refreshFiles = debounced(loadFilesAndDiff, 500);
 
@@ -350,11 +385,18 @@ function renderComposerSelects() {
   if (state.status) sel.dataset.ready = "1";
   autoSizePill(sel);
   const prof = $("composer-profile");
-  const wanted = prof.value || prefs.get("profile", "default-coder");
+  const defaultProf = (manifest().routing && manifest().routing.default_profile) || "default-coder";
+  const wanted = prof.value || prefs.get("profile", "") || defaultProf;
   prof.innerHTML = options(state.profiles.map((p) => [p.id, p.name || p.id]), wanted);
   autoSizePill(prof);
   $("left-profiles-count").textContent = state.profiles.length;
-  autoSizePill($("composer-mode"));
+  const modeEl = $("composer-mode");
+  if (modeEl && !modeEl.dataset.ready) {
+    const defaultMode = (manifest().routing && manifest().routing.default_mode) || "ask";
+    modeEl.value = prefs.get("mode", "") || defaultMode;
+    if (state.status) modeEl.dataset.ready = "1";
+  }
+  autoSizePill(modeEl);
 
   // Models found on the user's keys + local LLMs, so a model can be picked right in the chat.
   const mdl = $("composer-model");
@@ -398,8 +440,7 @@ function renderRunState() {
 }
 
 function sameDir(a, b) {
-  const norm = (p) => String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
-  return norm(a).toLowerCase() === norm(b).toLowerCase();
+  return normDir(a) === normDir(b);
 }
 
 function renderProjects() {
@@ -630,7 +671,7 @@ function renderOverview() {
 }
 
 function renderDiffPanel() {
-  const d = state.diff;
+  const d = state.diff || { branch: "", changed: [], diff: "" };
   $("diff-branch").textContent = d.branch ? `git · ${d.branch}` : "sem repositório Git";
   $("diff-files-list").innerHTML =
     (d.changed || []).map((c) => `<div class="file-row mono"><span class="diff-code">${esc(c.code)}</span> ${esc(c.path)}</div>`).join("") ||
@@ -709,6 +750,7 @@ function newThread() {
   state.activeSessionId = null;
   state.session = null;
   state.latestContext = null;
+  rememberActiveSession("");
   renderTimeline();
   renderApprovals();
   renderRunState();
@@ -717,18 +759,21 @@ function newThread() {
 }
 
 async function openThread(id) {
+  if (!id) return;
   state.activeSessionId = id;
   state.latestContext = null;
   const sess = state.sessions.find((s) => s.id === id);
-  if (sess && state.status && sess.workdir !== state.status.workdir) {
+  if (sess && state.status && sess.workdir && !sameDir(sess.workdir, state.status.workdir)) {
     // The next message must run in the project this conversation belongs to.
     try {
       await api("/api/workdir", { body: { path: sess.workdir } });
+      await loadStatus();
       toast("Projeto trocado", sess.workdir);
     } catch {
       toast("A pasta original desta conversa não existe mais", sess.workdir, false);
     }
   }
+  rememberActiveSession(id, sess && sess.workdir);
   await loadSession(id);
   $("timeline-scroll").scrollTop = $("timeline-scroll").scrollHeight;
   renderRunState();
@@ -739,6 +784,7 @@ async function startChat(job, sessionId) {
   const run_id = newRunId();
   const sid = sessionId || `sess_${run_id.slice(4)}`;
   if (!sessionId) state.activeSessionId = sid;
+  rememberActiveSession(sid);
   track(run_id, { session_id: sid, prompt: job.prompt || "Revisar o diff atual", pending: true });
   renderRunState();
   renderLive();
@@ -925,7 +971,10 @@ Object.assign(actions, {
     await loadSessions();
   },
   "jump-turn": (el) => $(el.dataset.turn).scrollIntoView({ behavior: "smooth", block: "start" }),
-  "copy-message": (el) => copyText(state.session.messages[Number(el.dataset.idx)].content, "Mensagem copiada"),
+  "copy-message": (el) => {
+    const msg = state.session && state.session.messages && state.session.messages[Number(el.dataset.idx)];
+    if (msg) copyText(msg.content, "Mensagem copiada");
+  },
   rollback: (el) => rollback(el.dataset.tree),
   approve: async (el) => {
     const card = el.closest(".approval-card");
@@ -951,8 +1000,9 @@ Object.assign(actions, {
   "cancel-run": (el) => api("/api/run/cancel", { raw: true, body: { run_id: el.dataset.id } }),
   "open-project": async (el) => {
     const path = el.dataset.path || "";
-    if (!path || (state.status && sameDir(path, state.status.workdir))) {
-      newThread();
+    if (!path) return;
+    if (state.status && sameDir(path, state.status.workdir)) {
+      await loadSessions();
       return;
     }
     try {
@@ -1043,18 +1093,72 @@ function autoResize() {
 
 // ---- LIVE EVENTS ----
 
-async function connectEvents() {
-  const es = new EventSource("/api/events?token=" + encodeURIComponent(await sessionToken()));
-  let first = true;
+let activeEventSource = null;
+let sseReconnectTimer = null;
+let sseBannerTimer = null;
+let sseBackoffMs = 1000;
+let sseHasConnectedOnce = false;
+
+function setConnBanner(visible, text) {
+  const banner = $("conn-banner");
+  if (!banner) return;
+  if (text && $("conn-banner-text")) $("conn-banner-text").textContent = text;
+  banner.hidden = !visible;
+}
+
+async function connectEvents(forceFreshToken = false) {
+  if (sseReconnectTimer) {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
+  if (activeEventSource) {
+    try { activeEventSource.close(); } catch { /* ignore */ }
+    activeEventSource = null;
+  }
+  const tok = await sessionToken(forceFreshToken);
+  if (!tok) {
+    $("sse-dot").classList.remove("online");
+    setConnBanner(true, "Motor do Sweat Harness indisponível — tentando reconectar…");
+    scheduleSseReconnect();
+    return;
+  }
+  const es = new EventSource("/api/events?token=" + encodeURIComponent(tok));
+  activeEventSource = es;
+
   es.addEventListener("connected", () => {
+    if (activeEventSource !== es) return;
     $("sse-dot").classList.add("online");
-    // Anything may have happened while disconnected.
-    if (!first) loadAll();
-    first = false;
+    if (sseBannerTimer) {
+      clearTimeout(sseBannerTimer);
+      sseBannerTimer = null;
+    }
+    setConnBanner(false);
+    sseBackoffMs = 1000;
+    // Anything may have happened while disconnected (or after a sidecar restart).
+    if (sseHasConnectedOnce) loadAll();
+    sseHasConnectedOnce = true;
   });
-  es.onerror = () => $("sse-dot").classList.remove("online");
+
+  es.onerror = () => {
+    if (activeEventSource !== es) return;
+    // Close immediately so the browser never loops with a stale token (401 storm).
+    try { es.close(); } catch { /* ignore */ }
+    activeEventSource = null;
+    $("sse-dot").classList.remove("online");
+    resetSessionToken();
+    if (!sseBannerTimer) {
+      sseBannerTimer = setTimeout(() => {
+        sseBannerTimer = null;
+        if (!activeEventSource) setConnBanner(true, "Conexão interrompida — reconectando ao motor…");
+      }, 1800);
+    }
+    scheduleSseReconnect();
+  };
+
   es.addEventListener("resync", () => loadAll());
-  const bind = (kind, fn) => es.addEventListener(kind, (e) => fn(JSON.parse(e.data)));
+  const bind = (kind, fn) => es.addEventListener(kind, (e) => {
+    try { fn(JSON.parse(e.data)); } catch { /* malformed event frame */ }
+  });
   for (const [kind, fn] of listeners) bind(kind, fn);
   ["run.started", "run.attempt.started", "run.delta", "run.tool.started", "run.tool.finished", "run.failover",
     "run.approval_required", "run.approval_resolved", "run.completed"].forEach((k) => bind(k, (ev) => onRunEvent(k, ev)));
@@ -1063,8 +1167,14 @@ async function connectEvents() {
     state.telemetry.length = Math.min(state.telemetry.length, 200);
     renderTelemetry();
   });
-  bind("config.changed", () => refreshStatus());
-  bind("router.probed", () => refreshStatus());
+  bind("config.changed", () => {
+    refreshStatus();
+    refreshModels();
+  });
+  bind("router.probed", () => {
+    refreshStatus();
+    refreshModels();
+  });
   bind("workdir.changed", () => refreshStatus());
   bind("image.generated", () => loadImages().then(drawGallery).catch(() => {}));
   bind("swarm.planned", (ev) => {
@@ -1072,6 +1182,16 @@ async function connectEvents() {
     if (run) ev.payload.subtasks.forEach((t) => run.lanes.set(t.id, { text: t.title, tool: "", worker: t.worker }));
     scheduleSwarm();
   });
+}
+
+function scheduleSseReconnect() {
+  if (sseReconnectTimer) return;
+  const delay = sseBackoffMs;
+  sseBackoffMs = Math.min(sseBackoffMs * 2, 8000);
+  sseReconnectTimer = setTimeout(() => {
+    sseReconnectTimer = null;
+    connectEvents(true).catch(() => scheduleSseReconnect());
+  }, delay);
 }
 
 // ---- WIRING ----
@@ -1093,6 +1213,20 @@ click("btn-new-thread", newThread);
 click("btn-switch-workdir", openWorkdirModal);
 click("btn-open-folder-modal", openWorkdirModal);
 if ($("btn-add-project")) $("btn-add-project").addEventListener("click", openWorkdirModal);
+if ($("btn-refresh-sessions")) {
+  $("btn-refresh-sessions").addEventListener("click", () =>
+    busy($("btn-refresh-sessions"), async () => {
+      await Promise.all([loadSessions(), loadProjects()]);
+      if (state.activeSessionId) await loadSession(state.activeSessionId);
+    })
+  );
+}
+if ($("btn-reconnect-now")) {
+  $("btn-reconnect-now").addEventListener("click", () => {
+    sseBackoffMs = 1000;
+    connectEvents(true).catch(() => {});
+  });
+}
 on("workdir.changed", () => { loadProjects(); renderThreads(); });
 click("btn-open-swarm-modal", openSwarm);
 click("btn-launch-swarm-inline", openSwarm);
@@ -1130,11 +1264,11 @@ $("modal-backdrop").addEventListener("mousedown", (e) => {
   if (e.target === $("modal-backdrop")) closeModal();
 });
 $("files-filter").addEventListener("input", renderFilesTree);
-$("composer-worker").addEventListener("change", (e) => prefs.set("worker", e.target.value));
-$("composer-profile").addEventListener("change", (e) => prefs.set("profile", e.target.value));
-$("composer-model").addEventListener("change", (e) => prefs.set("model", e.target.value));
+$("composer-worker").addEventListener("change", (e) => { prefs.set("worker", e.target.value); autoSizePill(e.target); });
+$("composer-profile").addEventListener("change", (e) => { prefs.set("profile", e.target.value); autoSizePill(e.target); });
+$("composer-model").addEventListener("change", (e) => { prefs.set("model", e.target.value); autoSizePill(e.target); });
 $("composer-mode").value = prefs.get("mode", "ask");
-$("composer-mode").addEventListener("change", (e) => prefs.set("mode", e.target.value));
+$("composer-mode").addEventListener("change", (e) => { prefs.set("mode", e.target.value); autoSizePill(e.target); });
 document.querySelectorAll(".quick-chip").forEach((el) => (el.dataset.act = "quick"));
 document.querySelectorAll(".insp-row").forEach((r) => r.addEventListener("click", () => selectPanel(r.dataset.panel)));
 

@@ -1,13 +1,14 @@
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(not(test))]
 use tauri::menu::{Menu, MenuItem};
@@ -21,6 +22,10 @@ const DEFAULT_PORT: u16 = 3444;
 const HEALTH_POLL_ATTEMPTS: usize = 100;
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const HEALTH_IO_TIMEOUT: Duration = Duration::from_millis(250);
+const WATCHDOG_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_RESTARTS_IN_WINDOW: usize = 5;
+const RESTART_WINDOW: Duration = Duration::from_secs(120);
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -28,6 +33,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Default)]
 pub struct SidecarState {
     child: Mutex<Option<Child>>,
+    shutting_down: AtomicBool,
 }
 
 impl SidecarState {
@@ -40,7 +46,16 @@ impl SidecarState {
         }
     }
 
+    fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
     fn terminate(&self) {
+        self.begin_shutdown();
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut child) = guard.take() {
                 terminate_child(&mut child);
@@ -56,6 +71,106 @@ impl SidecarState {
         }
         false
     }
+
+    fn take_exit_code(&self) -> Option<Option<i32>> {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(child) = guard.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    let code = status.code();
+                    *guard = None;
+                    return Some(code);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Tracks recent unexpected sidecar restarts so a crash loop stops with a clear message instead of
+/// burning CPU forever.
+struct RestartTracker {
+    history: Vec<Instant>,
+    max_restarts: usize,
+    window: Duration,
+}
+
+impl RestartTracker {
+    fn new(max_restarts: usize, window: Duration) -> Self {
+        Self {
+            history: Vec::new(),
+            max_restarts,
+            window,
+        }
+    }
+
+    fn record_and_allow(&mut self, now: Instant) -> bool {
+        self.history
+            .retain(|t| now.saturating_duration_since(*t) <= self.window);
+        if self.history.len() >= self.max_restarts {
+            return false;
+        }
+        self.history.push(now);
+        true
+    }
+
+    fn backoff(&self) -> Duration {
+        let count = self.history.len().max(1) as u64;
+        Duration::from_millis((400 * count).min(3000))
+    }
+}
+
+fn sidecar_log_path() -> PathBuf {
+    let dir = user_home_dir().join(".sweat").join("harness");
+    let _ = fs::create_dir_all(&dir);
+    dir.join("sidecar.log")
+}
+
+fn open_sidecar_log() -> Option<fs::File> {
+    let path = sidecar_log_path();
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let _ = fs::write(&path, b"");
+        }
+    }
+    OpenOptions::new().create(true).append(true).open(path).ok()
+}
+
+fn append_sidecar_log(msg: &str) {
+    if let Some(mut f) = open_sidecar_log() {
+        let _ = writeln!(f, "[desktop] {msg}");
+    }
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn error_recovery_data_url(title: &str, detail: &str, log_path: &Path) -> String {
+    let html = format!(
+        "<!DOCTYPE html><html lang='pt-BR'><head><meta charset='utf-8'/><title>Sweat Harness</title><style>\
+        body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#101012;color:#ececee;font-family:Segoe UI,Inter,sans-serif;padding:24px;}}\
+        .card{{max-width:540px;background:#18181a;border:1px solid rgba(255,255,255,.12);border-radius:16px;padding:24px;box-shadow:0 20px 60px rgba(0,0,0,.5);}}\
+        h1{{margin:0 0 8px;font-size:18px;color:#ff9aa8;}}p{{margin:8px 0;color:#ababb2;font-size:13.5px;line-height:1.55;}}\
+        pre{{background:rgba(0,0,0,.3);border:1px solid rgba(255,255,255,.08);border-radius:10px;padding:12px;font-size:12px;white-space:pre-wrap;word-break:break-word;color:#ececee;}}\
+        </style></head><body><div class='card'><h1>{}</h1><p>{}</p><p>Suas conversas foram preservadas em disco. Verifique o log abaixo e reabra o aplicativo:</p><pre>{}</pre></div></body></html>",
+        html_escape(title),
+        html_escape(detail),
+        html_escape(&log_path.to_string_lossy())
+    );
+    let mut encoded = String::with_capacity(html.len() + 32);
+    encoded.push_str("data:text/html;charset=utf-8,");
+    for b in html.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(*b as char);
+            }
+            _ => encoded.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    encoded
 }
 
 impl Drop for SidecarState {
@@ -295,6 +410,10 @@ fn spawn_sidecar(app: &AppHandle, port: u16) -> Result<Child, String> {
     let ui_dir = find_ui_dir(&dirs);
     let workdir = resolve_writable_workdir(env::current_dir().ok());
 
+    let stderr_stdio = open_sidecar_log()
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
+
     let mut cmd = Command::new(&binary);
     cmd.arg("ui")
         .arg("--host")
@@ -307,7 +426,7 @@ fn spawn_sidecar(app: &AppHandle, port: u16) -> Result<Child, String> {
         .current_dir(&workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr_stdio);
 
     if let Some(ui) = ui_dir {
         cmd.arg("--ui-dir").arg(ui);
@@ -372,6 +491,31 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 }
 
 #[cfg(not(test))]
+fn wait_for_health(app: &AppHandle, port: u16) -> bool {
+    for _ in 0..HEALTH_POLL_ATTEMPTS {
+        if is_sidecar_healthy(port) {
+            return true;
+        }
+        if app.state::<SidecarState>().is_shutting_down()
+            || app.state::<SidecarState>().has_exited()
+        {
+            return false;
+        }
+        std::thread::sleep(HEALTH_POLL_INTERVAL);
+    }
+    false
+}
+
+#[cfg(not(test))]
+fn navigate_main(app: &AppHandle, raw_url: &str) {
+    if let Some(win) = app.get_webview_window("main") {
+        if let Ok(url) = Url::parse(raw_url) {
+            let _ = win.navigate(url);
+        }
+    }
+}
+
+#[cfg(not(test))]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -381,36 +525,107 @@ pub fn run() {
             let _ = setup_tray(&handle);
 
             let resolution = resolve_port_from_env(env::var("SWEAT_HARNESS_PORT").ok().as_deref());
-            let port = resolution.port();
-            let already_up = resolution.allow_attach_existing() && is_sidecar_healthy(port);
+            let initial_port = resolution.port();
+            let already_up = resolution.allow_attach_existing() && is_sidecar_healthy(initial_port);
 
+            let mut launch_err: Option<String> = None;
             if !already_up {
-                match spawn_sidecar(&handle, port) {
+                match spawn_sidecar(&handle, initial_port) {
                     Ok(child) => {
                         handle.state::<SidecarState>().set_child(child);
                     }
                     Err(err) => {
-                        eprintln!("Sweat Harness sidecar launch error: {err}");
+                        append_sidecar_log(&format!("initial launch failed: {err}"));
+                        launch_err = Some(err);
                     }
                 }
             }
 
-            let target_url = sidecar_url(port);
             let handle_bg = handle.clone();
             std::thread::spawn(move || {
-                for _ in 0..HEALTH_POLL_ATTEMPTS {
-                    if is_sidecar_healthy(port) {
-                        if let Some(win) = handle_bg.get_webview_window("main") {
-                            if let Ok(url) = Url::parse(&target_url) {
-                                let _ = win.navigate(url);
-                            }
-                        }
+                let mut current_port = initial_port;
+                let mut tracker = RestartTracker::new(MAX_RESTARTS_IN_WINDOW, RESTART_WINDOW);
+
+                if let Some(err) = launch_err {
+                    let fallback = error_recovery_data_url(
+                        "Não foi possível iniciar o motor do Sweat Harness",
+                        &err,
+                        &sidecar_log_path(),
+                    );
+                    navigate_main(&handle_bg, &fallback);
+                    return;
+                }
+
+                if wait_for_health(&handle_bg, current_port) {
+                    navigate_main(&handle_bg, &sidecar_url(current_port));
+                } else if !handle_bg.state::<SidecarState>().is_shutting_down() {
+                    append_sidecar_log(&format!(
+                        "sidecar failed initial health check on port {current_port}"
+                    ));
+                    let fallback = error_recovery_data_url(
+                        "O Sweat Harness demorou para responder",
+                        "O processo local encerrou ou não abriu a porta HTTP esperada.",
+                        &sidecar_log_path(),
+                    );
+                    navigate_main(&handle_bg, &fallback);
+                }
+
+                if already_up {
+                    return;
+                }
+
+                // Watchdog: if the sidecar exits unexpectedly while the window is still open,
+                // restart it automatically instead of leaving a dead/blank window.
+                loop {
+                    std::thread::sleep(WATCHDOG_INTERVAL);
+                    let st = handle_bg.state::<SidecarState>();
+                    if st.is_shutting_down() {
                         return;
                     }
-                    if handle_bg.state::<SidecarState>().has_exited() {
-                        break;
+                    let Some(code) = st.take_exit_code() else {
+                        continue;
+                    };
+                    if st.is_shutting_down() {
+                        return;
                     }
-                    std::thread::sleep(HEALTH_POLL_INTERVAL);
+                    append_sidecar_log(&format!(
+                        "sidecar exited unexpectedly (code={code:?}); attempting recovery"
+                    ));
+                    if !tracker.record_and_allow(Instant::now()) {
+                        append_sidecar_log("restart budget exhausted; showing recovery notice");
+                        let fallback = error_recovery_data_url(
+                            "O motor do Sweat Harness foi encerrado inesperadamente",
+                            "Várias tentativas de reinício automático falharam. O app permaneceu aberto para você inspecionar o log.",
+                            &sidecar_log_path(),
+                        );
+                        navigate_main(&handle_bg, &fallback);
+                        return;
+                    }
+                    std::thread::sleep(tracker.backoff());
+                    if st.is_shutting_down() {
+                        return;
+                    }
+                    // Prefer the same port so bookmarks/proxy URL stay stable; fall back to a fresh port if busy.
+                    let next_port = if TcpListener::bind((DEFAULT_HOST, current_port)).is_ok() {
+                        current_port
+                    } else {
+                        allocate_ephemeral_port().unwrap_or(current_port)
+                    };
+                    match spawn_sidecar(&handle_bg, next_port) {
+                        Ok(child) => {
+                            st.set_child(child);
+                            current_port = next_port;
+                            if wait_for_health(&handle_bg, current_port) {
+                                append_sidecar_log(&format!(
+                                    "sidecar recovered on port {current_port}"
+                                ));
+                                navigate_main(&handle_bg, &sidecar_url(current_port));
+                            }
+                        }
+                        Err(err) => {
+                            append_sidecar_log(&format!("respawn failed: {err}"));
+                        }
+                    }
                 }
             });
 
@@ -500,5 +715,30 @@ mod tests {
     fn detects_readonly_install_dirs() {
         assert!(is_read_only_install_dir(Path::new(r"C:\Program Files\Sweat Harness")));
         assert!(!is_read_only_install_dir(Path::new(r"C:\Users\dev\Projects\app")));
+    }
+
+    #[test]
+    fn restart_tracker_caps_crash_loops_within_window() {
+        let mut tracker = RestartTracker::new(2, Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert!(tracker.record_and_allow(t0));
+        assert!(tracker.record_and_allow(t0 + Duration::from_secs(5)));
+        assert!(!tracker.record_and_allow(t0 + Duration::from_secs(10)));
+        assert!(tracker.record_and_allow(t0 + Duration::from_secs(66)));
+    }
+
+    #[test]
+    fn recovery_page_escapes_html_and_builds_data_url() {
+        let url = error_recovery_data_url("Falha <teste>", "a & b", Path::new(r"C:\tmp\sidecar.log"));
+        assert!(url.starts_with("data:text/html;charset=utf-8,"));
+        assert!(!url.contains("<teste>"));
+    }
+
+    #[test]
+    fn sidecar_state_marks_shutting_down_on_terminate() {
+        let st = SidecarState::default();
+        assert!(!st.is_shutting_down());
+        st.terminate();
+        assert!(st.is_shutting_down());
     }
 }

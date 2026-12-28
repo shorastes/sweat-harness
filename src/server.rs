@@ -320,7 +320,11 @@ async fn handle_connection(mut stream: TcpStream, state: ServerState) -> Result<
     let origin = req.headers.get("origin").cloned();
     let origin = origin.as_deref();
     // The token is only handed to the page over loopback; every other request must present it.
-    if req.method == "GET" && req.path == "/api/session" {
+    // Note: `GET /api/session?id=...` loads a saved conversation and must fall through to `route()`.
+    let wants_auth_token = req.method == "GET"
+        && (req.path == "/api/auth/token"
+            || (req.path == "/api/session" && !req.query.contains_key("id")));
+    if wants_auth_token {
         let remote = req.remote.is_none_or(|r| r.ip().is_loopback());
         let reply = if remote && is_allowed_caller(&req.headers, state.loopback) {
             Reply::json(200, &json!({ "ok": true, "token": state.api_token, "version": VERSION }))
@@ -1331,51 +1335,80 @@ async fn add_model_worker(state: &ServerState, body: &Value) -> Outcome {
 
 /// Applies the whole first-run wizard in one manifest edit: which agents to connect, the failover
 /// order, the default profile and the Ask/Turbo mode. Keys go through `/api/secrets` beforehand.
+/// When `skip: true`, marks `routing.configured = true` without overwriting existing workers/chain.
 async fn run_setup(state: &ServerState, body: &Value) -> Outcome {
+    let skip = body["skip"].as_bool().unwrap_or(false);
     let chain: Vec<String> = string_list(&body["chain"]);
     let profile = opt_text(body, "profile");
     let mode = opt_text(body, "mode");
     let lead = opt_text(body, "lead_worker");
     let path = state.manifest_path.read().await.clone();
-    state
-        .edit(&path, |own, merged| {
-            // Enable exactly what the wizard picked; a CLI that was detected but not chosen stays off.
-            for (id, w) in own.workers.iter_mut() {
-                if w.worker_type == "cli-bridge" {
-                    w.enabled = chain.iter().any(|c| c == id);
+    let final_chain = if skip {
+        let mut kept = Vec::new();
+        state
+            .edit(&path, |own, merged| {
+                own.routing.configured = true;
+                if let Some(p) = profile.clone() {
+                    if own.routing.default_profile.is_none() {
+                        own.routing.default_profile = Some(p);
+                    }
                 }
-            }
-            for id in &chain {
-                if let Some(w) = own.workers.get_mut(id) {
-                    w.enabled = true;
+                if let Some(m) = mode.clone() {
+                    if own.routing.default_mode.is_none() {
+                        own.routing.default_mode = Some(m);
+                    }
                 }
-            }
-            own.routing.default_chain = chain.clone();
-            own.routing.configured = true;
-            if let Some(p) = profile.clone() {
-                own.routing.default_profile = Some(p);
-            }
-            if let Some(m) = mode.clone() {
-                own.routing.default_mode = Some(m);
-            }
-            if let Some(l) = lead.clone() {
-                own.routing.lead_worker = Some(l);
-            }
-            if own.swarm.orchestrator.is_empty() {
-                own.swarm.orchestrator = chain
-                    .iter()
-                    .find(|id| merged.workers.get(*id).is_some_and(|w| w.worker_type == "cli-bridge"))
-                    .cloned()
-                    .or_else(|| chain.first().cloned())
-                    .unwrap_or_default();
-            }
-            if own.swarm.workers.is_empty() {
-                own.swarm.workers = chain.iter().take(3).cloned().collect();
-            }
-            Ok(())
-        })
-        .await?;
-    Ok(json!({ "ok": true, "chain": chain, "needs_setup": false }))
+                kept = if own.routing.default_chain.is_empty() {
+                    merged.routing.default_chain.clone()
+                } else {
+                    own.routing.default_chain.clone()
+                };
+                Ok(())
+            })
+            .await?;
+        kept
+    } else {
+        state
+            .edit(&path, |own, merged| {
+                // Enable exactly what the wizard picked; a CLI that was detected but not chosen stays off.
+                for (id, w) in own.workers.iter_mut() {
+                    if w.worker_type == "cli-bridge" {
+                        w.enabled = chain.iter().any(|c| c == id);
+                    }
+                }
+                for id in &chain {
+                    if let Some(w) = own.workers.get_mut(id) {
+                        w.enabled = true;
+                    }
+                }
+                own.routing.default_chain = chain.clone();
+                own.routing.configured = true;
+                if let Some(p) = profile.clone() {
+                    own.routing.default_profile = Some(p);
+                }
+                if let Some(m) = mode.clone() {
+                    own.routing.default_mode = Some(m);
+                }
+                if let Some(l) = lead.clone() {
+                    own.routing.lead_worker = Some(l);
+                }
+                if own.swarm.orchestrator.is_empty() {
+                    own.swarm.orchestrator = chain
+                        .iter()
+                        .find(|id| merged.workers.get(*id).is_some_and(|w| w.worker_type == "cli-bridge"))
+                        .cloned()
+                        .or_else(|| chain.first().cloned())
+                        .unwrap_or_default();
+                }
+                if own.swarm.workers.is_empty() {
+                    own.swarm.workers = chain.iter().take(3).cloned().collect();
+                }
+                Ok(())
+            })
+            .await?;
+        chain
+    };
+    Ok(json!({ "ok": true, "chain": final_chain, "needs_setup": false, "skipped": skip }))
 }
 
 async fn probe(state: &ServerState, manifest: &HarnessManifest, body: &Value) -> Outcome {
@@ -2728,5 +2761,132 @@ mod tests {
         assert!(read_safe_workspace_file(&ws, "../secret.txt").is_err());
         assert!(read_safe_workspace_file(&ws, &dir.join("secret.txt").to_string_lossy()).is_err());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn http_get_session_with_id_returns_saved_messages_not_auth_token() {
+        let _home = test_home();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(new_id("sweat_http_sess"));
+            fs::create_dir_all(&dir).unwrap();
+            let mut st = state(&dir);
+            st.api_token = "tok_test_123456".into();
+            let sid = "sess_1a2bb3f9083_7310353376f7bbc1";
+            let mut rec = new_session(&dir, "Conversa salva", "default-coder");
+            rec.id = sid.into();
+            rec.messages.push(crate::store::SessionMessage {
+                id: "m1".into(),
+                role: "user".into(),
+                content: "Olá, tudo bem?".into(),
+                created_at_ms: now_epoch_ms(),
+                ..Default::default()
+            });
+            rec.messages.push(crate::store::SessionMessage {
+                id: "m2".into(),
+                role: "assistant".into(),
+                content: "Tudo ótimo! Como posso ajudar?".into(),
+                created_at_ms: now_epoch_ms(),
+                worker: Some("codex-sub".into()),
+                ..Default::default()
+            });
+            st.store.save_session(&rec).unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let roundtrip = |raw_req: String| {
+                let st = st.clone();
+                async move {
+                    let srv = tokio::spawn(async move {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let _ = handle_connection(stream, st).await;
+                        listener
+                    });
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    client.write_all(raw_req.as_bytes()).await.unwrap();
+                    let mut buf = Vec::new();
+                    client.read_to_end(&mut buf).await.unwrap();
+                    let listener = srv.await.unwrap();
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+                    let status: u16 = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let json: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                    (listener, status, json)
+                }
+            };
+
+            // 1. Token endpoint returns the per-launch token.
+            let (listener, status, body) = roundtrip(format!(
+                "GET /api/auth/token HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\n\r\n",
+                addr.port(),
+                addr.port()
+            ))
+            .await;
+            assert_eq!(status, 200);
+            assert_eq!(body["token"], "tok_test_123456");
+
+            // 2. GET /api/session?id=... with Bearer token returns the actual session + messages!
+            let srv = tokio::spawn({
+                let st = st.clone();
+                async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let _ = handle_connection(stream, st).await;
+                }
+            });
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /api/session?id={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nAuthorization: Bearer tok_test_123456\r\n\r\n",
+                sid,
+                addr.port(),
+                addr.port()
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            client.read_to_end(&mut buf).await.unwrap();
+            srv.await.unwrap();
+            let text = String::from_utf8_lossy(&buf);
+            let (head, raw_body) = text.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "{}", head);
+            let parsed: Value = serde_json::from_str(raw_body).unwrap();
+            assert_eq!(parsed["ok"], true);
+            assert_eq!(parsed["session"]["id"], sid);
+            assert_eq!(parsed["session"]["messages"].as_array().unwrap().len(), 2);
+            assert_eq!(parsed["session"]["messages"][0]["content"], "Olá, tudo bem?");
+            assert_eq!(parsed["session"]["messages"][1]["content"], "Tudo ótimo! Como posso ajudar?");
+            let _ = fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn setup_skip_marks_configured_without_disabling_existing_workers() {
+        let _home = test_home();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(new_id("sweat_srv_skip"));
+            fs::create_dir_all(&dir).unwrap();
+            let global = global_manifest_path();
+            fs::create_dir_all(global.parent().unwrap()).unwrap();
+            fs::write(
+                &global,
+                "workers:\n  codex-sub: {type: cli-bridge, command: codex}\nrouting:\n  default_chain: [codex-sub]\n",
+            )
+            .unwrap();
+            let st = state(&dir);
+            let (s, v) = call(&st, "POST", "/api/setup", json!({ "skip": true })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(v["needs_setup"], false);
+            assert_eq!(v["skipped"], true);
+            let m = st.manifest.read().await.clone();
+            assert!(m.routing.configured);
+            assert!(m.workers["codex-sub"].enabled);
+            assert_eq!(m.routing.default_chain, ["codex-sub"]);
+            let _ = fs::remove_dir_all(dir);
+        });
     }
 }

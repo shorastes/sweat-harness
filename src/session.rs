@@ -189,6 +189,8 @@ pub async fn run_session_turn(
         if let Some(m) = session.messages.last_mut() {
             m.snapshot = Some(snap.clone());
         }
+        session.updated_at_ms = now_epoch_ms();
+        let _ = store.save_session(&session);
         store.emit(
             "snapshot.captured",
             Some(session_id.clone()),
@@ -320,6 +322,10 @@ pub async fn run_session_turn(
                 worker: outcome.attempts.last().map(|a| a.worker_id.clone()),
                 ..Default::default()
             });
+            session.attempts = all_attempts.clone();
+            session.failover_timeline = timeline.clone();
+            session.updated_at_ms = now_epoch_ms();
+            let _ = store.save_session(&session);
             break;
         }
 
@@ -337,6 +343,10 @@ pub async fn run_session_turn(
             worker: Some(outcome.winner_worker.clone()),
             ..Default::default()
         });
+        session.attempts = all_attempts.clone();
+        session.failover_timeline = timeline.clone();
+        session.updated_at_ms = now_epoch_ms();
+        store.save_session(&session)?;
 
         // If no tool calls were requested, this turn is complete
         if outcome.tool_calls.is_empty() {
@@ -370,6 +380,8 @@ pub async fn run_session_turn(
                 images: generated_image(&tr),
                 ..Default::default()
             });
+            session.updated_at_ms = now_epoch_ms();
+            store.save_session(&session)?;
 
             if tr.needs_approval {
                 paused_for_approval = true;

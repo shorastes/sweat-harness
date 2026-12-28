@@ -64,7 +64,9 @@ pub fn truncate_utf8(text: &mut String, max_bytes: usize) -> bool {
     true
 }
 
-/// Writes through a sibling temp file so a crash never leaves a half-written config behind.
+/// Writes through a sibling temp file so a crash never leaves a half-written file behind.
+/// Retries the final rename briefly because Windows antivirus/indexers or concurrent readers
+/// can momentarily hold the target path open (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`).
 pub fn atomic_write(path: &std::path::Path, body: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -76,10 +78,29 @@ pub fn atomic_write(path: &std::path::Path, body: &[u8]) -> Result<(), String> {
     name.push(format!(".{}.tmp", crate::store::new_id("w")));
     let tmp = path.with_file_name(name);
     std::fs::write(&tmp, body).map_err(|e| format!("failed to write {}: {}", tmp.display(), e))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("failed to replace {}: {}", path.display(), e)
-    })
+    let mut last_err = None;
+    for attempt in 0..12u64 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let transient = matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                ) || matches!(e.raw_os_error(), Some(5 | 32 | 33));
+                last_err = Some(e);
+                if !transient || attempt == 11 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(format!(
+        "failed to replace {}: {}",
+        path.display(),
+        last_err.map(|e| e.to_string()).unwrap_or_else(|| "unknown error".into())
+    ))
 }
 
 #[cfg(test)]

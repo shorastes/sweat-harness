@@ -91,7 +91,10 @@
           </div>
 
           <div class="thread-group">
-            <div class="group-label">Conversas</div>
+            <div class="group-label group-label-row">
+              <span>Conversas</span>
+              <button type="button" class="group-add" id="btn-refresh-sessions" title="Atualizar lista de conversas" aria-label="Atualizar lista de conversas">↻</button>
+            </div>
             <div class="thread-list" id="threads-idle"></div>
           </div>
         </div>
@@ -106,6 +109,12 @@
 
       <!-- CENTER STAGE: CONVERSATIONAL TIMELINE + FLOATING COMPOSER -->
       <main class="center-stage">
+
+        <div class="conn-banner" id="conn-banner" role="status" hidden>
+          <span class="spinner-dot"></span>
+          <span id="conn-banner-text">Reconectando ao motor do Sweat Harness…</span>
+          <button type="button" class="link-btn" id="btn-reconnect-now">Tentar agora</button>
+        </div>
 
         <!-- Subtle vertical turn indicator dots on left edge -->
         <div class="turn-dots" id="turn-dots"></div>

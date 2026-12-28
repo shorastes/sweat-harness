@@ -3,10 +3,12 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 use crate::config::harness_data_dir;
+use crate::proc::atomic_write;
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -168,6 +170,7 @@ pub struct GeneratedImageRecord {
 pub struct HarnessStore {
     root: PathBuf,
     events_tx: broadcast::Sender<HarnessEvent>,
+    io_lock: Arc<Mutex<()>>,
 }
 
 impl HarnessStore {
@@ -183,7 +186,11 @@ impl HarnessStore {
         fs::create_dir_all(root.join("tool-outputs"))
             .map_err(|e| format!("failed to create tool-outputs dir: {}", e))?;
         let (events_tx, _) = broadcast::channel(8192);
-        Ok(Self { root, events_tx })
+        Ok(Self {
+            root,
+            events_tx,
+            io_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -217,20 +224,38 @@ impl HarnessStore {
     }
 
     pub fn save_session(&self, session: &SessionRecord) -> Result<(), String> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.session_path(&session.id);
-        let tmp = path.with_extension("json.tmp");
         let body = serde_json::to_string_pretty(session)
             .map_err(|e| format!("serialize session error: {}", e))?;
-        fs::write(&tmp, body).map_err(|e| format!("write session tmp error: {}", e))?;
-        fs::rename(&tmp, &path).map_err(|e| format!("rename session error: {}", e))?;
-        Ok(())
+        atomic_write(&path, body.as_bytes())
     }
 
     pub fn load_session(&self, id: &str) -> Result<SessionRecord, String> {
         let path = self.session_path(id);
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("session {} not found: {}", id, e))?;
-        serde_json::from_str(&raw).map_err(|e| format!("corrupt session {}: {}", id, e))
+        let mut last_err = None;
+        for attempt in 0..6u64 {
+            match fs::read_to_string(&path) {
+                Ok(raw) => {
+                    return serde_json::from_str(&raw)
+                        .map_err(|e| format!("corrupt session {}: {}", id, e));
+                }
+                Err(e) => {
+                    let transient = e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5 | 32 | 33));
+                    last_err = Some(e);
+                    if !transient || attempt == 5 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                }
+            }
+        }
+        Err(format!(
+            "session {} not found: {}",
+            id,
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        ))
     }
 
     pub fn delete_session(&self, id: &str) -> Result<(), String> {
@@ -322,12 +347,14 @@ impl HarnessStore {
     }
 
     pub fn save_probed_router(&self, rec: ProbedRouterRecord) -> Result<(), String> {
-        let mut map = self.load_probed_routers();
-        map.insert(rec.router_id.clone(), rec.clone());
-        let body = serde_json::to_string_pretty(&map)
-            .map_err(|e| format!("serialize router cache error: {}", e))?;
-        fs::write(self.router_cache_path(), body)
-            .map_err(|e| format!("write router cache error: {}", e))?;
+        {
+            let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.load_probed_routers();
+            map.insert(rec.router_id.clone(), rec.clone());
+            let body = serde_json::to_string_pretty(&map)
+                .map_err(|e| format!("serialize router cache error: {}", e))?;
+            atomic_write(&self.router_cache_path(), body.as_bytes())?;
+        }
         self.emit(
             "router.probed",
             None,
@@ -350,6 +377,7 @@ impl HarnessStore {
     }
 
     pub fn add_approval(&self, action: &str, resource: &str, effect: &str) -> Result<(), String> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut all = self.load_approvals();
         all.retain(|a| !(a.action == action && a.resource == resource));
         all.push(SavedApproval {
@@ -360,15 +388,15 @@ impl HarnessStore {
         });
         let body = serde_json::to_string_pretty(&all)
             .map_err(|e| format!("serialize approvals error: {}", e))?;
-        fs::write(self.approvals_path(), body)
-            .map_err(|e| format!("write approvals error: {}", e))
+        atomic_write(&self.approvals_path(), body.as_bytes())
     }
 
     pub fn remove_approval(&self, action: &str, resource: &str) -> Result<(), String> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut all = self.load_approvals();
         all.retain(|a| !(a.action == action && a.resource == resource));
         let body = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
-        crate::proc::atomic_write(&self.approvals_path(), body.as_bytes())
+        atomic_write(&self.approvals_path(), body.as_bytes())
     }
 
     // ---- Telemetry Log (JSONL) ----

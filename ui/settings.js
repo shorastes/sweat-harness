@@ -798,7 +798,7 @@ function localLlmBlock() {
       <div class="item-actions"><button type="button" class="btn btn-ghost sm" data-act="detect-local-llms">Procurar de novo</button></div></div>
     ${up.map((srv) => `<div class="item-row"><div class="item-main"><div><span class="mono strong">${esc(srv.label)}</span> <span class="muted-xs mono">${esc(srv.base_url)}</span> ${srv.models.length ? `<span class="badge ok">${srv.models.length} modelo(s)</span>` : `<span class="badge warn">sem modelos</span>`}</div>
       ${srv.models.length ? `<div class="muted-xs">${srv.models.slice(0, 6).map(esc).join(", ")}${srv.models.length > 6 ? "…" : ""}</div>` : `<div class="muted-xs">Baixe um modelo no servidor para usá-lo.</div>`}</div>
-      <div class="item-actions">${srv.models.length ? `<select class="mini-input" data-llm-model="${esc(srv.kind)}" aria-label="Modelo"><option value="">${esc(srv.models[0])}</option>${srv.models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("")}</select>${btn("add-local-llm", "Usar como worker", { kind: srv.kind, url: srv.base_url })} ` : ""}</div></div>`).join("")}
+      <div class="item-actions">${srv.models.length ? `<select class="mini-input" data-llm-model="${esc(srv.kind)}" aria-label="Modelo">${srv.models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("")}</select>${btn("add-local-llm", "Usar como worker", { kind: srv.kind, url: srv.base_url })} ` : ""}</div></div>`).join("")}
     ${down.length ? `<div class="muted-xs">Não encontrados: ${down.map((x) => `${esc(x.label)} (${esc(x.base_url)}) ${x.error ? "— " + esc(x.error) : ""}`).join(" · ")}</div>` : ""}</div>`;
 }
 

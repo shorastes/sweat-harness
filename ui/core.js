@@ -61,27 +61,59 @@ export function toast(title, detail = "", ok = true) {
 }
 
 let apiToken = null;
+let tokenPromise = null;
+
+export function currentToken() {
+  return apiToken || "";
+}
+
+export function resetSessionToken() {
+  apiToken = null;
+  tokenPromise = null;
+}
 
 /** The per-launch token the server hands to the local UI; other origins never receive it. */
-export async function sessionToken() {
-  if (apiToken === null) {
-    const resp = await fetch("/api/session");
-    const data = await resp.json().catch(() => ({}));
-    apiToken = data.token || "";
+export async function sessionToken(forceRefresh = false) {
+  if (forceRefresh) {
+    apiToken = null;
+    tokenPromise = null;
   }
-  return apiToken;
+  if (apiToken !== null && apiToken !== "") return apiToken;
+  if (!tokenPromise) {
+    tokenPromise = fetch("/api/auth/token", { cache: "no-store" })
+      .then((resp) => (resp.ok ? resp.json() : {}))
+      .catch(() => ({}))
+      .then((data) => {
+        apiToken = data.token || "";
+        return apiToken;
+      })
+      .finally(() => {
+        tokenPromise = null;
+      });
+  }
+  return tokenPromise;
 }
 
 export async function api(path, opts = {}) {
-  const init = { method: opts.method || (opts.body === undefined ? "GET" : "POST") };
-  init.headers = { Authorization: "Bearer " + (await sessionToken()) };
-  if (opts.body !== undefined) {
-    init.headers["Content-Type"] = "application/json";
-    init.body = JSON.stringify(opts.body);
-  }
+  const send = async (forceToken) => {
+    const init = {
+      method: opts.method || (opts.body === undefined ? "GET" : "POST"),
+      cache: "no-store",
+      headers: { Authorization: "Bearer " + (await sessionToken(forceToken)) },
+    };
+    if (opts.body !== undefined) {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(opts.body);
+    }
+    return fetch(path, init);
+  };
   let resp;
   try {
-    resp = await fetch(path, init);
+    resp = await send(false);
+    // If the sidecar restarted with a new per-launch token, refresh once and retry transparently.
+    if (resp.status === 401) {
+      resp = await send(true);
+    }
   } catch {
     throw new Error("o Sweat Harness não está respondendo");
   }
@@ -221,7 +253,10 @@ export function renderDiff(raw) {
     .join("\n");
 }
 
-export const imageUrl = (path) => `/api/image-file?path=${encodeURIComponent(path)}`;
+export const imageUrl = (path) => {
+  const tok = currentToken();
+  return `/api/image-file?path=${encodeURIComponent(path)}${tok ? `&token=${encodeURIComponent(tok)}` : ""}`;
+};
 
 export const options = (items, selected) =>
   items
