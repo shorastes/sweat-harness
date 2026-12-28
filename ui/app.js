@@ -36,6 +36,16 @@ async function loadSessions() {
   renderThreads();
 }
 
+async function loadProjects() {
+  try {
+    const { projects } = await api("/api/projects");
+    state.projects = projects || [];
+  } catch {
+    state.projects = [];
+  }
+  renderProjects();
+}
+
 async function loadSession(id = state.activeSessionId) {
   if (!id) {
     state.session = null;
@@ -103,7 +113,7 @@ async function loadFilesAndDiff() {
 
 async function loadAll() {
   try {
-    await Promise.all([loadStatus(), loadSessions(), loadProfiles(), loadModels(), loadTelemetry(), loadImages(), loadSwarms()]);
+    await Promise.all([loadStatus(), loadSessions(), loadProjects(), loadProfiles(), loadModels(), loadTelemetry(), loadImages(), loadSwarms()]);
     if (!state.activeSessionId) {
       const here = state.sessions.find((s) => s.workdir === state.status.workdir);
       if (here) state.activeSessionId = here.id;
@@ -360,6 +370,24 @@ function renderRunState() {
   renderThreads();
 }
 
+function sameDir(a, b) {
+  const norm = (p) => String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  return norm(a).toLowerCase() === norm(b).toLowerCase();
+}
+
+function renderProjects() {
+  const box = $("projects-list");
+  if (!box) return;
+  const list = state.projects || [];
+  box.innerHTML = list.length
+    ? list.map((p) => `<button type="button" class="project-item ${p.current ? "active" : ""} ${p.exists === false ? "missing" : ""}" data-act="open-project" data-path="${esc(p.path)}" title="${esc(p.path)}${p.exists === false ? " (pasta não encontrada)" : ""}">
+        <svg class="project-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+        <span class="project-name">${esc(p.name)}</span>
+        ${p.chats ? `<span class="project-count mono">${p.chats}</span>` : ""}
+      </button>`).join("")
+    : `<div class="muted-xs pad"><button type="button" class="link-btn" data-act="open-workdir-modal">Abrir uma pasta</button></div>`;
+}
+
 function renderThreads() {
   const isRunning = (s) => !!runOf(s.id);
   const item = (s) => {
@@ -373,11 +401,14 @@ function renderThreads() {
       <button class="thread-del" data-act="delete-thread" data-id="${esc(s.id)}" data-confirm="Excluir?" title="Excluir conversa">✕</button>
     </div>`;
   };
-  const running = state.sessions.filter(isRunning);
-  const idle = state.sessions.filter((s) => !isRunning(s));
+  // Like Codex: the list shows the conversations of the open project folder.
+  const here = state.status ? state.status.workdir : "";
+  const mine = here ? state.sessions.filter((s) => sameDir(s.workdir, here)) : state.sessions;
+  const running = mine.filter(isRunning);
+  const idle = mine.filter((s) => !isRunning(s));
   $("group-running-wrap").hidden = running.length === 0;
   $("threads-running").innerHTML = running.map(item).join("");
-  $("threads-idle").innerHTML = idle.map(item).join("") || `<div class="muted-xs pad">Nenhuma conversa ainda.</div>`;
+  $("threads-idle").innerHTML = idle.map(item).join("") || `<div class="muted-xs pad">Nenhuma conversa neste projeto ainda.</div>`;
   const cur = state.sessions.find((s) => s.id === state.activeSessionId);
   $("crumb-thread-title").textContent = (cur && cur.title) || "Nova conversa";
 }
@@ -719,7 +750,7 @@ function submitChat(job) {
   startChat(job, state.activeSessionId);
 }
 
-export async function launchSwarm(goal, merge) {
+export async function launchSwarm(goal, merge, extra = {}) {
   if (swarmRun()) return toast("Já existe um Swarm em execução", "", false);
   const run_id = newRunId();
   selectPanel("swarm");
@@ -727,7 +758,7 @@ export async function launchSwarm(goal, merge) {
   renderSwarmPanel();
   renderRunState();
   try {
-    await api("/api/swarm", { body: { goal, merge, run_id, auto_approve: $("composer-mode").value === "turbo" } });
+    await api("/api/swarm", { body: { goal, merge, run_id, auto_approve: $("composer-mode").value === "turbo", ...extra } });
   } catch (err) {
     state.runs.delete(run_id);
     renderSwarmPanel();
@@ -891,6 +922,19 @@ Object.assign(actions, {
   "open-recent": (el) => switchWorkdir(el.dataset.path),
   "workdir-go": () => switchWorkdir($("m-workdir").value.trim()),
   "cancel-run": (el) => api("/api/run/cancel", { raw: true, body: { run_id: el.dataset.id } }),
+  "open-project": async (el) => {
+    const path = el.dataset.path || "";
+    if (!path || (state.status && sameDir(path, state.status.workdir))) {
+      newThread();
+      return;
+    }
+    try {
+      await switchWorkdir(path);
+    } catch (err) {
+      toast("Não foi possível abrir o projeto", err.message, false);
+    }
+  },
+  "open-workdir-modal": () => openWorkdirModal(),
   "swarm-merge": async (el) => {
     const { swarm } = await api("/api/swarm/merge", { body: { swarm_id: el.dataset.id, task_id: el.dataset.task } });
     toast("Resultado da mesclagem", swarm.merge_summary, swarm.merged);
@@ -1017,6 +1061,8 @@ click("btn-toggle-right", () => toggle("right-rail"));
 click("btn-new-thread", newThread);
 click("btn-switch-workdir", openWorkdirModal);
 click("btn-open-folder-modal", openWorkdirModal);
+if ($("btn-add-project")) $("btn-add-project").addEventListener("click", openWorkdirModal);
+on("workdir.changed", () => { loadProjects(); renderThreads(); });
 click("btn-open-swarm-modal", openSwarm);
 click("btn-launch-swarm-inline", openSwarm);
 click("btn-open-forge-modal", openForge);

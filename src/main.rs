@@ -465,6 +465,7 @@ async fn main() -> ExitCode {
                 &goal,
                 None,
                 flags.merge,
+                &Default::default(),
             )
             .await
             {

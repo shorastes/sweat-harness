@@ -665,6 +665,44 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
             json!({ "ok": true, "result": out })
         }
         ("GET", "/api/workdirs") => json!({ "ok": true, "current": workdir.to_string_lossy(), "recent": load_recents(store) }),
+        ("GET", "/api/projects") => {
+            // Folders the user opened or chatted in, Codex-style: one project per folder.
+            let cur = clean_dir(&workdir).to_string_lossy().to_string();
+            let sessions = store.list_sessions(500);
+            // (chats, last_used_ms); a folder with no chats still appears if it was opened before.
+            let mut map: std::collections::BTreeMap<String, (u64, u64)> = std::collections::BTreeMap::new();
+            for s in &sessions {
+                if !s.workdir.trim().is_empty() {
+                    let dir = clean_dir(Path::new(&s.workdir)).to_string_lossy().to_string();
+                    let e = map.entry(dir).or_insert((0u64, 0u64));
+                    e.0 += 1;
+                    e.1 = e.1.max(s.updated_at_ms);
+                }
+            }
+            for d in load_recents(store) {
+                map.entry(clean_dir(Path::new(&d)).to_string_lossy().to_string()).or_insert((0u64, 0u64));
+            }
+            map.entry(cur.clone()).or_insert((0u64, 0u64));
+            let mut projects: Vec<Value> = map
+                .into_iter()
+                .map(|(path, (chats, last_ms))| {
+                    let p = PathBuf::from(&path);
+                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
+                    json!({
+                        "name": name, "path": path, "chats": chats, "last_used_ms": last_ms,
+                        "exists": p.is_dir(), "current": path == cur,
+                    })
+                })
+                .collect();
+            projects.sort_by(|a, b| {
+                let ac = a["current"] == true;
+                let bc = b["current"] == true;
+                bc.cmp(&ac)
+                    .then(b["last_used_ms"].as_u64().cmp(&a["last_used_ms"].as_u64()))
+                    .then(a["path"].as_str().cmp(&b["path"].as_str()))
+            });
+            json!({ "ok": true, "current": cur, "projects": projects })
+        }
         ("POST", "/api/workdir") => {
             let raw = required(body, "path")?;
             let dir = expand_tilde(raw.trim_matches('"'));
@@ -844,11 +882,17 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
                 Some(v) => Some(serde_json::from_value(v.clone()).map_err(bad)?),
                 None => None,
             };
+            let options: crate::swarm::SwarmOptions = serde_json::from_value(serde_json::json!({
+                "workers": string_list(&body["workers"]),
+                "count": body["count"].as_u64().map(|n| n as usize),
+                "max_parallel": body["max_parallel"].as_u64().map(|n| n as usize),
+            }))
+            .unwrap_or_default();
             let ctx = state.start("swarm", body, None, &goal)?;
             let run = launch(&ctx, "swarm", {
                 let ctx = ctx.clone();
                 async move {
-                    let res = run_universal_swarm(&ctx, &manifest, &workdir, &goal, tasks, merge).await?;
+                    let res = run_universal_swarm(&ctx, &manifest, &workdir, &goal, tasks, merge, &options).await?;
                     save_run(ctx.store.root(), &res)?;
                     serde_json::to_value(res).map_err(|e| e.to_string())
                 }
@@ -1653,7 +1697,7 @@ async fn config_api(state: &ServerState, req: &Request, body: &Value) -> Result<
                     s.workers = pool.unwrap_or(std::mem::take(&mut s.workers));
                     s.isolation = isolation.unwrap_or(std::mem::take(&mut s.isolation));
                     if let Some(n) = body["max_parallel"].as_u64() {
-                        s.max_parallel = n.clamp(1, 16) as usize;
+                        s.max_parallel = n.clamp(1, crate::swarm::SWARM_MAX_LANES as u64) as usize;
                     }
                     if let Some(b) = body["review_diffs"].as_bool() {
                         s.review_diffs = b;
@@ -2348,6 +2392,78 @@ mod tests {
             assert_eq!(status, 200);
             assert_eq!(body["decision"], "deny");
             let _ = fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn projects_list_folders_from_sessions_and_recents_with_chat_counts() {
+        let _home = test_home();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let root = std::env::temp_dir().join(new_id("sweat_projects"));
+            let proj_a = root.join("alpha");
+            let proj_b = root.join("beta");
+            fs::create_dir_all(&proj_a).unwrap();
+            fs::create_dir_all(&proj_b).unwrap();
+            let st = state(&proj_a);
+            for (dir, title) in [(&proj_a, "a1"), (&proj_a, "a2"), (&proj_b, "b1")] {
+                let mut s = new_session(dir, title, "default-coder");
+                s.updated_at_ms = now_epoch_ms();
+                st.store.save_session(&s).unwrap();
+            }
+            save_recent(&st.store, &proj_b);
+            let (status, v) = call(&st, "GET", "/api/projects", json!({})).await;
+            assert_eq!(status, 200, "{}", v);
+            let projects = v["projects"].as_array().unwrap();
+            // The open folder comes first, then the most recently used.
+            let cur = clean_dir(&proj_a).to_string_lossy().to_string();
+            assert_eq!(projects[0]["path"], cur.as_str());
+            assert_eq!(projects[0]["current"], true);
+            assert_eq!(projects[0]["chats"], 2);
+            let other = projects.iter().find(|p| p["name"] == "beta").unwrap();
+            assert_eq!(other["chats"], 1);
+            assert_eq!(other["current"], false);
+            assert_eq!(other["exists"], true);
+            // Opening the other project makes it current in the list.
+            assert_eq!(call(&st, "POST", "/api/workdir", json!({ "path": proj_b.to_string_lossy() })).await.0, 200);
+            let (_, v2) = call(&st, "GET", "/api/projects", json!({})).await;
+            assert_eq!(v2["projects"][0]["name"], "beta");
+            assert_eq!(v2["projects"][0]["current"], true);
+            let _ = fs::remove_dir_all(root);
+        });
+    }
+
+    #[test]
+    fn swarm_accepts_a_single_worker_and_a_fixed_process_count() {
+        let _home = test_home();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let root = std::env::temp_dir().join(new_id("sweat_swarm_opts"));
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("a.txt"), "a\n").unwrap();
+            let st = state(&root);
+            let script = "echo SWARM_LANE_OK";
+            let (cmd, args): (&str, Vec<&str>) = if cfg!(windows) {
+                ("powershell", vec!["-NoProfile", "-Command", script])
+            } else {
+                ("sh", vec!["-c", script])
+            };
+            let (ws, wv) = call(&st, "POST", "/api/config/worker", json!({
+                "id": "same", "type": "cli-bridge", "preset": "custom", "command": cmd, "args": args, "create": true
+            })).await;
+            assert_eq!(ws, 200, "{}", wv);
+            let (status, v) = call(&st, "POST", "/api/swarm", json!({
+                "goal": "fazer algo", "workers": ["same"], "count": 3, "merge": false, "wait": true, "auto_approve": true
+            })).await;
+            assert_eq!(status, 200, "{}", v);
+            let res = &v["result"];
+            let lanes = res["workers"].as_array().unwrap();
+            assert_eq!(lanes.len(), 3, "{}", v);
+            assert!(lanes.iter().all(|w| w["assigned_worker"] == "same"), "{}", v);
+            assert!(lanes.iter().all(|w| w["title"].as_str().unwrap().contains("Tarefa completa")), "{}", v);
+            // Every lane ran on the chosen worker (the same model), not the manifest pool.
+            assert!(lanes.iter().all(|w| w["winner_worker"] == "same"), "{}", v);
+            let _ = fs::remove_dir_all(root);
         });
     }
 

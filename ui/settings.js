@@ -242,7 +242,8 @@ const PANES = {
         <div class="row-2">${field("Orquestrador", `<select name="orchestrator">${workerOptions(s.orchestrator, "Primeiro do pool")}</select>`, "Divide o objetivo em subtarefas.")}
         ${field("Isolamento", `<select name="isolation">${options([["git-worktree", "Git worktree"], ["subdir", "Cópia da pasta"]], s.isolation)}</select>`, "Sem um repositório Git com commits, a cópia é usada.")}</div>
         <fieldset class="pool"><legend>Pool de workers</legend>${Object.keys(workers()).map((id) => check(`pool:${id}`, id, (s.workers || []).includes(id))).join("") || empty("Nenhum worker.")}</fieldset>
-        <label class="inline-field">Execuções simultâneas <input name="max_parallel" type="number" min="1" max="16" value="${s.max_parallel || 4}" /></label>
+        <label class="inline-field">Execuções simultâneas <input name="max_parallel" type="number" min="1" max="64" value="${s.max_parallel || 4}" /></label>
+        <div class="muted-xs">Acima de 3 ou 4 ao mesmo tempo pode causar travamentos e consumir muitos tokens.</div>
         ${check("review_diffs", "O revisor de diff precisa aprovar cada lane antes da mesclagem", s.review_diffs !== false)}
       </form>`;
   },
@@ -847,13 +848,36 @@ Object.assign(actions, {
 
 export function openSwarm() {
   const s = manifest().swarm || {};
+  const enabled = Object.entries(workers()).filter(([, w]) => w.enabled !== false);
+  const pool = enabled.length ? enabled : Object.entries(workers());
+  const sameOptions = [["", "Cada um do pool (" + ((s.workers || []).join(", ") || "cadeia de failover") + ")"]]
+    .concat(pool.map(([id, w]) => [id, id + " · " + (w.model || w.preset || w.command || w.type)]));
   openModal(
     "Universal Swarm",
     `${field("Objetivo", `<textarea id="m-goal" rows="4" placeholder="Ex.: criar o endpoint de busca, os testes e a documentação"></textarea>`, "O orquestrador divide o trabalho; cada worker edita uma cópia isolada.")}
+     <div class="row-2">
+       ${field("Modelo / worker", `<select id="m-swarm-worker">${options(sameOptions, "")}</select>`, "Escolha um worker para todos usarem o mesmo modelo, ou deixe o pool misto.")}
+       ${field("Processos (lanes)", `<input id="m-swarm-count" type="number" min="0" max="64" step="1" value="0" inputmode="numeric" />`, "0 = o orquestrador decide (1 a 5). 1 a 64 = N cópias da mesma tarefa, com o mesmo prompt.")}
+     </div>
      <div class="muted-xs">Pool: ${esc((s.workers || []).join(", ") || "cadeia de failover")} · até ${s.max_parallel || 4} em paralelo · ${btn("settings-open", "alterar", { tab: "swarm" }, "link-btn")}</div>
+     <div id="m-swarm-warn" class="muted-xs bad" role="alert" hidden></div>
      ${check("merge", "Mesclar sozinho no fim o que for concluído (e aprovado pelo revisor, se houver)", false, 'id="m-merge"')}
      <div class="btn-row"><button class="btn btn-ghost" data-act="close-modal">Cancelar</button><button class="btn btn-primary" data-act="swarm-go">Iniciar</button></div>`
   );
+  const countEl = $("m-swarm-count");
+  const warnEl = $("m-swarm-warn");
+  const refreshWarn = () => {
+    const n = Math.max(0, Math.min(64, Number(countEl.value || 0) || 0));
+    const same = !!$("m-swarm-worker").value;
+    const heavy = n >= 3 || (same && n >= 2);
+    warnEl.hidden = !heavy;
+    warnEl.textContent = n >= 8
+      ? `⚠ ${n} processos em paralelo podem travar o computador, esgotar a memória e gastar muitos tokens. Só continue se tiver certeza (até ${s.max_parallel || 4} rodam ao mesmo tempo).`
+      : `⚠ Várias cópias${same ? " do mesmo modelo" : ""} em paralelo podem causar travamentos e consumir muitos tokens.`;
+  };
+  countEl.addEventListener("input", refreshWarn);
+  $("m-swarm-worker").addEventListener("change", refreshWarn);
+  refreshWarn();
 }
 
 actions["settings-open"] = (el) => openSettings(el.dataset.tab);
@@ -861,8 +885,14 @@ actions["swarm-go"] = async () => {
   const goal = $("m-goal").value.trim();
   if (!goal) return toast("Descreva o objetivo", "", false);
   const merge = $("m-merge").checked;
+  const worker = $("m-swarm-worker").value;
+  const count = Math.max(0, Math.min(64, Number($("m-swarm-count").value || 0) || 0));
+  if (count >= 3 || (worker && count >= 2)) {
+    const fine = window.confirm(`Iniciar ${count} processos em paralelo${worker ? " com o mesmo modelo (" + worker + ")" : ""}?\n\nIsso pode causar travamentos, esgotar a memória e consumir muitos tokens.`);
+    if (!fine) return;
+  }
   closeModal();
-  await launchSwarm(goal, merge);
+  await launchSwarm(goal, merge, Object.assign({}, worker ? { workers: [worker] } : {}, count > 0 ? { count } : {}));
 };
 
 // ---- Image gallery ----

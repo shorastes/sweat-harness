@@ -21,6 +21,22 @@ const COPY_MAX_FILES: usize = 5_000;
 const COPY_MAX_BYTES: u64 = 200 * 1024 * 1024;
 const COPY_SKIP: &[&str] = &[".git", ".sweat-tmp", "node_modules", "target", ".venv", ".blood"];
 
+/// Per-run overrides chosen in the launcher UI (or CLI). Missing fields fall back to the manifest.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SwarmOptions {
+    /// Restrict the pool to these workers (empty = manifest pool / failover chain).
+    pub workers: Vec<String>,
+    /// How many lanes to run. When set, the orchestrator plan is not used and every lane gets the
+    /// same goal in its own copy, so N identical processes compete on the same task.
+    pub count: Option<usize>,
+    /// Concurrency cap for this run (lane semaphore); falls back to `swarm.max_parallel`.
+    pub max_parallel: Option<usize>,
+}
+
+/// Hard ceiling for lanes in one run: each lane is a full copy/worktree plus a model process.
+pub const SWARM_MAX_LANES: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwarmSubtask {
     pub id: String,
@@ -113,14 +129,16 @@ pub async fn run_universal_swarm(
     goal: &str,
     explicit_tasks: Option<Vec<SwarmSubtask>>,
     auto_merge: bool,
+    options: &SwarmOptions,
 ) -> Result<SwarmRunResult, String> {
     if goal.trim().is_empty() {
         return Err("informe o objetivo do Swarm".into());
     }
-    let pool = worker_pool(manifest);
+    let pool = worker_pool_with(manifest, &options.workers);
     if pool.is_empty() {
         return Err("nenhum worker ativo no pool do Swarm".into());
     }
+    let fixed_count = options.count.map(|n| n.clamp(1, SWARM_MAX_LANES));
     let usable = |id: &str| manifest.workers.get(id).is_some_and(|w| w.enabled);
     let orchestrator = if usable(&manifest.swarm.orchestrator) {
         manifest.swarm.orchestrator.clone()
@@ -133,8 +151,11 @@ pub async fn run_universal_swarm(
         json!({ "swarm_id": swarm_id, "orchestrator": orchestrator, "goal": goal }),
     );
 
-    let subtasks = match explicit_tasks {
-        Some(list) if !list.is_empty() => list,
+    let subtasks = match (explicit_tasks, fixed_count) {
+        (Some(list), _) if !list.is_empty() => list,
+        // Fixed N lanes: everyone gets the same goal, so the user picks "same model, N processes"
+        // and every lane competes on the whole task.
+        (_, Some(n)) => fixed_lanes(&pool, goal, n),
         _ => plan_subtasks(ctx, manifest, workdir, &orchestrator, goal, &pool).await,
     };
     if ctx.cancel.is_cancelled() {
@@ -148,7 +169,11 @@ pub async fn run_universal_swarm(
         ignore_lane_dir(workdir);
     }
 
-    let slots = Arc::new(tokio::sync::Semaphore::new(manifest.swarm.max_parallel.clamp(1, 16)));
+    let parallelism = options
+        .max_parallel
+        .unwrap_or(manifest.swarm.max_parallel)
+        .clamp(1, SWARM_MAX_LANES);
+    let slots = Arc::new(tokio::sync::Semaphore::new(parallelism));
     let mut handles = Vec::new();
     for (idx, task) in subtasks.into_iter().enumerate() {
         let mut lane_ctx = ctx.clone();
@@ -205,10 +230,15 @@ pub async fn run_universal_swarm(
     Ok(result)
 }
 
-/// Swarm pool restricted to enabled workers; empty selection means the failover chain.
-fn worker_pool(manifest: &HarnessManifest) -> Vec<String> {
+/// Swarm pool restricted to enabled workers; an explicit run selection wins over the manifest pool,
+/// and an empty selection means the failover chain.
+fn worker_pool_with(manifest: &HarnessManifest, requested: &[String]) -> Vec<String> {
     let usable = |id: &&String| manifest.workers.get(*id).is_some_and(|w| w.enabled);
     let pick = |ids: &[String]| ids.iter().filter(usable).cloned().collect::<Vec<_>>();
+    let chosen = pick(requested);
+    if !chosen.is_empty() {
+        return chosen;
+    }
     let pool = pick(&manifest.swarm.workers);
     if !pool.is_empty() {
         return pool;
@@ -481,6 +511,21 @@ async fn plan_subtasks(
         prompt: goal.to_string(),
         files: vec![],
     }]
+}
+
+/// N lanes with the same goal. With one worker in the pool every lane uses that same model/program;
+/// with several, they are handed out round-robin. `n` is clamped to [1, SWARM_MAX_LANES].
+fn fixed_lanes(pool: &[String], goal: &str, n: usize) -> Vec<SwarmSubtask> {
+    let n = n.clamp(1, SWARM_MAX_LANES);
+    (1..=n)
+        .map(|i| SwarmSubtask {
+            id: format!("t{}", i),
+            title: if n == 1 { "Tarefa completa".into() } else { format!("Tarefa completa ({}/{})", i, n) },
+            worker: pool[(i - 1) % pool.len()].clone(),
+            prompt: goal.to_string(),
+            files: vec![],
+        })
+        .collect()
 }
 
 fn parse_subtasks(raw: &str, pool: &[String]) -> Option<Vec<SwarmSubtask>> {
@@ -866,6 +911,34 @@ mod tests {
         merge_swarm(&mut run, Some(&id));
         assert!(run.merged, "{}", run.merge_summary);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fixed_count_lanes_use_the_same_worker_and_goal() {
+        let same = vec!["codex-sub".to_string()];
+        let lanes = fixed_lanes(&same, "criar endpoint", 5);
+        assert_eq!(lanes.len(), 5);
+        assert!(lanes.iter().all(|t| t.worker == "codex-sub" && t.prompt == "criar endpoint"));
+        assert_ne!(lanes[0].id, lanes[4].id);
+        assert_eq!(fixed_lanes(&same, "x", 0).len(), 1);
+        assert_eq!(fixed_lanes(&same, "x", 999).len(), SWARM_MAX_LANES);
+        let mixed = vec!["a".to_string(), "b".to_string()];
+        let round = fixed_lanes(&mixed, "x", 3);
+        assert_eq!((round[0].worker.as_str(), round[1].worker.as_str(), round[2].worker.as_str()), ("a", "b", "a"));
+    }
+
+    #[test]
+    fn run_worker_selection_overrides_the_manifest_pool() {
+        let mut m = HarnessManifest::default();
+        for id in ["a", "b", "c"] {
+            m.workers.insert(id.into(), crate::config::WorkerConfig { worker_type: "api".into(), model: Some(format!("m-{id}")), enabled: true, ..Default::default() });
+        }
+        m.swarm.workers = vec!["a".into(), "b".into(), "c".into()];
+        // Same model for every lane: a single chosen worker.
+        assert_eq!(worker_pool_with(&m, &["b".into()]), vec!["b".to_string()]);
+        // No choice: the manifest pool; an unknown/disabled name is ignored.
+        assert_eq!(worker_pool_with(&m, &[]), vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+        assert_eq!(worker_pool_with(&m, &["zzz".into()]), vec!["a".to_string(), "b".to_string(), "c".to_string()]);
     }
 
     #[test]

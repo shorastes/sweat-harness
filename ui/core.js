@@ -5,6 +5,7 @@ export const $ = (id) => document.getElementById(id);
 export const state = {
   status: null,
   sessions: [],
+  projects: [], // folders opened as projects (Codex-style)
   session: null, // full record of the open conversation
   activeSessionId: null,
   profiles: [],
