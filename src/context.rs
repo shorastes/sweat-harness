@@ -177,6 +177,16 @@ pub fn analyze_context_usage(
     }
 }
 
+/// Returns true when a Sweat Hub item's `targets` list applies to Sweat Harness
+/// (empty `targets` means global / all agents).
+pub fn targets_harness(targets: &[String]) -> bool {
+    targets.is_empty()
+        || targets.iter().any(|t| {
+            let l = t.trim().to_ascii_lowercase();
+            l == "harness" || l == "sweat-harness" || l == "sweat_harness" || l == "all"
+        })
+}
+
 /// Dynamic Context Loading (Part 2.5):
 /// Scores Sweat Hub skills/instructions installed in `sweat.yaml` / `~/.sweat/packages/`
 /// against the active prompt keywords so only relevant items are injected (saving tokens).
@@ -190,14 +200,14 @@ pub fn load_dynamic_context(
 
     let mut scored_skills: Vec<(usize, ContextItem, String)> = Vec::new();
     for sk in &manifest.skills {
-        if !sk.enabled {
+        if !sk.enabled || !targets_harness(&sk.targets) {
             continue;
         }
         let score = score_relevance(&prompt_tokens, &sk.id, sk.description.as_deref(), &sk.tags);
         if score == 0 && !prompt_tokens.is_empty() {
             continue;
         }
-        let body = read_item_markdown(&packages_root, &sk.id, sk.path.as_deref());
+        let body = read_item_markdown_from_root(&packages_root, sk);
         let chars = body.len();
         let tokens = estimate_tokens(&body);
         scored_skills.push((
@@ -218,10 +228,10 @@ pub fn load_dynamic_context(
     let mut appendix = String::new();
 
     for ins in &manifest.instructions {
-        if !ins.enabled {
+        if !ins.enabled || !targets_harness(&ins.targets) {
             continue;
         }
-        let body = read_item_markdown(&packages_root, &ins.id, ins.path.as_deref());
+        let body = read_item_markdown_from_root(&packages_root, ins);
         if body.is_empty() {
             continue;
         }
@@ -246,7 +256,7 @@ pub fn load_dynamic_context(
     let selected_mcps: Vec<String> = manifest
         .mcp_servers
         .iter()
-        .filter(|m| m.enabled)
+        .filter(|m| m.enabled && targets_harness(&m.targets))
         .map(|m| m.id.clone())
         .collect();
 
@@ -267,21 +277,86 @@ pub fn load_dynamic_context(
     }
 }
 
-fn read_item_markdown(packages_root: &Path, id: &str, explicit_path: Option<&str>) -> String {
-    if let Some(p) = explicit_path {
+fn read_markdown_in_dir(dir: &Path, entrypoint: Option<&str>) -> Option<String> {
+    if !dir.is_dir() {
+        return None;
+    }
+    if let Some(ep) = entrypoint.filter(|s| !s.trim().is_empty()) {
+        if let Ok(text) = fs::read_to_string(dir.join(ep)) {
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    for name in ["SKILL.md", "AGENTS.md", "CLAUDE.md", "README.md"] {
+        if let Ok(text) = fs::read_to_string(dir.join(name)) {
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        let mut md_files: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("md")))
+            .collect();
+        md_files.sort();
+        for f in md_files {
+            if let Ok(text) = fs::read_to_string(f) {
+                if !text.trim().is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn read_hub_item_markdown(item: &crate::config::HubItemRef) -> String {
+    let packages_root = sweat_root_dir().join("packages");
+    read_item_markdown_from_root(&packages_root, item)
+}
+
+fn read_item_markdown_from_root(packages_root: &Path, item: &crate::config::HubItemRef) -> String {
+    if let Some(p) = item.path.as_deref().filter(|s| !s.trim().is_empty()) {
         if let Ok(text) = fs::read_to_string(p) {
+            if !text.trim().is_empty() {
+                return text;
+            }
+        }
+    }
+    let id = &item.id;
+    let ep = item.entrypoint.as_deref();
+    let pkg_base = packages_root.join(id);
+
+    // 1. Sweat Hub ref-scoped cache: ~/.sweat/packages/<id>/<git_ref>/SKILL.md
+    if let Some(git_ref) = item.git_ref.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(text) = read_markdown_in_dir(&pkg_base.join(git_ref), ep) {
             return text;
         }
     }
-    let candidates = [
-        packages_root.join(id).join("SKILL.md"),
-        packages_root.join(id).join("README.md"),
-        packages_root.join(format!("{}.md", id)),
-    ];
-    for c in candidates {
-        if let Ok(text) = fs::read_to_string(c) {
-            return text;
+    // 2. Flat materialized file: ~/.sweat/packages/<id>/SKILL.md
+    if let Some(text) = read_markdown_in_dir(&pkg_base, ep) {
+        return text;
+    }
+    // 3. Any ref subfolder under ~/.sweat/packages/<id>/*/SKILL.md
+    if let Ok(entries) = fs::read_dir(&pkg_base) {
+        let mut subdirs: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        for sub in subdirs {
+            if let Some(text) = read_markdown_in_dir(&sub, ep) {
+                return text;
+            }
         }
+    }
+    // 4. Standalone file ~/.sweat/packages/<id>.md
+    if let Ok(text) = fs::read_to_string(packages_root.join(format!("{}.md", id))) {
+        return text;
     }
     String::new()
 }
@@ -440,5 +515,26 @@ mod tests {
         let compacted = compact_messages(&msgs, 5000);
         assert!(compacted.len() < msgs.len());
         assert!(compacted[0].content.contains("Compacted Session Summary"));
+    }
+
+    #[test]
+    fn resolves_ref_scoped_hub_packages_and_respects_targets() {
+        let root = std::env::temp_dir().join(format!("sweat_ctx_hub_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ref_dir = root.join("blood-skill").join("main");
+        fs::create_dir_all(&ref_dir).unwrap();
+        fs::write(ref_dir.join("SKILL.md"), "# Blood Skill\nUse Blood syntax.").unwrap();
+
+        let item = crate::config::HubItemRef {
+            id: "blood-skill".into(),
+            git_ref: Some("main".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(read_item_markdown_from_root(&root, &item).contains("Use Blood syntax."));
+        assert!(targets_harness(&[]));
+        assert!(targets_harness(&["claude".into(), "harness".into()]));
+        assert!(!targets_harness(&["claude".into(), "cursor".into()]));
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1039,6 +1039,44 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
             json!({ "ok": true, "total": items.len(), "items": search_registry(&items, &q("q"), &q("kind"), 40) })
         }
         ("GET", "/api/hub") => json!({ "ok": true, "items": hub_items(&manifest) }),
+        ("GET", "/api/hub/content") => {
+            let kind = q("kind");
+            let id = q("id");
+            let content = match kind.as_str() {
+                "skill" => manifest
+                    .skills
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(crate::context::read_hub_item_markdown)
+                    .ok_or_else(|| (404, format!("skill '{}' não encontrada", id)))?,
+                "instruction" => manifest
+                    .instructions
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(crate::context::read_hub_item_markdown)
+                    .ok_or_else(|| (404, format!("instrução '{}' não encontrada", id)))?,
+                "mcp" => {
+                    let s = manifest
+                        .mcp_servers
+                        .iter()
+                        .find(|s| s.id == id)
+                        .ok_or_else(|| (404, format!("MCP '{}' não encontrado", id)))?;
+                    serde_json::to_string_pretty(&json!({
+                        "id": s.id,
+                        "enabled": s.enabled,
+                        "command": s.command,
+                        "args": s.args,
+                        "url": s.url,
+                        "env_keys": s.env.keys().collect::<Vec<_>>(),
+                        "targets": s.targets,
+                        "description": s.description,
+                    }))
+                    .unwrap_or_default()
+                }
+                _ => return Err(bad("kind inválido")),
+            };
+            json!({ "ok": true, "kind": kind, "id": id, "content": content })
+        }
         ("POST", "/api/hub/toggle") => {
             let (kind, id, enabled) = (required(body, "kind")?, required(body, "id")?, body["enabled"] == true);
             let path = state.owner_of(|m| hub_flag(&mut m.clone(), &kind, &id).is_some()).await;
@@ -1454,10 +1492,15 @@ fn forge_request(body: &Value) -> ForgeRequest {
 fn hub_items(m: &HarnessManifest) -> Vec<Value> {
     let refs = |kind: &'static str, list: &[crate::config::HubItemRef]| {
         list.iter()
-            .map(|i| json!({
-                "kind": kind, "id": i.id, "enabled": i.enabled, "description": i.description,
-                "source": i.source, "tags": i.tags
-            }))
+            .map(|i| {
+                let has_content = !crate::context::read_hub_item_markdown(i).trim().is_empty();
+                json!({
+                    "kind": kind, "id": i.id, "enabled": i.enabled, "description": i.description,
+                    "source": i.source, "tags": i.tags, "targets": i.targets,
+                    "applies_to_harness": crate::context::targets_harness(&i.targets),
+                    "has_content": has_content
+                })
+            })
             .collect::<Vec<_>>()
     };
     let mut out = refs("skill", &m.skills);
@@ -1465,6 +1508,8 @@ fn hub_items(m: &HarnessManifest) -> Vec<Value> {
     // Env values may hold tokens; only their names are useful here.
     out.extend(m.mcp_servers.iter().map(|s| json!({
         "kind": "mcp", "id": s.id, "enabled": s.enabled, "command": s.command, "url": s.url,
+        "description": s.description, "targets": s.targets,
+        "applies_to_harness": crate::context::targets_harness(&s.targets),
         "env": s.env.keys().collect::<Vec<_>>()
     })));
     out

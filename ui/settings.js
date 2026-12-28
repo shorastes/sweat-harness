@@ -309,13 +309,20 @@ const PANES = {
   async hub() {
     const { items } = await api("/api/hub");
     const kinds = [["skill", "Skills"], ["instruction", "Instruções"], ["mcp", "MCPs"]];
-    return `${section("Sweat Hub", "O que é enviado aos agentes quando combina com o seu pedido.")}
-      <input class="mini-input" data-filter="hub-list" placeholder="Buscar por nome ou descrição…" aria-label="Buscar no Hub" />
+    const targetBadge = (i) => {
+      const t = Array.isArray(i.targets) ? i.targets : [];
+      if (!t.length) return `<span class="badge">todos os agentes</span>`;
+      if (i.applies_to_harness === false) return `<span class="badge warn" title="Configurado só para: ${esc(t.join(", "))}">outros agentes (${esc(t.join(", "))})</span>`;
+      return `<span class="badge ok">${esc(t.join(" · "))}</span>`;
+    };
+    return `${section("Sweat Hub", "Skills, instruções e MCPs sincronizados do Sweat Hub (~/.sweat/global.yaml e sweat.yaml). Itens relevantes são injetados automaticamente no contexto.", btn("reload-config", "Recarregar do Hub"))}
+      <input class="mini-input" data-filter="hub-list" placeholder="Buscar por nome, tag ou descrição…" aria-label="Buscar no Hub" />
       <div id="hub-list">${kinds.map(([k, label]) => {
         const list = items.filter((i) => i.kind === k);
-        return `<details class="hub-group" ${list.length && list.length < 60 ? "open" : ""}><summary><strong>${label}</strong> <span class="badge">${list.filter((i) => i.enabled).length} de ${list.length} ativos</span></summary>
-          ${list.map((i) => `<div class="item-row" data-filterable><label class="switch"><input type="checkbox" data-change="hub-toggle" data-kind="${k}" data-id="${esc(i.id)}" ${i.enabled ? "checked" : ""} aria-label="Ativar ${esc(i.id)}" /><i></i></label>
-            <div class="item-main"><div class="mono">${esc(i.id)}</div><div class="muted-xs clip" title="${esc(i.description || "")}">${esc(i.description || i.command || i.url || i.source || "")}</div></div></div>`).join("") || empty("Nenhum item. Instale pelo Sweat Hub.")}</details>`;
+        return `<details class="hub-group" ${list.length && list.length < 60 ? "open" : ""}><summary><strong>${label}</strong> <span class="badge">${list.filter((i) => i.enabled && i.applies_to_harness !== false).length} de ${list.length} ativos no Harness</span></summary>
+          ${list.map((i) => `<div class="item-row ${i.enabled && i.applies_to_harness !== false ? "" : "off"}" data-filterable><label class="switch"><input type="checkbox" data-change="hub-toggle" data-kind="${k}" data-id="${esc(i.id)}" ${i.enabled ? "checked" : ""} aria-label="Ativar ${esc(i.id)}" /><i></i></label>
+            <div class="item-main"><div><span class="mono strong">${esc(i.id)}</span> ${targetBadge(i)}${k !== "mcp" && i.has_content === false ? `<span class="badge warn">sem arquivo local</span>` : ""}</div><div class="muted-xs clip" title="${esc(i.description || "")}">${esc(i.description || i.command || i.url || i.source || "")}</div></div>
+            <div class="item-actions">${btn("hub-preview", "Ver", { kind: k, id: i.id })}</div></div>`).join("") || empty("Nenhum item. Instale pelo Sweat Hub.")}</details>`;
       }).join("")}</div>`;
   },
 
@@ -713,6 +720,11 @@ Object.assign(actions, {
       el.checked = !el.checked;
       throw err;
     }
+  },
+  "hub-preview": async (el) => {
+    const { kind, id } = el.dataset;
+    const { content } = await api(`/api/hub/content?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`);
+    openModal(`${id} (${kind})`, `<pre class="code-preview mono">${esc(content || "(sem conteúdo em ~/.sweat/packages/)")}</pre>`, true);
   },
   "init-project": () => commit("/api/config/init-project", {}, "sweat.yaml criado"),
   "check-update": async () => {
