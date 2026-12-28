@@ -1,5 +1,7 @@
 // Shared helpers: state, HTTP, rendering primitives and the delegated action registry.
 
+import { tr } from "/i18n.js";
+
 export const $ = (id) => document.getElementById(id);
 
 export const state = {
@@ -43,7 +45,7 @@ export function esc(s) {
 export function relTime(ms) {
   if (!ms) return "";
   const min = Math.floor(Math.max(0, Date.now() - ms) / 60000);
-  if (min < 1) return "agora";
+  if (min < 1) return tr("now", "agora");
   if (min < 60) return `${min}m`;
   if (min < 1440) return `${Math.floor(min / 60)}h`;
   return `${Math.floor(min / 1440)}d`;
@@ -115,7 +117,7 @@ export async function api(path, opts = {}) {
       resp = await send(true);
     }
   } catch {
-    throw new Error("o Sweat Harness não está respondendo");
+    throw new Error(tr("Sweat Harness is not responding", "o Sweat Harness não está respondendo"));
   }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || (data.ok === false && !opts.raw)) {
@@ -131,12 +133,12 @@ export function newRunId() {
   return `run_${Date.now().toString(16)}_${rnd[0].toString(16)}${rnd[1].toString(16)}`;
 }
 
-export async function copyText(text, label = "Copiado") {
+export async function copyText(text, label = tr("Copied", "Copiado")) {
   try {
     await navigator.clipboard.writeText(text);
     toast(label);
   } catch {
-    toast("Não foi possível copiar", text, false);
+    toast(tr("Could not copy", "Não foi possível copiar"), text, false);
   }
 }
 
@@ -192,7 +194,7 @@ export function renderMarkdown(raw) {
       const code = [];
       // An unterminated fence is normal while streaming.
       for (i++; i < lines.length && !lines[i].trim().startsWith(fence[1]); i++) code.push(lines[i]);
-      html += `<div class="code-wrap"><button class="code-copy" data-act="copy-code" title="Copiar código">Copiar</button><pre><code class="lang-${esc(fence[2])}">${esc(code.join("\n"))}</code></pre></div>`;
+      html += `<div class="code-wrap"><button class="code-copy" data-act="copy-code" title="${tr("Copy code", "Copiar código")}">${tr("Copy", "Copiar")}</button><pre><code class="lang-${esc(fence[2])}">${esc(code.join("\n"))}</code></pre></div>`;
       continue;
     }
     if (t.startsWith("|") && /^\|?[\s:|-]+\|[\s:|-]*$/.test((lines[i + 1] || "").trim()) && lines[i + 1].includes("-")) {
@@ -277,7 +279,7 @@ export async function busy(el, fn) {
   try {
     return await fn();
   } catch (err) {
-    toast("Não deu certo", err.message, false);
+    toast(tr("Something went wrong", "Não deu certo"), err.message, false);
   } finally {
     if (el) {
       el.disabled = false;
@@ -311,7 +313,7 @@ document.addEventListener("change", (ev) => {
   if (fn) busy(null, () => fn(el, ev));
 });
 
-actions["copy-code"] = (el) => copyText(el.parentElement.querySelector("code").textContent, "Código copiado");
+actions["copy-code"] = (el) => copyText(el.parentElement.querySelector("code").textContent, tr("Code copied", "Código copiado"));
 
 // ---- Modal ----
 

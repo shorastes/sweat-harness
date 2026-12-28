@@ -1,43 +1,57 @@
 // First-run Setup wizard — OpenCode-inspired onboarding:
 // one focused choice per screen, selectable cards, clear connection states,
-// discrete progress bar, sticky footer navigation, zero inline styles.
+// discrete progress bar, sticky footer navigation, zero inline styles, EN / PT-BR i18n.
 
 import { $, state, manifest, workers, routers, esc, toast, api, openModal, closeModal, prefs } from "/core.js";
+import { tr, onLangChange, langSwitchHtml } from "/i18n.js";
 import { loadStatus, loadSessions, loadProjects, loadProfiles, loadModels } from "/app.js";
 
-const STEPS = [
-  { id: "welcome", label: "Boas-vindas" },
-  { id: "agents", label: "Agentes e locais" },
-  { id: "failover", label: "Ordem do failover" },
-  { id: "keys", label: "Chaves e modelos" },
-  { id: "prefs", label: "Perfil e modo" },
+const getSteps = () => [
+  { id: "welcome", label: tr("Welcome", "Boas-vindas") },
+  { id: "agents", label: tr("Agents & local", "Agentes e locais") },
+  { id: "failover", label: tr("Failover order", "Ordem do failover") },
+  { id: "keys", label: tr("Keys & models", "Chaves e modelos") },
+  { id: "prefs", label: tr("Profile & mode", "Perfil e modo") },
 ];
 
-const KEY_PROVIDERS = [
+const getKeyProviders = () => [
   { env: "OPENAI_API_KEY", label: "OpenAI", routerId: "openai", url: "https://api.openai.com/v1", hint: "GPT-4.1, o3, o4-mini, gpt-image-1" },
-  { env: "ANTHROPIC_API_KEY", label: "Anthropic", routerId: "anthropic", url: "https://api.anthropic.com/v1", hint: "Claude Sonnet e Opus" },
-  { env: "OPENROUTER_API_KEY", label: "OpenRouter", routerId: "openrouter", url: "https://openrouter.ai/api/v1", hint: "Centenas de modelos em uma única chave" },
-  { env: "GEMINI_API_KEY", label: "Google Gemini", routerId: "gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", hint: "Gemini 2.5 Pro / Flash e Imagen" },
-  { env: "GROQ_API_KEY", label: "Groq", routerId: "groq", url: "https://api.groq.com/openai/v1", hint: "Inferência ultrarrápida open-weight" },
-  { env: "DEEPSEEK_API_KEY", label: "DeepSeek", routerId: "deepseek", url: "https://api.deepseek.com/v1", hint: "DeepSeek R1 e V3" },
+  { env: "ANTHROPIC_API_KEY", label: "Anthropic", routerId: "anthropic", url: "https://api.anthropic.com/v1", hint: tr("Claude Sonnet and Opus", "Claude Sonnet e Opus") },
+  { env: "OPENROUTER_API_KEY", label: "OpenRouter", routerId: "openrouter", url: "https://openrouter.ai/api/v1", hint: tr("Hundreds of models with a single key", "Centenas de modelos em uma única chave") },
+  { env: "GEMINI_API_KEY", label: "Google Gemini", routerId: "gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", hint: tr("Gemini 2.5 Pro / Flash and Imagen", "Gemini 2.5 Pro / Flash e Imagen") },
+  { env: "GROQ_API_KEY", label: "Groq", routerId: "groq", url: "https://api.groq.com/openai/v1", hint: tr("Ultra-fast open-weight inference", "Inferência ultrarrápida open-weight") },
+  { env: "DEEPSEEK_API_KEY", label: "DeepSeek", routerId: "deepseek", url: "https://api.deepseek.com/v1", hint: tr("DeepSeek R1 and V3", "DeepSeek R1 e V3") },
 ];
 
-const MODES = [
+const getModes = () => [
   {
     id: "ask",
     title: "Ask",
-    badge: "Recomendado",
-    desc: "Pede sua aprovação antes de editar arquivos, rodar comandos ou iniciar agentes.",
+    badge: tr("Recommended", "Recomendado"),
+    desc: tr(
+      "Asks for your approval before editing files, running commands, or starting agents.",
+      "Pede sua aprovação antes de editar arquivos, rodar comandos ou iniciar agentes."
+    ),
   },
   {
     id: "turbo",
     title: "Turbo",
-    badge: "Rápido",
-    desc: "Executa tarefas sem pausar para confirmação. Regras deny continuam sempre bloqueadas.",
+    badge: tr("Fast", "Rápido"),
+    desc: tr(
+      "Runs tasks without pausing for confirmation. Deny rules always stay blocked.",
+      "Executa tarefas sem pausar para confirmação. Regras deny continuam sempre bloqueadas."
+    ),
   },
 ];
 
 let wizard = null;
+
+onLangChange(() => {
+  if (wizard && !$("modal-backdrop").hidden && $("modal-body").querySelector(".setup-wizard")) {
+    $("modal-title").textContent = tr("Initial Setup", "Configuração inicial");
+    render();
+  }
+});
 
 const normUrl = (u) => String(u || "").trim().replace(/\/+$/, "").toLowerCase();
 
@@ -179,8 +193,8 @@ export async function openSetup() {
   };
 
   openModal(
-    "Configuração inicial",
-    `<div class="setup-wizard setup-loading"><div class="working-line"><span class="spinner-dot"></span><span>Detectando CLIs instalados, servidores locais e chaves…</span></div></div>`,
+    tr("Initial Setup", "Configuração inicial"),
+    `<div class="setup-wizard setup-loading"><div class="working-line"><span class="spinner-dot"></span><span>${tr("Detecting installed CLIs, local servers, and keys…", "Detectando CLIs instalados, servidores locais e chaves…")}</span></div></div>`,
     true
   );
 
@@ -209,7 +223,6 @@ async function loadWizardData(initial = false) {
     const workerMap = workers();
     if (initial) {
       for (const c of wizard.clis) {
-        // Select CLIs that are already active and enabled; if none active yet, preselect verified ones.
         const enabled = c.worker_id && workerMap[c.worker_id] ? workerMap[c.worker_id].enabled !== false : false;
         if (c.active && enabled) wizard.selectedClis.add(c.id);
       }
@@ -236,7 +249,6 @@ async function loadWizardData(initial = false) {
         ? currentProf
         : (wizard.profiles[0] && wizard.profiles[0].id) || "default-coder";
     } else {
-      // Keep user's current selections and just drop any disappeared server.
       for (const kind of [...wizard.selectedLocals.keys()]) {
         if (!wizard.llms.some((s) => s.kind === kind && s.models && s.models.length)) {
           wizard.selectedLocals.delete(kind);
@@ -245,7 +257,6 @@ async function loadWizardData(initial = false) {
       syncOrderWithSelections();
     }
 
-    // Seed already-probed router model counts from status.
     const probed = (state.status && state.status.probed_routers) || {};
     for (const [rid, rec] of Object.entries(probed)) {
       wizard.probedCounts[rid] = { count: (rec.models || []).length, error: rec.error || "" };
@@ -270,16 +281,20 @@ function configuredKeyCount() {
 }
 
 function renderProgress() {
+  const steps = getSteps();
   return `<div class="setup-header">
     <div class="setup-progress-meta">
-      <span class="setup-step-kicker">Passo ${wizard.step + 1} de ${STEPS.length}</span>
-      <span class="setup-step-current">${esc(STEPS[wizard.step].label)}</span>
+      <span class="setup-step-kicker">${tr(`Step ${wizard.step + 1} of ${steps.length}`, `Passo ${wizard.step + 1} de ${steps.length}`)}</span>
+      <div class="setup-progress-right">
+        <span class="setup-step-current">${esc(steps[wizard.step].label)}</span>
+        ${langSwitchHtml(true)}
+      </div>
     </div>
-    <div class="setup-progress-track" role="tablist" aria-label="Etapas do Setup">
-      ${STEPS.map((s, i) => {
+    <div class="setup-progress-track" role="tablist" aria-label="${tr("Setup steps", "Etapas do Setup")}">
+      ${steps.map((s, i) => {
         const cls = i === wizard.step ? "is-current" : i < wizard.step ? "is-done" : "";
         const disabled = i > wizard.step && wizard.busy ? "disabled" : "";
-        return `<button type="button" class="setup-track-seg ${cls}" data-setup-jump="${i}" ${disabled} title="${esc(`${i + 1}. ${s.label}`)}" aria-label="${esc(`Passo ${i + 1}: ${s.label}`)}" aria-selected="${i === wizard.step}"><span class="setup-track-bar"></span><span class="setup-track-label">${esc(s.label)}</span></button>`;
+        return `<button type="button" class="setup-track-seg ${cls}" data-setup-jump="${i}" ${disabled} title="${esc(`${i + 1}. ${s.label}`)}" aria-label="${esc(tr(`Step ${i + 1}: ${s.label}`, `Passo ${i + 1}: ${s.label}`))}" aria-selected="${i === wizard.step}"><span class="setup-track-bar"></span><span class="setup-track-label">${esc(s.label)}</span></button>`;
       }).join("")}
     </div>
   </div>`;
@@ -293,28 +308,34 @@ function renderWelcome() {
   return `<section class="setup-stage setup-welcome">
     <div class="setup-hero">
       <img src="/assets/logo.svg" alt="" class="setup-hero-logo" />
-      <h3 class="setup-title">Configure seu Sweat Harness</h3>
-      <p class="setup-lead">Conecte os agentes de código que você já usa — CLIs com sua assinatura, LLMs locais ou chaves de API — e deixe o failover automático cuidar da continuidade.</p>
+      <h3 class="setup-title">${tr("Set up your Sweat Harness", "Configure seu Sweat Harness")}</h3>
+      <p class="setup-lead">${tr(
+        "Connect the coding agents you already use — subscription CLIs, local LLMs, or API keys — and let automatic failover keep your sessions moving.",
+        "Conecte os agentes de código que você já usa — CLIs com sua assinatura, LLMs locais ou chaves de API — e deixe o failover automático cuidar da continuidade."
+      )}</p>
     </div>
     <div class="setup-summary-grid">
       <div class="setup-stat-card">
-        <span class="setup-stat-label">CLIs detectados</span>
+        <span class="setup-stat-label">${tr("Detected CLIs", "CLIs detectados")}</span>
         <strong class="setup-stat-value">${wizard.clis.length}</strong>
-        <span class="setup-stat-sub">${activeClis ? `${activeClis} já conectado(s)` : wizard.clis.length ? "prontos para ativar" : "nenhum encontrado no PATH"}</span>
+        <span class="setup-stat-sub">${activeClis ? tr(`${activeClis} already connected`, `${activeClis} já conectado(s)`) : wizard.clis.length ? tr("ready to enable", "prontos para ativar") : tr("none found in PATH", "nenhum encontrado no PATH")}</span>
       </div>
       <div class="setup-stat-card">
-        <span class="setup-stat-label">LLMs locais</span>
+        <span class="setup-stat-label">${tr("Local LLMs", "LLMs locais")}</span>
         <strong class="setup-stat-value">${runningLlms}</strong>
-        <span class="setup-stat-sub">${runningLlms ? wizard.llms.filter((s) => s.models && s.models.length).map((s) => s.label).join(", ") : "Ollama / LM Studio não detectados"}</span>
+        <span class="setup-stat-sub">${runningLlms ? wizard.llms.filter((s) => s.models && s.models.length).map((s) => s.label).join(", ") : tr("Ollama / LM Studio not detected", "Ollama / LM Studio não detectados")}</span>
       </div>
       <div class="setup-stat-card">
-        <span class="setup-stat-label">Cofre de chaves</span>
+        <span class="setup-stat-label">${tr("Key Vault", "Cofre de chaves")}</span>
         <strong class="setup-stat-value">${keysReady}</strong>
-        <span class="setup-stat-sub">${keysReady ? "chave(s) já disponível(is)" : "opcional · sempre local"}</span>
+        <span class="setup-stat-sub">${keysReady ? tr("key(s) already available", "chave(s) já disponível(is)") : tr("optional · always local", "opcional · sempre local")}</span>
       </div>
     </div>
     <div class="setup-callout">
-      <strong>Tudo fica só neste computador.</strong> Suas assinaturas de CLI mantêm o login original, chaves de API ficam no Cofre local (nunca no <code class="mono">sweat.yaml</code>) e tudo pode ser ajustado depois em Configurações.
+      ${tr(
+        `<strong>Everything stays on this machine.</strong> Your CLI subscriptions keep their original login, API keys live in the local Vault (never in <code class="mono">sweat.yaml</code>), and you can adjust anything later in Settings.`,
+        `<strong>Tudo fica só neste computador.</strong> Suas assinaturas de CLI mantêm o login original, chaves de API ficam no Cofre local (nunca no <code class="mono">sweat.yaml</code>) e tudo pode ser ajustado depois em Configurações.`
+      )}
     </div>
   </section>`;
 }
@@ -323,10 +344,10 @@ function renderAgents() {
   const cliCards = wizard.clis.length
     ? `<div class="setup-card-list">${wizard.clis.map((c) => {
         const selected = wizard.selectedClis.has(c.id);
-        let statusBadge = `<span class="badge">Desligado</span>`;
-        if (selected && c.active) statusBadge = `<span class="badge ok">Conectado</span>`;
-        else if (selected) statusBadge = `<span class="badge ok">Será conectado</span>`;
-        else if (c.active) statusBadge = `<span class="badge warn">Será desligado</span>`;
+        let statusBadge = `<span class="badge">${tr("Off", "Desligado")}</span>`;
+        if (selected && c.active) statusBadge = `<span class="badge ok">${tr("Connected", "Conectado")}</span>`;
+        else if (selected) statusBadge = `<span class="badge ok">${tr("Will connect", "Será conectado")}</span>`;
+        else if (c.active) statusBadge = `<span class="badge warn">${tr("Will disconnect", "Será desligado")}</span>`;
 
         return `<label class="setup-card ${selected ? "is-selected" : ""}">
           <input type="checkbox" class="setup-card-check" data-setup-cli="${esc(c.id)}" ${selected ? "checked" : ""} />
@@ -336,7 +357,7 @@ function renderAgents() {
               ${c.version ? `<span class="muted-xs mono">${esc(c.version)}</span>` : ""}
               <div class="setup-card-badges">
                 ${statusBadge}
-                ${c.verified ? "" : `<span class="badge warn">não verificado</span>`}
+                ${c.verified ? "" : `<span class="badge warn">${tr("unverified", "não verificado")}</span>`}
               </div>
             </div>
             <div class="setup-card-path mono clip" title="${esc(c.path || c.command)}">${esc(c.path || c.command)}</div>
@@ -344,7 +365,7 @@ function renderAgents() {
           </div>
         </label>`;
       }).join("")}</div>`
-    : `<div class="setup-empty">Nenhum CLI suportado foi encontrado no PATH. Você ainda pode conectar um LLM local abaixo ou chaves de API no passo 4.</div>`;
+    : `<div class="setup-empty">${tr("No supported CLI was found in PATH. You can still connect a local LLM below or API keys in Step 4.", "Nenhum CLI suportado foi encontrado no PATH. Você ainda pode conectar um LLM local abaixo ou chaves de API no passo 4.")}</div>`;
 
   const llmCards = wizard.llms.length
     ? `<div class="setup-card-list">${wizard.llms.map((srv) => {
@@ -359,43 +380,43 @@ function renderAgents() {
                 <span class="setup-card-title">${esc(srv.label)}</span>
                 <span class="muted-xs mono">${esc(srv.base_url)}</span>
                 <div class="setup-card-badges">
-                  ${hasModels ? (selected ? `<span class="badge ok">Selecionado</span>` : `<span class="badge ok">${srv.models.length} modelo(s)</span>`) : `<span class="badge warn">Sem modelos baixados</span>`}
+                  ${hasModels ? (selected ? `<span class="badge ok">${tr("Selected", "Selecionado")}</span>` : `<span class="badge ok">${tr(`${srv.models.length} model(s)`, `${srv.models.length} modelo(s)`)}</span>`) : `<span class="badge warn">${tr("No models downloaded", "Sem modelos baixados")}</span>`}
                 </div>
               </div>
-              ${hasModels ? "" : `<div class="setup-card-note">Servidor ativo, mas sem modelos instalados ainda.</div>`}
+              ${hasModels ? "" : `<div class="setup-card-note">${tr("Server is running, but no models are installed yet.", "Servidor ativo, mas sem modelos instalados ainda.")}</div>`}
             </div>
           </label>
           ${hasModels ? `<div class="setup-llm-picker">
-            <label class="setup-inline-label" for="setup-llm-model-${esc(srv.kind)}">Modelo</label>
+            <label class="setup-inline-label" for="setup-llm-model-${esc(srv.kind)}">${tr("Model", "Modelo")}</label>
             <select id="setup-llm-model-${esc(srv.kind)}" class="setup-model-select mono" data-setup-llm-model="${esc(srv.kind)}">
               ${srv.models.map((m) => `<option value="${esc(m)}" ${m === pickedModel ? "selected" : ""}>${esc(m)}</option>`).join("")}
             </select>
           </div>` : ""}
         </div>`;
       }).join("")}</div>`
-    : `<div class="setup-empty">Nenhum servidor local (Ollama, LM Studio, llama.cpp, vLLM…) foi detectado rodando agora.</div>`;
+    : `<div class="setup-empty">${tr("No local server (Ollama, LM Studio, llama.cpp, vLLM…) was detected running right now.", "Nenhum servidor local (Ollama, LM Studio, llama.cpp, vLLM…) foi detectado rodando agora.")}</div>`;
 
   const missingLine = wizard.missingClis.length
-    ? `<p class="setup-footnote">Não encontrados neste computador: ${esc(wizard.missingClis.map((c) => c.label).join(", "))}.</p>`
+    ? `<p class="setup-footnote">${tr("Not found on this machine:", "Não encontrados neste computador:")} ${esc(wizard.missingClis.map((c) => c.label).join(", "))}.</p>`
     : "";
 
   return `<section class="setup-stage">
     <div class="setup-section-head">
       <div>
-        <h3 class="setup-title">Escolha quem conectar</h3>
-        <p class="setup-desc">Marque os CLIs instalados e servidores locais que devem participar do Sweat Harness.</p>
+        <h3 class="setup-title">${tr("Choose who to connect", "Escolha quem conectar")}</h3>
+        <p class="setup-desc">${tr("Select the installed CLIs and local servers that should participate in Sweat Harness.", "Marque os CLIs instalados e servidores locais que devem participar do Sweat Harness.")}</p>
       </div>
-      <button type="button" class="btn btn-secondary sm" data-setup-rescan ${wizard.scanning ? "disabled" : ""}>${wizard.scanning ? "Procurando…" : "Procurar de novo"}</button>
+      <button type="button" class="btn btn-secondary sm" data-setup-rescan ${wizard.scanning ? "disabled" : ""}>${wizard.scanning ? tr("Scanning…", "Procurando…") : tr("Scan again", "Procurar de novo")}</button>
     </div>
 
     <div class="setup-group">
-      <div class="setup-group-title">CLIs com sua assinatura</div>
+      <div class="setup-group-title">${tr("Subscription CLIs", "CLIs com sua assinatura")}</div>
       ${cliCards}
       ${missingLine}
     </div>
 
     <div class="setup-group">
-      <div class="setup-group-title">LLMs locais (sem custo)</div>
+      <div class="setup-group-title">${tr("Local LLMs (free)", "LLMs locais (sem custo)")}</div>
       ${llmCards}
     </div>
   </section>`;
@@ -408,28 +429,28 @@ function renderFailover() {
   return `<section class="setup-stage">
     <div class="setup-section-head">
       <div>
-        <h3 class="setup-title">Defina a ordem do failover</h3>
-        <p class="setup-desc">O 1º agente responde primeiro. Se falhar ou bater o limite de cota, o próximo assume com o contexto e o git diff atual.</p>
+        <h3 class="setup-title">${tr("Set your failover order", "Defina a ordem do failover")}</h3>
+        <p class="setup-desc">${tr("The 1st agent answers first. If it fails or hits quota limits, the next one takes over with full context and the current git diff.", "O 1º agente responde primeiro. Se falhar ou bater o limite de cota, o próximo assume com o contexto e o git diff atual.")}</p>
       </div>
     </div>
 
     ${items.length
       ? `<div class="setup-order-list">${items.map((it, i) => `<div class="setup-order-row ${i === 0 ? "is-primary" : ""}">
-          <span class="setup-rank mono">${i + 1}º</span>
+          <span class="setup-rank mono">${tr(`#${i + 1}`, `${i + 1}º`)}</span>
           <div class="setup-order-main">
             <div class="setup-order-head">
               <span class="setup-card-title">${esc(it.title)}</span>
-              <span class="badge ${i === 0 ? "ok" : ""}">${i === 0 ? "Principal" : "Reserva"}</span>
+              <span class="badge ${i === 0 ? "ok" : ""}">${i === 0 ? tr("Primary", "Principal") : tr("Fallback", "Reserva")}</span>
               <span class="badge">${esc(it.badge)}</span>
             </div>
             <div class="muted-xs mono clip">${esc(it.sub)}</div>
           </div>
           <div class="setup-order-actions">
-            <button type="button" class="icon-btn setup-move-btn" data-setup-move="${esc(it.key)}" data-dir="-1" ${i === 0 ? "disabled" : ""} title="Subir na prioridade" aria-label="Subir ${esc(it.title)}">↑</button>
-            <button type="button" class="icon-btn setup-move-btn" data-setup-move="${esc(it.key)}" data-dir="1" ${i === items.length - 1 ? "disabled" : ""} title="Descer na prioridade" aria-label="Descer ${esc(it.title)}">↓</button>
+            <button type="button" class="icon-btn setup-move-btn" data-setup-move="${esc(it.key)}" data-dir="-1" ${i === 0 ? "disabled" : ""} title="${tr("Move up", "Subir na prioridade")}" aria-label="${esc(tr(`Move ${it.title} up`, `Subir ${it.title}`))}">↑</button>
+            <button type="button" class="icon-btn setup-move-btn" data-setup-move="${esc(it.key)}" data-dir="1" ${i === items.length - 1 ? "disabled" : ""} title="${tr("Move down", "Descer na prioridade")}" aria-label="${esc(tr(`Move ${it.title} down`, `Descer ${it.title}`))}">↓</button>
           </div>
         </div>`).join("")}</div>`
-      : `<div class="setup-empty">Nenhum agente ou LLM local selecionado ainda. Você pode voltar para marcar um agente ou avançar para conectar provedores via chave de API.</div>`}
+      : `<div class="setup-empty">${tr("No agent or local LLM selected yet. You can go back to pick one or continue to connect API providers via keys.", "Nenhum agente ou LLM local selecionado ainda. Você pode voltar para marcar um agente ou avançar para conectar provedores via chave de API.")}</div>`}
   </section>`;
 }
 
@@ -437,30 +458,30 @@ function renderKeys() {
   const lockedBanner = wizard.vault.locked
     ? `<div class="banner warn setup-vault-banner">
         <div>
-          <strong>Cofre bloqueado</strong>
-          <div class="muted-xs">Digite a senha para salvar novas chaves agora, ou avance sem adicionar chaves.</div>
+          <strong>${tr("Vault locked", "Cofre bloqueado")}</strong>
+          <div class="muted-xs">${tr("Enter your password to save new keys now, or continue without adding keys.", "Digite a senha para salvar novas chaves agora, ou avance sem adicionar chaves.")}</div>
         </div>
         <div class="setup-unlock-row">
-          <input type="password" id="setup-vault-pwd" class="mini-input mono" placeholder="Senha do cofre" autocomplete="current-password" />
-          <button type="button" class="btn btn-primary sm" data-setup-unlock>Desbloquear</button>
+          <input type="password" id="setup-vault-pwd" class="mini-input mono" placeholder="${tr("Vault password", "Senha do cofre")}" autocomplete="current-password" />
+          <button type="button" class="btn btn-primary sm" data-setup-unlock>${tr("Unlock", "Desbloquear")}</button>
         </div>
       </div>`
     : "";
 
-  const rows = KEY_PROVIDERS.map((p) => {
+  const rows = getKeyProviders().map((p) => {
     const info = secretInfo(p.env);
     const typed = wizard.keys[p.env] || "";
     const existingRid = existingRouterFor(p.env, p.url);
     const probed = existingRid ? wizard.probedCounts[existingRid] : null;
-    let statusBadge = `<span class="badge">Opcional</span>`;
-    if (typed.trim()) statusBadge = `<span class="badge ok">Será salva no Cofre</span>`;
-    else if (info && info.source === "vault") statusBadge = `<span class="badge ok">No Cofre</span>`;
-    else if (info && info.source === "env") statusBadge = `<span class="badge">Variável de ambiente</span>`;
+    let statusBadge = `<span class="badge">${tr("Optional", "Opcional")}</span>`;
+    if (typed.trim()) statusBadge = `<span class="badge ok">${tr("Will save to Vault", "Será salva no Cofre")}</span>`;
+    else if (info && info.source === "vault") statusBadge = `<span class="badge ok">${tr("In Vault", "No Cofre")}</span>`;
+    else if (info && info.source === "env") statusBadge = `<span class="badge">${tr("Env variable", "Variável de ambiente")}</span>`;
 
     const modelBadge = probed
       ? probed.error
-        ? `<span class="badge bad" title="${esc(probed.error)}">erro no probe</span>`
-        : `<span class="badge ok">${probed.count} modelo(s)</span>`
+        ? `<span class="badge bad" title="${esc(probed.error)}">${tr("probe error", "erro no probe")}</span>`
+        : `<span class="badge ok">${tr(`${probed.count} model(s)`, `${probed.count} modelo(s)`)}</span>`
       : "";
 
     return `<div class="setup-key-row">
@@ -482,8 +503,8 @@ function renderKeys() {
           autocomplete="new-password"
           spellcheck="false"
           ${wizard.vault.locked ? "disabled" : ""}
-          placeholder="${info && info.source !== "missing" ? "já configurada — digite para substituir" : "cole sua chave aqui"}"
-          aria-label="Chave ${esc(p.label)}"
+          placeholder="${info && info.source !== "missing" ? tr("already set — type to replace", "já configurada — digite para substituir") : tr("paste your key here", "cole sua chave aqui")}"
+          aria-label="${esc(tr(`${p.label} key`, `Chave ${p.label}`))}"
         />
       </div>
     </div>`;
@@ -491,20 +512,23 @@ function renderKeys() {
 
   const customList = wizard.customKeys.map((ck, idx) => `<div class="setup-custom-item">
     <div class="setup-custom-fields">
-      <input type="text" class="mini-input mono" data-custom-idx="${idx}" data-custom-field="env" value="${esc(ck.env)}" placeholder="NOME_DA_CHAVE" aria-label="Nome da chave" />
-      <input type="url" class="mini-input mono" data-custom-idx="${idx}" data-custom-field="url" value="${esc(ck.url)}" placeholder="https://api.exemplo.com/v1 (opcional)" aria-label="URL base do router" />
-      <input type="password" class="mini-input mono" data-custom-idx="${idx}" data-custom-field="value" value="${esc(ck.value)}" autocomplete="new-password" placeholder="valor da chave" aria-label="Valor da chave" />
+      <input type="text" class="mini-input mono" data-custom-idx="${idx}" data-custom-field="env" value="${esc(ck.env)}" placeholder="${tr("KEY_NAME", "NOME_DA_CHAVE")}" aria-label="${tr("Key name", "Nome da chave")}" />
+      <input type="url" class="mini-input mono" data-custom-idx="${idx}" data-custom-field="url" value="${esc(ck.url)}" placeholder="${tr("https://api.example.com/v1 (optional)", "https://api.exemplo.com/v1 (opcional)")}" aria-label="${tr("Router base URL", "URL base do router")}" />
+      <input type="password" class="mini-input mono" data-custom-idx="${idx}" data-custom-field="value" value="${esc(ck.value)}" autocomplete="new-password" placeholder="${tr("key value", "valor da chave")}" aria-label="${tr("Key value", "Valor da chave")}" />
     </div>
-    <button type="button" class="icon-btn" data-setup-remove-custom="${idx}" title="Remover" aria-label="Remover chave personalizada">✕</button>
+    <button type="button" class="icon-btn" data-setup-remove-custom="${idx}" title="${tr("Remove", "Remover")}" aria-label="${tr("Remove custom key", "Remover chave personalizada")}">✕</button>
   </div>`).join("");
 
   return `<section class="setup-stage">
     <div class="setup-section-head">
       <div>
-        <h3 class="setup-title">Chaves de API e descoberta</h3>
-        <p class="setup-desc">Opcional — CLIs com assinatura não precisam de chave. Toda chave vai direto para o Cofre local e nunca para o <code class="mono">sweat.yaml</code>.</p>
+        <h3 class="setup-title">${tr("API keys & model discovery", "Chaves de API e descoberta")}</h3>
+        <p class="setup-desc">${tr(
+          `Optional — subscription CLIs don't need API keys. Every key goes straight to the local Vault and never to <code class="mono">sweat.yaml</code>.`,
+          `Opcional — CLIs com assinatura não precisam de chave. Toda chave vai direto para o Cofre local e nunca para o <code class="mono">sweat.yaml</code>.`
+        )}</p>
       </div>
-      <button type="button" class="btn btn-secondary sm" data-setup-probe-now ${wizard.probing || wizard.vault.locked ? "disabled" : ""}>${wizard.probing ? "Sondando…" : "Descobrir modelos (0 tokens)"}</button>
+      <button type="button" class="btn btn-secondary sm" data-setup-probe-now ${wizard.probing || wizard.vault.locked ? "disabled" : ""}>${wizard.probing ? tr("Probing…", "Sondando…") : tr("Discover models (0 tokens)", "Descobrir modelos (0 tokens)")}</button>
     </div>
 
     ${lockedBanner}
@@ -513,7 +537,7 @@ function renderKeys() {
 
     <div class="setup-custom-block">
       ${customList}
-      <button type="button" class="btn btn-ghost sm" data-setup-add-custom ${wizard.vault.locked ? "disabled" : ""}>+ Adicionar chave personalizada</button>
+      <button type="button" class="btn btn-ghost sm" data-setup-add-custom ${wizard.vault.locked ? "disabled" : ""}>${tr("+ Add custom key", "+ Adicionar chave personalizada")}</button>
     </div>
     ${wizard.notice ? `<div class="setup-notice">${esc(wizard.notice)}</div>` : ""}
   </section>`;
@@ -527,15 +551,15 @@ function renderPrefs() {
   return `<section class="setup-stage">
     <div class="setup-section-head">
       <div>
-        <h3 class="setup-title">Perfil e modo de trabalho</h3>
-        <p class="setup-desc">Escolha como os agentes devem se comportar por padrão ao abrir novas conversas.</p>
+        <h3 class="setup-title">${tr("Profile & work mode", "Perfil e modo de trabalho")}</h3>
+        <p class="setup-desc">${tr("Choose how agents should behave by default when opening new conversations.", "Escolha como os agentes devem se comportar por padrão ao abrir novas conversas.")}</p>
       </div>
     </div>
 
     <div class="setup-group">
-      <div class="setup-group-title">Modo de aprovação</div>
+      <div class="setup-group-title">${tr("Approval mode", "Modo de aprovação")}</div>
       <div class="setup-choice-grid">
-        ${MODES.map((m) => `<button type="button" class="setup-choice-card ${wizard.mode === m.id ? "is-selected" : ""}" data-setup-mode="${esc(m.id)}">
+        ${getModes().map((m) => `<button type="button" class="setup-choice-card ${wizard.mode === m.id ? "is-selected" : ""}" data-setup-mode="${esc(m.id)}">
           <div class="setup-card-head">
             <span class="setup-card-title">${esc(m.title)}</span>
             <span class="badge ${wizard.mode === m.id ? "ok" : ""}">${esc(m.badge)}</span>
@@ -546,42 +570,43 @@ function renderPrefs() {
     </div>
 
     <div class="setup-group">
-      <div class="setup-group-title">Perfil de instruções padrão</div>
+      <div class="setup-group-title">${tr("Default instruction profile", "Perfil de instruções padrão")}</div>
       <div class="setup-profile-grid">
         ${wizard.profiles.map((p) => `<button type="button" class="setup-choice-card ${wizard.profile === p.id ? "is-selected" : ""}" data-setup-profile="${esc(p.id)}">
           <div class="setup-card-head">
             <span class="setup-card-title">${esc(p.name || p.id)}</span>
-            <span class="badge">${p.source === "custom" ? "seu" : "nativo"}</span>
+            <span class="badge">${p.source === "custom" ? tr("custom", "seu") : tr("built-in", "nativo")}</span>
           </div>
-          <p class="setup-choice-desc">${esc(p.description || "Perfil de instruções para novas conversas.")}</p>
-        </button>`).join("") || `<div class="setup-empty">Perfil padrão será usado.</div>`}
+          <p class="setup-choice-desc">${esc(p.description || tr("Instruction profile for new conversations.", "Perfil de instruções para novas conversas."))}</p>
+        </button>`).join("") || `<div class="setup-empty">${tr("Default profile will be used.", "Perfil padrão será usado.")}</div>`}
       </div>
     </div>
 
     <div class="setup-review-bar">
-      <div class="setup-review-item"><span class="muted-xs">Failover</span><strong class="mono clip">${esc(chainPreview.join(" → ") || "Configurar depois")}</strong></div>
-      <div class="setup-review-item"><span class="muted-xs">Chaves no cofre</span><strong>${keysTotal}</strong></div>
-      <div class="setup-review-item"><span class="muted-xs">Modo</span><strong>${wizard.mode === "turbo" ? "Turbo" : "Ask"}</strong></div>
+      <div class="setup-review-item"><span class="muted-xs">Failover</span><strong class="mono clip">${esc(chainPreview.join(" → ") || tr("Configure later", "Configurar depois"))}</strong></div>
+      <div class="setup-review-item"><span class="muted-xs">${tr("Keys in vault", "Chaves no cofre")}</span><strong>${keysTotal}</strong></div>
+      <div class="setup-review-item"><span class="muted-xs">${tr("Mode", "Modo")}</span><strong>${wizard.mode === "turbo" ? "Turbo" : "Ask"}</strong></div>
     </div>
   </section>`;
 }
 
 function render() {
   if (!wizard) return;
+  const steps = getSteps();
   const views = [renderWelcome, renderAgents, renderFailover, renderKeys, renderPrefs];
   const stepHtml = views[wizard.step]();
-  const isLast = wizard.step === STEPS.length - 1;
+  const isLast = wizard.step === steps.length - 1;
 
   const footer = `<div class="setup-footer">
     <div class="setup-footer-left">
-      ${wizard.step > 0 ? `<button type="button" class="btn btn-ghost" data-setup-nav="-1" ${wizard.busy ? "disabled" : ""}>Voltar</button>` : ""}
-      <button type="button" class="btn btn-ghost" data-setup-skip ${wizard.busy ? "disabled" : ""}>Pular por agora</button>
+      ${wizard.step > 0 ? `<button type="button" class="btn btn-ghost" data-setup-nav="-1" ${wizard.busy ? "disabled" : ""}>${tr("Back", "Voltar")}</button>` : ""}
+      <button type="button" class="btn btn-ghost" data-setup-skip ${wizard.busy ? "disabled" : ""}>${tr("Skip for now", "Pular por agora")}</button>
     </div>
     <div class="setup-footer-right">
       ${wizard.error ? `<span class="setup-error" role="alert">${esc(wizard.error)}</span>` : ""}
       ${isLast
-        ? `<button type="button" class="btn btn-primary" data-setup-finish ${wizard.busy ? "disabled" : ""}>${wizard.busy ? "Salvando…" : "Começar a usar"}</button>`
-        : `<button type="button" class="btn btn-primary" data-setup-nav="1" ${wizard.busy ? "disabled" : ""}>Continuar</button>`}
+        ? `<button type="button" class="btn btn-primary" data-setup-finish ${wizard.busy ? "disabled" : ""}>${wizard.busy ? tr("Saving…", "Salvando…") : tr("Get started", "Começar a usar")}</button>`
+        : `<button type="button" class="btn btn-primary" data-setup-nav="1" ${wizard.busy ? "disabled" : ""}>${tr("Continue", "Continuar")}</button>`}
     </div>
   </div>`;
 
@@ -591,11 +616,12 @@ function render() {
 }
 
 function bindEvents(root) {
+  const stepsLen = getSteps().length;
   root.querySelectorAll("[data-setup-jump]").forEach((btn) =>
     btn.addEventListener("click", () => {
       if (wizard.busy) return;
       const idx = Number(btn.dataset.setupJump);
-      if (idx >= 0 && idx < STEPS.length) {
+      if (idx >= 0 && idx < stepsLen) {
         wizard.error = "";
         wizard.step = idx;
         render();
@@ -689,7 +715,7 @@ function bindEvents(root) {
     unlockBtn.addEventListener("click", async () => {
       const pwd = ($("setup-vault-pwd") && $("setup-vault-pwd").value) || "";
       if (!pwd) {
-        wizard.error = "Digite a senha do Cofre.";
+        wizard.error = tr("Enter the Vault password.", "Digite a senha do Cofre.");
         return render();
       }
       try {
@@ -698,10 +724,10 @@ function bindEvents(root) {
         wizard.secrets = sec.secrets || [];
         wizard.vault = sec.vault || { protected: true, locked: false };
         wizard.error = "";
-        toast("Cofre desbloqueado");
+        toast(tr("Vault unlocked", "Cofre desbloqueado"));
         render();
       } catch (err) {
-        wizard.error = err.message || "Senha incorreta";
+        wizard.error = err.message || tr("Incorrect password", "Senha incorreta");
         render();
       }
     });
@@ -735,7 +761,7 @@ function bindEvents(root) {
         }
       }
       wizard.error = "";
-      wizard.step = Math.max(0, Math.min(STEPS.length - 1, wizard.step + delta));
+      wizard.step = Math.max(0, Math.min(stepsLen - 1, wizard.step + delta));
       render();
     })
   );
@@ -754,13 +780,22 @@ function validateCustomKeys() {
     const val = ck.value.trim();
     if (!env && !url && !val) continue;
     if (!env || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(env)) {
-      return `Nome de chave inválido: "${env || "(vazio)"}" (use letras, números e _)`;
+      return tr(
+        `Invalid key name: "${env || "(empty)"}" (use letters, numbers, and _)`,
+        `Nome de chave inválido: "${env || "(vazio)"}" (use letras, números e _)`
+      );
     }
     if (!val && !secretInfo(env)) {
-      return `Informe o valor da chave ${env} ou remova a linha.`;
+      return tr(
+        `Enter the value for ${env} or remove the row.`,
+        `Informe o valor da chave ${env} ou remova a linha.`
+      );
     }
     if (url && !/^https?:\/\//i.test(url)) {
-      return `URL inválida para ${env}: deve começar com http:// ou https://`;
+      return tr(
+        `Invalid URL for ${env}: must start with http:// or https://`,
+        `URL inválida para ${env}: deve começar com http:// ou https://`
+      );
     }
   }
   return "";
@@ -769,7 +804,7 @@ function validateCustomKeys() {
 async function saveKeysAndRouters() {
   const createdOrMatchedRouters = [];
 
-  for (const p of KEY_PROVIDERS) {
+  for (const p of getKeyProviders()) {
     const val = (wizard.keys[p.env] || "").trim();
     if (!val) continue;
     await api("/api/secrets", { body: { name: p.env, value: val } });
@@ -819,7 +854,6 @@ async function probeEnteredKeys() {
     await loadStatus();
     const sec = await api("/api/secrets").catch(() => null);
     if (sec) wizard.secrets = sec.secrets || wizard.secrets;
-    // Clear typed secrets once persisted to vault so they aren't re-sent unnecessarily.
     wizard.keys = {};
     wizard.customKeys = wizard.customKeys.filter((c) => !c.value.trim());
 
@@ -831,12 +865,18 @@ async function probeEnteredKeys() {
       wizard.probedCounts[r.router_id] = { count, error: r.error || "" };
     }
     wizard.notice = results && results.length
-      ? `${totalModels} modelo(s) descoberto(s) em ${results.length} router(s) sem gastar tokens.`
-      : "Nenhum router configurado ainda. Cole uma chave acima para descobrir modelos.";
+      ? tr(
+          `${totalModels} model(s) discovered across ${results.length} router(s) at zero token cost.`,
+          `${totalModels} modelo(s) descoberto(s) em ${results.length} router(s) sem gastar tokens.`
+        )
+      : tr(
+          "No router configured yet. Paste a key above to discover models.",
+          "Nenhum router configurado ainda. Cole uma chave acima para descobrir modelos."
+        );
     await loadStatus();
     await loadModels();
   } catch (e) {
-    wizard.error = e.message || "Falha ao descobrir modelos";
+    wizard.error = e.message || tr("Failed to discover models", "Falha ao descobrir modelos");
   } finally {
     wizard.probing = false;
     render();
@@ -862,10 +902,13 @@ async function skipSetup() {
     await api("/api/setup", { body: { skip: true, profile: wizard.profile, mode: wizard.mode } });
     closeModal();
     await reloadWorkspaceAfterSetup();
-    toast("Setup adiado", "Você pode rodar novamente em Configurações → Sistema.");
+    toast(
+      tr("Setup skipped", "Setup adiado"),
+      tr("You can run it again in Settings → System.", "Você pode rodar novamente em Configurações → Sistema.")
+    );
   } catch (err) {
     wizard.busy = false;
-    wizard.error = err.message || "Não foi possível salvar o estado do Setup";
+    wizard.error = err.message || tr("Could not save Setup state", "Não foi possível salvar o estado do Setup");
     render();
   }
 }
@@ -881,12 +924,10 @@ async function finishSetup() {
   wizard.error = "";
   render();
   try {
-    // 1. Persist any newly typed API keys to local vault and create/reuse routers without duplicates.
     if (!wizard.vault.locked) {
       await saveKeysAndRouters();
     }
 
-    // 2. Activate newly selected CLIs so their worker IDs exist before writing the chain.
     const activatedIds = new Map();
     for (const c of wizard.clis) {
       if (wizard.selectedClis.has(c.id)) {
@@ -899,7 +940,6 @@ async function finishSetup() {
       }
     }
 
-    // 3. Connect selected local LLM servers with their chosen model.
     const localWorkerIds = new Map();
     for (const [kind, model] of wizard.selectedLocals.entries()) {
       const srv = wizard.llms.find((s) => s.kind === kind);
@@ -910,7 +950,6 @@ async function finishSetup() {
       localWorkerIds.set(kind, res.worker_id || `local-${kind}`);
     }
 
-    // 4. Resolve final ordered failover chain.
     syncOrderWithSelections();
     const chain = [];
     for (const key of wizard.order) {
@@ -921,7 +960,6 @@ async function finishSetup() {
       if (wid && !chain.includes(wid)) chain.push(wid);
     }
 
-    // 5. Commit setup in one atomic manifest update.
     await api("/api/setup", {
       body: { chain, profile: wizard.profile, mode: wizard.mode },
     });
@@ -944,15 +982,17 @@ async function finishSetup() {
       profEl.dispatchEvent(new Event("change"));
     }
 
-    toast("Setup concluído", chain.length ? `Failover: ${chain.join(" → ")}` : "Pronto para usar");
+    toast(
+      tr("Setup complete", "Setup concluído"),
+      chain.length ? `Failover: ${chain.join(" → ")}` : tr("Ready to use", "Pronto para usar")
+    );
 
-    // 6. Background zero-token probe so newly added router models populate the chat picker.
     api("/api/probe", { body: {} })
       .then(() => Promise.allSettled([loadStatus(), loadModels()]))
       .catch(() => {});
   } catch (err) {
     wizard.busy = false;
-    wizard.error = err.message || "Falha ao salvar o Setup";
+    wizard.error = err.message || tr("Failed to save Setup", "Falha ao salvar o Setup");
     render();
   }
 }

@@ -2,25 +2,26 @@ import {
   $, state, manifest, workers, esc, relTime, toast, api, newRunId, copyText, prefs, renderMarkdown, renderDiff,
   imageUrl, options, actions, busy, openModal, closeModal, modalOpen, sessionToken, resetSessionToken,
 } from "/core.js";
+import { tr, applyHtmlI18n, onLangChange } from "/i18n.js";
 import { openSettings, openForge, openSwarm, openImages, drawGallery, refreshSettings } from "/settings.js";
 import { openSetup } from "/setup.js";
 
-const SLASH_COMMANDS = [
-  { name: "/new", desc: "Iniciar uma nova conversa limpa" },
-  { name: "/swarm", desc: "Executar tarefa em paralelo via Universal Swarm", args: true },
-  { name: "/review", desc: "Revisar o diff atual com o worker revisor (foco opcional)" },
-  { name: "/image", desc: "Gerar imagem no chat e salvar no workspace", args: true },
-  { name: "/harness", desc: "Abrir Instruction Forge" },
-  { name: "/probe", desc: "Descobrir modelos de todos os routers (0 tokens)" },
-  { name: "/undo", desc: "Voltar os arquivos para antes da última mensagem" },
-  { name: "/compact", desc: "Compactar histórico da conversa atual" },
-  { name: "/cd", desc: "Trocar a pasta do projeto", args: true },
-  { name: "/diff", desc: "Abrir painel de Revisão (git diff)" },
-  { name: "/files", desc: "Abrir explorador de Arquivos" },
-  { name: "/terminal", desc: "Abrir Terminal integrado" },
-  { name: "/models", desc: "Gerenciar Workers e modelos" },
-  { name: "/keys", desc: "Abrir o Cofre de Chaves" },
-  { name: "/hub", desc: "Skills, instruções e MCPs ativos" },
+const getSlashCommands = () => [
+  { name: "/new", desc: tr("Start a fresh conversation", "Iniciar uma nova conversa limpa") },
+  { name: "/swarm", desc: tr("Run task in parallel via Universal Swarm", "Executar tarefa em paralelo via Universal Swarm"), args: true },
+  { name: "/review", desc: tr("Review current diff with the reviewer worker (optional focus)", "Revisar o diff atual com o worker revisor (foco opcional)") },
+  { name: "/image", desc: tr("Generate image in chat and save to workspace", "Gerar imagem no chat e salvar no workspace"), args: true },
+  { name: "/harness", desc: tr("Open Instruction Forge", "Abrir Instruction Forge") },
+  { name: "/probe", desc: tr("Discover models from all routers (0 tokens)", "Descobrir modelos de todos os routers (0 tokens)") },
+  { name: "/undo", desc: tr("Restore workspace files to before the last message", "Voltar os arquivos para antes da última mensagem") },
+  { name: "/compact", desc: tr("Compact current conversation history", "Compactar histórico da conversa atual") },
+  { name: "/cd", desc: tr("Switch project folder", "Trocar a pasta do projeto"), args: true },
+  { name: "/diff", desc: tr("Open Review panel (git diff)", "Abrir painel de Revisão (git diff)") },
+  { name: "/files", desc: tr("Open Files explorer", "Abrir explorador de Arquivos") },
+  { name: "/terminal", desc: tr("Open integrated Terminal", "Abrir Terminal integrado") },
+  { name: "/models", desc: tr("Manage Workers and models", "Gerenciar Workers e modelos") },
+  { name: "/keys", desc: tr("Open the Key Vault", "Abrir o Cofre de Chaves") },
+  { name: "/hub", desc: tr("Active skills, instructions, and MCPs", "Skills, instruções e MCPs ativos") },
 ];
 
 // ---- DATA ----
@@ -156,7 +157,7 @@ async function loadAll() {
     renderThreads();
     loadFilesAndDiff();
   } catch (err) {
-    toast("Erro ao carregar o Sweat Harness", err.message, false);
+    toast(tr("Error loading Sweat Harness", "Erro ao carregar o Sweat Harness"), err.message, false);
   }
 }
 
@@ -244,7 +245,7 @@ function onRunEvent(kind, ev) {
     if (kind === "run.approval_required") {
       run.approvals.set(p.approval_id, p);
       if (ev.session_id && ev.session_id !== state.activeSessionId) {
-        toast("Aprovação pendente em outra conversa", p.resource);
+        toast(tr("Approval pending in another conversation", "Aprovação pendente em outra conversa"), p.resource);
       }
     } else {
       run.approvals.delete(p.approval_id);
@@ -279,8 +280,8 @@ async function onRunCompleted(ev) {
   const run = state.runs.get(p.run_id);
   state.runs.delete(p.run_id);
   if (p.kind === "swarm") {
-    if (p.ok) toast("Universal Swarm concluído", p.result.merge_summary, p.result.status === "completed");
-    else toast("Falha no Swarm", p.error, false);
+    if (p.ok) toast(tr("Universal Swarm completed", "Universal Swarm concluído"), p.result.merge_summary, p.result.status === "completed");
+    else toast(tr("Swarm failed", "Falha no Swarm"), p.error, false);
     loadSwarms();
   }
   const sid = ev.session_id;
@@ -294,10 +295,10 @@ async function onRunCompleted(ev) {
     }
   }
   if (p.kind === "chat") {
-    if (p.error) toast("Erro na execução", p.error, false);
-    else if (p.result.status === "rate_limited") toast("Limite de cota em toda a cadeia", p.result.failover_timeline, false);
+    if (p.error) toast(tr("Run error", "Erro na execução"), p.error, false);
+    else if (p.result.status === "rate_limited") toast(tr("Quota limit reached across chain", "Limite de cota em toda a cadeia"), p.result.failover_timeline, false);
     else if (!p.ok && !["cancelled", "denied"].includes(p.result.status)) {
-      toast("A execução terminou com problema", p.result.failover_timeline, false);
+      toast(tr("Run finished with an issue", "A execução terminou com problema"), p.result.failover_timeline, false);
     }
   }
   renderRunState();
@@ -332,7 +333,7 @@ function renderShell() {
   const st = state.status;
   const m = manifest();
   $("crumb-project-name").textContent = $("empty-project").textContent = st.project_name || "workspace";
-  $("btn-switch-workdir").title = `${st.workdir} — trocar pasta (/cd)`;
+  $("btn-switch-workdir").title = `${st.workdir} — ${tr("switch folder (/cd)", "trocar pasta (/cd)")}`;
   $("proxy-short").textContent = `Proxy ${st.bind_url.replace("http://", "")}/v1`;
   $("left-workers-count").textContent = Object.values(workers()).filter((w) => w.enabled !== false).length;
   $("left-swarm-badge").textContent = m.swarm && m.swarm.isolation === "subdir" ? "DIR" : "WT";
@@ -341,7 +342,10 @@ function renderShell() {
   $("setup-hint").hidden = ready;
   $("setup-hint").innerHTML = ready
     ? ""
-    : `Nenhum agente ativo ainda. <button class="link-btn" data-act="open-settings" data-tab="clis">Ativar um CLI instalado</button> ou <button class="link-btn" data-act="open-settings" data-tab="routers">conectar uma API</button>.`;
+    : tr(
+        `No active agent yet. <button class="link-btn" data-act="open-settings" data-tab="clis">Enable an installed CLI</button> or <button class="link-btn" data-act="open-settings" data-tab="routers">connect an API</button>.`,
+        `Nenhum agente ativo ainda. <button class="link-btn" data-act="open-settings" data-tab="clis">Ativar um CLI instalado</button> ou <button class="link-btn" data-act="open-settings" data-tab="routers">conectar uma API</button>.`
+      );
   renderComposerSelects();
   renderOverview();
 }
@@ -376,9 +380,9 @@ function renderComposerSelects() {
   const list = Object.entries(workers()).filter(([, w]) => w.enabled !== false);
   const lead = manifest().routing && manifest().routing.lead_worker;
   sel.innerHTML = options(
-    [["", list.some(([id]) => id === lead) ? `${lead} + equipe` : `Auto-Failover (${chain.slice(0, 2).join(" → ") || "vazio"}${chain.length > 2 ? "…" : ""})`]].concat(
+    [["", list.some(([id]) => id === lead) ? `${lead} + ${tr("team", "equipe")}` : `Auto-Failover (${chain.slice(0, 2).join(" → ") || tr("empty", "vazio")}${chain.length > 2 ? "…" : ""})`]].concat(
       list.map(([id, w]) => [id, `${id} · ${w.model || w.preset || w.command || w.type}`]),
-      [["forger", "Forger · criar agente personalizado"]]
+      [["forger", tr("Forger · create custom agent", "Forger · criar agente personalizado")]]
     ),
     list.some(([id]) => id === current) || current === "forger" ? current : ""
   );
@@ -409,7 +413,7 @@ function renderComposerSelects() {
     for (const l of state.models.local || []) {
       if (l.model) groups.push([`local|${l.worker}|${l.model}`, `${l.model} · ${l.worker}`]);
     }
-    mdl.innerHTML = options([["", "Modelo: automático (worker)"], ...groups], groups.some(([v]) => v === saved) ? saved : "");
+    mdl.innerHTML = options([["", tr("Model: auto (worker)", "Modelo: automático (worker)")], ...groups], groups.some(([v]) => v === saved) ? saved : "");
     mdl.dataset.ready = "1";
     autoSizePill(mdl);
   }
@@ -427,7 +431,7 @@ async function resolvePickedModel() {
     await loadStatus();
     return worker_id;
   } catch (err) {
-    toast("Não foi possível usar esse modelo", err.message, false);
+    toast(tr("Could not use this model", "Não foi possível usar esse modelo"), err.message, false);
     return "";
   }
 }
@@ -435,7 +439,7 @@ async function resolvePickedModel() {
 function renderRunState() {
   const running = !!activeRun() || (state.swarmMode && !!swarmRun());
   $("btn-stop").hidden = !running;
-  $("btn-send").title = running ? "Enviar quando a execução atual terminar" : "Enviar (Enter)";
+  $("btn-send").title = running ? tr("Send when current run finishes", "Enviar quando a execução atual terminar") : tr("Send (Enter)", "Enviar (Enter)");
   renderThreads();
 }
 
@@ -448,12 +452,12 @@ function renderProjects() {
   if (!box) return;
   const list = state.projects || [];
   box.innerHTML = list.length
-    ? list.map((p) => `<button type="button" class="project-item ${p.current ? "active" : ""} ${p.exists === false ? "missing" : ""}" data-act="open-project" data-path="${esc(p.path)}" title="${esc(p.path)}${p.exists === false ? " (pasta não encontrada)" : ""}">
+    ? list.map((p) => `<button type="button" class="project-item ${p.current ? "active" : ""} ${p.exists === false ? "missing" : ""}" data-act="open-project" data-path="${esc(p.path)}" title="${esc(p.path)}${p.exists === false ? tr(" (folder not found)", " (pasta não encontrada)") : ""}">
         <svg class="project-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
         <span class="project-name">${esc(p.name)}</span>
         ${p.chats ? `<span class="project-count mono">${p.chats}</span>` : ""}
       </button>`).join("")
-    : `<div class="muted-xs pad"><button type="button" class="link-btn" data-act="open-workdir-modal">Abrir uma pasta</button></div>`;
+    : `<div class="muted-xs pad"><button type="button" class="link-btn" data-act="open-workdir-modal">${tr("Open a folder", "Abrir uma pasta")}</button></div>`;
 }
 
 function renderThreads() {
@@ -463,10 +467,10 @@ function renderThreads() {
     const waiting = run && run.approvals.size;
     return `<div class="thread-item ${s.id === state.activeSessionId ? "active" : ""}" data-act="open-thread" data-id="${esc(s.id)}" title="${esc(s.workdir)}">
       ${run ? `<span class="thread-running-dot"></span>` : ""}
-      <span class="thread-title">${esc(s.title || "Nova conversa")}</span>
-      ${waiting ? `<span class="badge warn">aprovar</span>` : ""}
+      <span class="thread-title">${esc(s.title || tr("New conversation", "Nova conversa"))}</span>
+      ${waiting ? `<span class="badge warn">${tr("approve", "aprovar")}</span>` : ""}
       <span class="thread-time mono">${relTime(s.updated_at_ms)}</span>
-      <button class="thread-del" data-act="delete-thread" data-id="${esc(s.id)}" data-confirm="Excluir?" title="Excluir conversa">✕</button>
+      <button class="thread-del" data-act="delete-thread" data-id="${esc(s.id)}" data-confirm="${tr("Delete?", "Excluir?")}" title="${tr("Delete conversation", "Excluir conversa")}">✕</button>
     </div>`;
   };
   // Like Codex: the list shows the conversations of the open project folder.
@@ -476,9 +480,9 @@ function renderThreads() {
   const idle = mine.filter((s) => !isRunning(s));
   $("group-running-wrap").hidden = running.length === 0;
   $("threads-running").innerHTML = running.map(item).join("");
-  $("threads-idle").innerHTML = idle.map(item).join("") || `<div class="muted-xs pad">Nenhuma conversa neste projeto ainda.</div>`;
+  $("threads-idle").innerHTML = idle.map(item).join("") || `<div class="muted-xs pad">${tr("No conversations in this project yet.", "Nenhuma conversa neste projeto ainda.")}</div>`;
   const cur = state.sessions.find((s) => s.id === state.activeSessionId);
-  $("crumb-thread-title").textContent = (cur && cur.title) || "Nova conversa";
+  $("crumb-thread-title").textContent = (cur && cur.title) || tr("New conversation", "Nova conversa");
 }
 
 // ---- RENDER: conversation ----
@@ -486,7 +490,7 @@ function renderThreads() {
 const TOOL_ICON = { running: "◌", ok: "✓", error: "✕" };
 
 function toolCard(t) {
-  if (t.name === "delegate") t = { ...t, name: "repassado para" };
+  if (t.name === "delegate") t = { ...t, name: tr("delegated to", "repassado para") };
   return `<details class="tool-card ${esc(t.status)}">
     <summary><span class="tool-status">${TOOL_ICON[t.status] || "•"}</span><span class="mono tool-name">${esc(t.name)}</span><span class="mono tool-detail">${esc(t.detail || "")}</span></summary>
     ${t.detail ? `<pre class="mono">${esc(t.detail)}</pre>` : ""}${t.output ? `<pre class="mono">${esc(t.output)}</pre>` : ""}
@@ -511,7 +515,7 @@ function laneHtml(lane) {
 
 const imagesHtml = (paths) =>
   (paths || [])
-    .map((p) => `<figure class="chat-image"><img src="${esc(imageUrl(p))}" alt="Imagem gerada" loading="lazy" data-act="zoom-image" data-path="${esc(p)}" /><figcaption class="mono" title="${esc(p)}">${esc(p.split(/[\\/]/).pop())}</figcaption></figure>`)
+    .map((p) => `<figure class="chat-image"><img src="${esc(imageUrl(p))}" alt="${tr("Generated image", "Imagem gerada")}" loading="lazy" data-act="zoom-image" data-path="${esc(p)}" /><figcaption class="mono" title="${esc(p)}">${esc(p.split(/[\\/]/).pop())}</figcaption></figure>`)
     .join("");
 
 /** The stored result does not repeat its arguments; they are in the message that made the call. */
@@ -528,7 +532,7 @@ function userBubble(text, snapshot, extra = "") {
     ? `<details class="long-prompt"><summary>${esc(text.slice(0, 500))}…</summary>${esc(text.slice(500))}</details>`
     : esc(text);
   return `<div class="msg-user-pill">${body}</div>${
-    snapshot ? `<button class="msg-act-btn danger undo-turn" data-act="rollback" data-tree="${esc(snapshot)}" data-confirm="Restaurar os arquivos?" title="Volta os arquivos do projeto para antes desta mensagem">↶ Desfazer</button>` : ""
+    snapshot ? `<button class="msg-act-btn danger undo-turn" data-act="rollback" data-tree="${esc(snapshot)}" data-confirm="${tr("Restore files?", "Restaurar os arquivos?")}" title="${tr("Restore workspace files to before this message", "Volta os arquivos do projeto para antes desta mensagem")}">↶ ${tr("Undo", "Desfazer")}</button>` : ""
   }${extra}`;
 }
 
@@ -556,20 +560,20 @@ function renderTimeline() {
             .map((a) => `<div class="mono">[${esc(a.status)}] ${esc(a.worker_id)} (${esc(a.model)}) · ${(a.elapsed_ms / 1000).toFixed(1)}s · ${a.prompt_tokens + a.completion_tokens} tok${a.error_message ? ` — ${esc(a.error_message)}` : ""}</div>`)
             .join("")}</div></details>` : ""}
         ${m.content.trim() ? `<div class="msg-actions">
-          <button class="msg-act-btn" data-act="copy-message" data-idx="${i}">Copiar</button>
+          <button class="msg-act-btn" data-act="copy-message" data-idx="${i}">${tr("Copy", "Copiar")}</button>
           ${m.worker ? `<span class="mono">${esc(m.worker)}</span>` : ""}<span class="mono">${relTime(m.created_at_ms)}</span>
         </div>` : ""}
       </div>`;
     } else if (m.role === "tool") {
       html += toolCard({ name: m.tool_name || "tool", detail: callDetail(msgs, i), output: m.content.slice(0, 4000), status: "ok" }) + imagesHtml(m.images);
     } else {
-      html += `<details class="turn-trace"><summary>▸ Atualização do Harness</summary><div class="turn-trace-body mono">${esc(m.content.slice(0, 1500))}</div></details>`;
+      html += `<details class="turn-trace"><summary>▸ ${tr("Harness Update", "Atualização do Harness")}</summary><div class="turn-trace-body mono">${esc(m.content.slice(0, 1500))}</div></details>`;
     }
   });
   $("messages-list").innerHTML = html;
   $("turn-dots").innerHTML = Array.from({ length: Math.min(turns, 18) }, (_, k) => {
     const n = turns > 18 ? turns - 17 + k : k + 1;
-    return `<div class="turn-dot ${n === turns ? "active" : ""}" data-act="jump-turn" data-turn="turn-${n}" title="Ir para a mensagem ${n}"></div>`;
+    return `<div class="turn-dot ${n === turns ? "active" : ""}" data-act="jump-turn" data-turn="turn-${n}" title="${tr(`Jump to message ${n}`, `Ir para a mensagem ${n}`)}"></div>`;
   }).join("");
   renderLive();
   if (stick || !msgs.length) box.scrollTop = box.scrollHeight;
@@ -594,9 +598,9 @@ function renderLive() {
     <div class="msg-assistant">
       ${run.segments.map((s, i) => (s.type === "tool" ? segmentHtml(s).replace("<details ", `<details data-key="${i}" `) + (s.status === "running" ? laneHtml(run.lanes.get(s.id)) : "") : segmentHtml(s))).join("")}
       ${run.kind === "image" ? laneHtml(run.lanes.get("image")) : ""}
-      <div class="working-line"><span class="spinner-dot"></span><span>${run.approvals.size ? "Aguardando sua aprovação" : run.kind === "image" ? "Gerando imagem…" : `Trabalhando${run.worker ? ` com ${esc(run.worker)}` : ""}…`}</span></div>
+      <div class="working-line"><span class="spinner-dot"></span><span>${run.approvals.size ? tr("Waiting for your approval", "Aguardando sua aprovação") : run.kind === "image" ? tr("Generating image…", "Gerando imagem…") : tr(`Working${run.worker ? ` with ${esc(run.worker)}` : ""}…`, `Trabalhando${run.worker ? ` com ${esc(run.worker)}` : ""}…`)}</span></div>
     </div>
-    ${queued.map((q) => `<div class="msg-user-wrap queued">${userBubble(q.prompt)}<span class="muted-xs">na fila</span></div>`).join("")}`;
+    ${queued.map((q) => `<div class="msg-user-wrap queued">${userBubble(q.prompt)}<span class="muted-xs">${tr("queued", "na fila")}</span></div>`).join("")}`;
   open.forEach((k) => {
     const d = document.querySelector(`#live-run details[data-key="${k}"]`);
     if (d) d.open = true;
@@ -604,10 +608,15 @@ function renderLive() {
   if (stick) box.scrollTop = box.scrollHeight;
 }
 
-const ACTION_LABEL = {
-  cli_worker: "Iniciar agente", shell: "Executar comando", edit: "Editar arquivo", write: "Gravar arquivo",
-  read: "Ler arquivo", generate_image: "Gerar imagem", external_directory: "Acessar fora do projeto",
-};
+const getActionLabel = (action) => ({
+  cli_worker: tr("Start agent", "Iniciar agente"),
+  shell: tr("Run command", "Executar comando"),
+  edit: tr("Edit file", "Editar arquivo"),
+  write: tr("Write file", "Gravar arquivo"),
+  read: tr("Read file", "Ler arquivo"),
+  generate_image: tr("Generate image", "Gerar imagem"),
+  external_directory: tr("Access outside project", "Acessar fora do projeto"),
+})[action] || action;
 
 function renderApprovals() {
   // Kept apart from the streaming block so typing in the pattern field survives new tokens.
@@ -623,14 +632,14 @@ function renderApprovals() {
     el.className = "approval-card";
     el.dataset.approval = a.approval_id;
     el.setAttribute("role", "alertdialog");
-    el.innerHTML = `<div class="approval-head"><span class="badge warn">Permissão</span><strong>${esc(ACTION_LABEL[a.action] || a.action)}</strong>${a.lane ? `<span class="muted-xs mono">lane ${esc(a.lane)}</span>` : ""}</div>
+    el.innerHTML = `<div class="approval-head"><span class="badge warn">${tr("Permission", "Permissão")}</span><strong>${esc(getActionLabel(a.action))}</strong>${a.lane ? `<span class="muted-xs mono">lane ${esc(a.lane)}</span>` : ""}</div>
       <div class="mono approval-resource">${esc(a.resource)}</div>
       ${a.detail && a.detail !== a.resource ? `<pre class="mono approval-detail">${esc(a.detail)}</pre>` : ""}
-      <label class="field"><span class="field-label">Padrão usado em "Permitir sempre" (* vale para qualquer trecho)</span><input class="mono" value="${esc(a.pattern)}" /></label>
+      <label class="field"><span class="field-label">${tr('Pattern used for "Allow always" (* matches any text)', 'Padrão usado em "Permitir sempre" (* vale para qualquer trecho)')}</span><input class="mono" value="${esc(a.pattern)}" /></label>
       <div class="btn-row">
-        <button class="btn btn-ghost" data-act="approve" data-decision="deny">Negar</button>
-        <button class="btn btn-ghost" data-act="approve" data-decision="always">Permitir sempre</button>
-        <button class="btn btn-primary" data-act="approve" data-decision="once">Permitir 1x</button>
+        <button class="btn btn-ghost" data-act="approve" data-decision="deny">${tr("Deny", "Negar")}</button>
+        <button class="btn btn-ghost" data-act="approve" data-decision="always">${tr("Allow always", "Permitir sempre")}</button>
+        <button class="btn btn-primary" data-act="approve" data-decision="once">${tr("Allow once", "Permitir 1x")}</button>
       </div>`;
     box.appendChild(el);
     $("timeline-scroll").scrollTop = $("timeline-scroll").scrollHeight;
@@ -644,19 +653,19 @@ function renderOverview() {
   const chain = (manifest().routing && manifest().routing.default_chain) || [];
   $("overview-chain").innerHTML = chain.length
     ? chain.map((w) => `<span class="chain-pill ${workers()[w] && workers()[w].enabled === false ? "off" : ""}">${esc(w)}</span>`).join("<span>→</span>")
-    : `<span class="muted-xs">Sem cadeia configurada</span>`;
+    : `<span class="muted-xs">${tr("No chain configured", "Sem cadeia configurada")}</span>`;
   const sess = state.session;
   const snaps = [...new Set((sess && sess.snapshots) || [])].slice(-5).reverse();
   $("overview-snapshots").innerHTML = snaps.length
-    ? snaps.map((s) => `<div class="snap-row"><span>${esc(s.slice(0, 12))}</span><button class="link-btn" data-act="rollback" data-tree="${esc(s)}" data-confirm="Confirmar?">Restaurar</button></div>`).join("")
-    : "Nenhum snapshot capturado ainda.";
+    ? snaps.map((s) => `<div class="snap-row"><span>${esc(s.slice(0, 12))}</span><button class="link-btn" data-act="rollback" data-tree="${esc(s)}" data-confirm="${tr("Confirm?", "Confirmar?")}">${tr("Restore", "Restaurar")}</button></div>`).join("")
+    : tr("No snapshots captured yet.", "Nenhum snapshot capturado ainda.");
   const ctx = state.latestContext;
   const total = sess ? (sess.total_prompt_tokens || 0) + (sess.total_completion_tokens || 0) : 0;
   $("insp-tokens-badge").textContent = total > 9999 ? `${Math.round(total / 1000)}k` : total;
   if (!ctx) {
     $("xray-pct").textContent = "";
     $("xray-bar").innerHTML = "";
-    $("xray-buckets").innerHTML = `<div class="muted-xs">Envie uma mensagem para medir tokens por categoria.</div>`;
+    $("xray-buckets").innerHTML = `<div class="muted-xs">${tr("Send a message to measure tokens by category.", "Envie uma mensagem para medir tokens por categoria.")}</div>`;
     return;
   }
   const colors = ["#7AB7FF", "#5EEAD4", "#C4A5FF", "#FBBF24", "#F0445E"];
@@ -672,11 +681,11 @@ function renderOverview() {
 
 function renderDiffPanel() {
   const d = state.diff || { branch: "", changed: [], diff: "" };
-  $("diff-branch").textContent = d.branch ? `git · ${d.branch}` : "sem repositório Git";
+  $("diff-branch").textContent = d.branch ? `git · ${d.branch}` : tr("no Git repository", "sem repositório Git");
   $("diff-files-list").innerHTML =
     (d.changed || []).map((c) => `<div class="file-row mono"><span class="diff-code">${esc(c.code)}</span> ${esc(c.path)}</div>`).join("") ||
-    `<div class="muted-xs">Nenhum arquivo alterado.</div>`;
-  $("diff-viewer").innerHTML = (d.diff || "").trim() ? renderDiff(d.diff) : "Sem alterações pendentes no workspace.";
+    `<div class="muted-xs">${tr("No modified files.", "Nenhum arquivo alterado.")}</div>`;
+  $("diff-viewer").innerHTML = (d.diff || "").trim() ? renderDiff(d.diff) : tr("No pending changes in workspace.", "Sem alterações pendentes no workspace.");
 }
 
 function renderFilesTree() {
@@ -686,7 +695,7 @@ function renderFilesTree() {
       .filter((f) => !f.is_dir && (!q || f.path.toLowerCase().includes(q)))
       .slice(0, 200)
       .map((f) => `<button class="file-row mono" data-act="open-file" data-path="${esc(f.path)}">${esc(f.path)}</button>`)
-      .join("") || `<div class="muted-xs">Nenhum arquivo encontrado.</div>`;
+      .join("") || `<div class="muted-xs">${tr("No files found.", "Nenhum arquivo encontrado.")}</div>`;
 }
 
 function renderTelemetry() {
@@ -695,12 +704,16 @@ function renderTelemetry() {
     state.telemetry
       .slice(0, 60)
       .map((t) => `<div class="file-row mono" title="${esc(t.detail)}"><span class="${t.status === "ok" || t.status === "completed" ? "" : "bad"}">[${esc(t.category)}]</span> ${esc(t.name)} · ${esc(t.status)} · ${t.elapsed_ms}ms</div>`)
-      .join("") || `<div class="muted-xs">Sem eventos recentes.</div>`;
+      .join("") || `<div class="muted-xs">${tr("No recent events.", "Sem eventos recentes.")}</div>`;
 }
 
-const LANE_STATUS = {
-  completed: "concluída", merged: "mesclada", failed: "falhou", rate_limited: "sem cota", cancelled: "cancelada",
-};
+const getLaneStatus = (status) => ({
+  completed: tr("completed", "concluída"),
+  merged: tr("merged", "mesclada"),
+  failed: tr("failed", "falhou"),
+  rate_limited: tr("rate limited", "sem cota"),
+  cancelled: tr("cancelled", "cancelada"),
+})[status] || status;
 
 const rejected = (w) => w.status === "completed" && !!w.review && !w.review.approved;
 
@@ -712,10 +725,10 @@ function renderSwarmPanel() {
   const det = (key, title, body) => `<details data-key="${esc(key)}" ${open.has(key) ? "open" : ""}><summary>${title}</summary>${body}</details>`;
   let html = "";
   if (live) {
-    html += `<div class="modal-card"><div class="panel-title"><span>Em execução</span><button class="link-btn" data-act="cancel-run" data-id="${esc(live.run_id)}">Parar</button></div>
+    html += `<div class="modal-card"><div class="panel-title"><span>${tr("Running", "Em execução")}</span><button class="link-btn" data-act="cancel-run" data-id="${esc(live.run_id)}">${tr("Stop", "Parar")}</button></div>
       <div class="muted-xs">${esc(live.prompt)}</div>
       ${[...live.lanes].map(([id, l]) => `<div class="lane-live"><div class="mono"><span class="spinner-dot"></span> ${esc(id)} · ${esc(l.worker)}</div>
-        ${l.tool ? `<div class="muted-xs mono clip">${esc(l.tool)}</div>` : ""}<div class="muted-xs lane-text">${esc(l.text.slice(-280))}</div></div>`).join("") || `<div class="muted-xs">Planejando subtarefas…</div>`}</div>`;
+        ${l.tool ? `<div class="muted-xs mono clip">${esc(l.tool)}</div>` : ""}<div class="muted-xs lane-text">${esc(l.text.slice(-280))}</div></div>`).join("") || `<div class="muted-xs">${tr("Planning subtasks…", "Planejando subtarefas…")}</div>`}</div>`;
   }
   html += state.swarms
     .map((s) => {
@@ -723,17 +736,17 @@ function renderSwarmPanel() {
       return `<div class="modal-card"><div class="panel-title"><span class="clip" title="${esc(s.goal)}">${esc(s.goal)}</span></div>
         <div class="muted-xs">${esc(s.merge_summary)}</div>
         ${s.workers.map((w) => det(`${s.swarm_id}-${w.task_id}`,
-          `<span class="badge ${w.status === "merged" || (w.status === "completed" && !rejected(w)) ? "ok" : "bad"}">${esc(rejected(w) ? "reprovada" : LANE_STATUS[w.status] || w.status)}</span> ${esc(w.title || w.task_id)}`,
+          `<span class="badge ${w.status === "merged" || (w.status === "completed" && !rejected(w)) ? "ok" : "bad"}">${esc(rejected(w) ? tr("rejected", "reprovada") : getLaneStatus(w.status))}</span> ${esc(w.title || w.task_id)}`,
           `<div class="muted-xs mono">${esc(w.failover_timeline)}</div>
-           ${w.review ? `<div class="muted-xs"><strong>${w.review.approved ? "Aprovada" : "Reprovada"} por ${esc(w.review.reviewer)}</strong> ${esc(w.review.notes)}</div>` : ""}
+           ${w.review ? `<div class="muted-xs"><strong>${w.review.approved ? tr("Approved", "Aprovada") : tr("Rejected", "Reprovada")} ${tr("by", "por")} ${esc(w.review.reviewer)}</strong> ${esc(w.review.notes)}</div>` : ""}
            <div class="md-body small">${renderMarkdown(w.output.slice(0, 3000))}</div>
-           ${w.git_diff ? `<pre class="diff-viewer mono">${renderDiff(w.git_diff)}</pre>` : `<div class="muted-xs">Sem alterações de arquivo.</div>`}
-           ${rejected(w) && !s.discarded ? `<button class="btn btn-ghost sm" data-act="swarm-merge" data-id="${esc(s.swarm_id)}" data-task="${esc(w.task_id)}" data-confirm="Mesclar reprovada?">Mesclar mesmo assim</button>` : ""}`)).join("")}
-        ${pending ? `<div class="btn-row"><button class="btn btn-ghost sm" data-act="swarm-discard" data-id="${esc(s.swarm_id)}" data-confirm="Descartar tudo?">Descartar</button>
-          <button class="btn btn-primary sm" data-act="swarm-merge" data-id="${esc(s.swarm_id)}">Mesclar aprovadas</button></div>` : ""}</div>`;
+           ${w.git_diff ? `<pre class="diff-viewer mono">${renderDiff(w.git_diff)}</pre>` : `<div class="muted-xs">${tr("No file changes.", "Sem alterações de arquivo.")}</div>`}
+           ${rejected(w) && !s.discarded ? `<button class="btn btn-ghost sm" data-act="swarm-merge" data-id="${esc(s.swarm_id)}" data-task="${esc(w.task_id)}" data-confirm="${tr("Merge rejected?", "Mesclar reprovada?")}">${tr("Merge anyway", "Mesclar mesmo assim")}</button>` : ""}`)).join("")}
+        ${pending ? `<div class="btn-row"><button class="btn btn-ghost sm" data-act="swarm-discard" data-id="${esc(s.swarm_id)}" data-confirm="${tr("Discard all?", "Descartar tudo?")}">${tr("Discard", "Descartar")}</button>
+          <button class="btn btn-primary sm" data-act="swarm-merge" data-id="${esc(s.swarm_id)}">${tr("Merge approved", "Mesclar aprovadas")}</button></div>` : ""}</div>`;
     })
     .join("");
-  el.innerHTML = html || `<div class="muted-xs">Nenhum Swarm ainda. Ative ⚡ Swarm no compositor ou digite /swarm.</div>`;
+  el.innerHTML = html || `<div class="muted-xs">${tr("No Swarm yet. Toggle ⚡ Swarm in the composer or type /swarm.", "Nenhum Swarm ainda. Ative ⚡ Swarm no compositor ou digite /swarm.")}</div>`;
 }
 
 function selectPanel(name) {
@@ -768,9 +781,9 @@ async function openThread(id) {
     try {
       await api("/api/workdir", { body: { path: sess.workdir } });
       await loadStatus();
-      toast("Projeto trocado", sess.workdir);
+      toast(tr("Project switched", "Projeto trocado"), sess.workdir);
     } catch {
-      toast("A pasta original desta conversa não existe mais", sess.workdir, false);
+      toast(tr("This conversation's original folder no longer exists", "A pasta original desta conversa não existe mais"), sess.workdir, false);
     }
   }
   rememberActiveSession(id, sess && sess.workdir);
@@ -785,7 +798,7 @@ async function startChat(job, sessionId) {
   const sid = sessionId || `sess_${run_id.slice(4)}`;
   if (!sessionId) state.activeSessionId = sid;
   rememberActiveSession(sid);
-  track(run_id, { session_id: sid, prompt: job.prompt || "Revisar o diff atual", pending: true });
+  track(run_id, { session_id: sid, prompt: job.prompt || tr("Review current diff", "Revisar o diff atual"), pending: true });
   renderRunState();
   renderLive();
   $("timeline-scroll").scrollTop = $("timeline-scroll").scrollHeight;
@@ -797,7 +810,7 @@ async function startChat(job, sessionId) {
     renderRunState();
     renderLive();
     if (job.typed && !$("composer-input").value) $("composer-input").value = job.typed;
-    toast("Não foi possível iniciar", err.message, false);
+    toast(tr("Could not start run", "Não foi possível iniciar"), err.message, false);
   }
 }
 
@@ -824,7 +837,7 @@ function submitChat(job) {
 }
 
 export async function launchSwarm(goal, merge, extra = {}) {
-  if (swarmRun()) return toast("Já existe um Swarm em execução", "", false);
+  if (swarmRun()) return toast(tr("A Swarm is already running", "Já existe um Swarm em execução"), "", false);
   const run_id = newRunId();
   selectPanel("swarm");
   track(run_id, { kind: "swarm", prompt: goal, pending: true });
@@ -841,7 +854,7 @@ export async function launchSwarm(goal, merge, extra = {}) {
 }
 
 async function imageInChat(prompt) {
-  if (activeRun()) return toast("Espere a execução atual terminar", "", false);
+  if (activeRun()) return toast(tr("Wait for the current run to finish", "Espere a execução atual terminar"), "", false);
   const ratio = prompt.match(/\s(\d+:\d+)$/);
   const run_id = newRunId();
   const sid = state.activeSessionId;
@@ -857,10 +870,10 @@ async function imageInChat(prompt) {
       body: { prompt: ratio ? prompt.slice(0, ratio.index) : prompt, aspect_ratio: ratio ? ratio[1] : "1:1", session_id: sid || "", chat: true, run_id },
     });
     if (state.activeSessionId === mine) state.activeSessionId = res.session_id;
-    if (!res.ok) toast("Falha ao gerar imagem", res.error, false);
+    if (!res.ok) toast(tr("Failed to generate image", "Falha ao gerar imagem"), res.error, false);
   } catch (err) {
     if (state.activeSessionId === mine) state.activeSessionId = sid;
-    toast("Falha ao gerar imagem", err.message, false);
+    toast(tr("Failed to generate image", "Falha ao gerar imagem"), err.message, false);
   } finally {
     state.runs.delete(run_id);
     await Promise.allSettled([loadSessions(), loadSession(), loadImages()]);
@@ -874,33 +887,33 @@ export async function switchWorkdir(path) {
   state.activeSessionId = null;
   state.session = null;
   await loadAll();
-  toast("Projeto aberto", state.status.workdir);
+  toast(tr("Project opened", "Projeto aberto"), state.status.workdir);
 }
 
 async function openWorkdirModal() {
   const { current, recent } = await api("/api/workdirs");
   openModal(
-    "Abrir pasta do projeto",
-    `<label class="field"><span class="field-label">Caminho completo</span>
-      <div class="inline-row"><input id="m-workdir" class="mono" value="${esc(current)}" /><button class="btn btn-ghost" data-act="pick-folder">Procurar…</button></div>
-      <span class="field-hint">Se a pasta tiver um sweat.yaml, ele passa a valer automaticamente.</span></label>
-    ${recent.length ? `<div class="mini-list"><div class="group-label">Recentes</div>${recent.map((d) => `<button class="file-row mono" data-act="open-recent" data-path="${esc(d)}">${esc(d)}</button>`).join("")}</div>` : ""}
-    <div class="btn-row"><button class="btn btn-ghost" data-act="close-modal">Cancelar</button><button class="btn btn-primary" data-act="workdir-go">Abrir</button></div>`
+    tr("Open project folder", "Abrir pasta do projeto"),
+    `<label class="field"><span class="field-label">${tr("Full path", "Caminho completo")}</span>
+      <div class="inline-row"><input id="m-workdir" class="mono" value="${esc(current)}" /><button class="btn btn-ghost" data-act="pick-folder">${tr("Browse…", "Procurar…")}</button></div>
+      <span class="field-hint">${tr("If the folder contains a sweat.yaml, it is applied automatically.", "Se a pasta tiver um sweat.yaml, ele passa a valer automaticamente.")}</span></label>
+    ${recent.length ? `<div class="mini-list"><div class="group-label">${tr("Recent", "Recentes")}</div>${recent.map((d) => `<button class="file-row mono" data-act="open-recent" data-path="${esc(d)}">${esc(d)}</button>`).join("")}</div>` : ""}
+    <div class="btn-row"><button class="btn btn-ghost" data-act="close-modal">${tr("Cancel", "Cancelar")}</button><button class="btn btn-primary" data-act="workdir-go">${tr("Open", "Abrir")}</button></div>`
   );
 }
 
 export async function probeAll() {
   const { results } = await api("/api/probe", { body: {} });
-  if (!results.length) return toast("Nenhum router configurado", "", false);
+  if (!results.length) return toast(tr("No router configured", "Nenhum router configurado"), "", false);
   const total = results.reduce((n, r) => n + r.models.length, 0);
   const failed = results.filter((r) => r.error);
-  toast(`${total} modelo(s) descoberto(s) sem gastar tokens`, failed.map((r) => `${r.router_id}: ${r.error}`).join("\n"), !failed.length);
+  toast(tr(`${total} model(s) discovered at zero token cost`, `${total} modelo(s) descoberto(s) sem gastar tokens`), failed.map((r) => `${r.router_id}: ${r.error}`).join("\n"), !failed.length);
   await loadStatus();
 }
 
 async function rollback(tree) {
   const { restored } = await api("/api/rollback", { body: { tree_id: tree } });
-  toast("Arquivos restaurados", `${(restored || []).length} arquivo(s)`);
+  toast(tr("Files restored", "Arquivos restaurados"), tr(`${(restored || []).length} file(s)`, `${(restored || []).length} arquivo(s)`));
   loadFilesAndDiff();
 }
 
@@ -921,13 +934,13 @@ async function runCommand(cmd, arg) {
     case "/swarm": return arg ? launchSwarm(arg, false) : openSwarm();
     case "/undo": {
       const msg = state.session && state.session.messages.findLast((m) => m.role === "user" && m.snapshot);
-      if (!msg) return toast("Nenhum snapshot nesta conversa", "", false);
+      if (!msg) return toast(tr("No snapshot in this conversation", "Nenhum snapshot nesta conversa"), "", false);
       return rollback(msg.snapshot);
     }
     case "/compact": {
-      if (!state.session) return toast("Nenhuma conversa ativa", "", false);
+      if (!state.session) return toast(tr("No active conversation", "Nenhuma conversa ativa"), "", false);
       const r = await api("/api/sessions/compact", { body: { session_id: state.session.id } });
-      toast("Conversa compactada", `${r.before} → ${r.after} mensagens`);
+      toast(tr("Conversation compacted", "Conversa compactada"), tr(`${r.before} → ${r.after} messages`, `${r.before} → ${r.after} mensagens`));
       return loadSession();
     }
     default: return false;
@@ -942,7 +955,7 @@ async function sendComposer() {
   const cmd = raw.match(/^(\/[a-z]+)(?:\s+([\s\S]*))?$/i);
   input.value = "";
   autoResize();
-  if (cmd && SLASH_COMMANDS.some((c) => c.name === cmd[1].toLowerCase())) {
+  if (cmd && getSlashCommands().some((c) => c.name === cmd[1].toLowerCase())) {
     return busy(null, () => runCommand(cmd[1].toLowerCase(), (cmd[2] || "").trim()));
   }
   if (state.swarmMode) return busy(null, () => launchSwarm(raw, false));
@@ -973,7 +986,7 @@ Object.assign(actions, {
   "jump-turn": (el) => $(el.dataset.turn).scrollIntoView({ behavior: "smooth", block: "start" }),
   "copy-message": (el) => {
     const msg = state.session && state.session.messages && state.session.messages[Number(el.dataset.idx)];
-    if (msg) copyText(msg.content, "Mensagem copiada");
+    if (msg) copyText(msg.content, tr("Message copied", "Mensagem copiada"));
   },
   rollback: (el) => rollback(el.dataset.tree),
   approve: async (el) => {
@@ -983,7 +996,7 @@ Object.assign(actions, {
     });
     card.remove();
   },
-  "zoom-image": (el) => openModal("Imagem", `<img class="zoomed" src="${esc(imageUrl(el.dataset.path))}" alt="Imagem gerada" /><div class="mono muted-xs">${esc(el.dataset.path)}</div>`, true),
+  "zoom-image": (el) => openModal(tr("Image", "Imagem"), `<img class="zoomed" src="${esc(imageUrl(el.dataset.path))}" alt="${tr("Generated image", "Imagem gerada")}" /><div class="mono muted-xs">${esc(el.dataset.path)}</div>`, true),
   "open-file": async (el) => {
     const { content } = await api(`/api/file?path=${encodeURIComponent(el.dataset.path)}`);
     state.previewFilePath = el.dataset.path;
@@ -1008,13 +1021,13 @@ Object.assign(actions, {
     try {
       await switchWorkdir(path);
     } catch (err) {
-      toast("Não foi possível abrir o projeto", err.message, false);
+      toast(tr("Could not open project", "Não foi possível abrir o projeto"), err.message, false);
     }
   },
   "open-workdir-modal": () => openWorkdirModal(),
   "swarm-merge": async (el) => {
     const { swarm } = await api("/api/swarm/merge", { body: { swarm_id: el.dataset.id, task_id: el.dataset.task } });
-    toast("Resultado da mesclagem", swarm.merge_summary, swarm.merged);
+    toast(tr("Merge result", "Resultado da mesclagem"), swarm.merge_summary, swarm.merged);
     await loadSwarms();
     loadFilesAndDiff();
   },
@@ -1038,7 +1051,7 @@ function updateSlash() {
   const before = input.value.slice(0, input.selectionStart);
   const at = before.match(/(?:^|\s)@([^\s@]*)$/);
   if (/^\/\S*$/.test(input.value)) {
-    state.slashItems = SLASH_COMMANDS.filter((c) => c.name.startsWith(input.value.toLowerCase())).map((c) => ({
+    state.slashItems = getSlashCommands().filter((c) => c.name.startsWith(input.value.toLowerCase())).map((c) => ({
       label: c.name, desc: c.desc, insert: c.args ? `${c.name} ` : c.name,
     }));
   } else if (at) {
@@ -1118,7 +1131,7 @@ async function connectEvents(forceFreshToken = false) {
   const tok = await sessionToken(forceFreshToken);
   if (!tok) {
     $("sse-dot").classList.remove("online");
-    setConnBanner(true, "Motor do Sweat Harness indisponível — tentando reconectar…");
+    setConnBanner(true, tr("Sweat Harness engine unavailable — trying to reconnect…", "Motor do Sweat Harness indisponível — tentando reconectar…"));
     scheduleSseReconnect();
     return;
   }
@@ -1149,7 +1162,7 @@ async function connectEvents(forceFreshToken = false) {
     if (!sseBannerTimer) {
       sseBannerTimer = setTimeout(() => {
         sseBannerTimer = null;
-        if (!activeEventSource) setConnBanner(true, "Conexão interrompida — reconectando ao motor…");
+        if (!activeEventSource) setConnBanner(true, tr("Connection interrupted — reconnecting to engine…", "Conexão interrompida — reconectando ao motor…"));
       }, 1800);
     }
     scheduleSseReconnect();
@@ -1243,7 +1256,7 @@ click("btn-quick-probe", probeAll);
 click("btn-refresh-diff", loadFilesAndDiff);
 click("btn-copy-proxy", () => {
   const url = state.status.bind_url;
-  return copyText(`OPENAI_BASE_URL=${url}/v1\nANTHROPIC_BASE_URL=${url}`, "Variáveis do proxy copiadas");
+  return copyText(`OPENAI_BASE_URL=${url}/v1\nANTHROPIC_BASE_URL=${url}`, tr("Proxy environment variables copied", "Variáveis do proxy copiadas"));
 });
 click("btn-toggle-swarm-mode", () => {
   state.swarmMode = !state.swarmMode;
@@ -1257,7 +1270,7 @@ click("btn-mention-preview", () => {
 });
 click("btn-capture-snap-mini", async () => {
   const { snapshot } = await api("/api/snapshot", { body: {} });
-  toast("Snapshot capturado", snapshot.tree_id.slice(0, 12));
+  toast(tr("Snapshot captured", "Snapshot capturado"), snapshot.tree_id.slice(0, 12));
 });
 click("btn-undo-latest", () => runCommand("/undo", ""));
 $("modal-backdrop").addEventListener("mousedown", (e) => {
@@ -1314,9 +1327,9 @@ $("terminal-form").addEventListener("submit", async (e) => {
   write(`\n$ ${command}\n`);
   try {
     const { result } = await api("/api/shell", { body: { command } });
-    write(`${result.output || "(sem saída)"}\n${result.exit_code ? `[código ${result.exit_code}]\n` : ""}`);
+    write(`${result.output || tr("(no output)", "(sem saída)")}\n${result.exit_code ? `[${tr("exit", "código")} ${result.exit_code}]\n` : ""}`);
   } catch (err) {
-    write(`erro: ${err.message}\n`);
+    write(`${tr("error", "erro")}: ${err.message}\n`);
   }
   refreshFiles();
 });
@@ -1340,6 +1353,20 @@ window.addEventListener("keydown", (e) => {
     else if (state.slashItems.length) hideSlash();
     else busy(null, stopRun);
   }
+});
+
+applyHtmlI18n();
+onLangChange(() => {
+  if (state.status) renderShell();
+  renderProjects();
+  renderThreads();
+  renderTimeline();
+  renderOverview();
+  renderDiffPanel();
+  renderFilesTree();
+  renderTelemetry();
+  renderSwarmPanel();
+  renderRunState();
 });
 
 connectEvents();
