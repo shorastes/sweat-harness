@@ -251,15 +251,31 @@ fn token_matches(req: &Request, state: &ServerState) -> bool {
         && header.bytes().zip(state.api_token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
-/// curl and scripts on this machine send no Origin and may skip the token. Browsers also send no
-/// Origin when they load a page, so a cross-site form or `<img>` can reach a plain GET with no
-/// token too; that is why GET without Origin is allowed here and the request's `Sec-Fetch-Site`
-/// is checked in `handle_connection` (a cross-site browser request is refused there).
+/// The static UI (page, module scripts, styles, icons) is public so the webview can always draw
+/// itself: browsers request those without the token, and a 401 on a stylesheet leaves the whole
+/// interface unstyled. Nothing behind these paths does any work.
+fn is_static_asset_path(path: &str) -> bool {
+    if path.starts_with("/api/") || path.starts_with("/v1/") {
+        return false;
+    }
+    let safe = path
+        .split('/')
+        .skip(1)
+        .all(|part| !part.is_empty() && part != ".." && !part.contains('\\'));
+    safe && path != "/"
+}
+
+/// curl and scripts on this machine send no Origin and may skip the token. A browser request that
+/// carries an Origin or Sec-Fetch-Site value is always checked: the page's own fetches send the
+/// token, cross-site ones are refused before this runs.
 fn is_authorized(req: &Request, state: &ServerState) -> bool {
     if token_matches(req, state) {
         return true;
     }
-    !is_browser_request(req) && req.remote.is_none_or(|r| r.ip().is_loopback())
+    req.method == "GET" && is_static_asset_path(&req.path)
+        || !is_browser_request(req)
+            && !req.headers.contains_key("sec-fetch-site")
+            && req.remote.is_none_or(|r| r.ip().is_loopback())
 }
 
 /// True when a browser tells us the request came from another site. Absent header (old browser,
@@ -2381,6 +2397,21 @@ mod tests {
         assert!(req("GET", "/", &host));
         assert!(req("GET", "/ui/core.js", &host));
         assert!(req("GET", "/ui/styles.css", &host));
+        // The webview requests the page's assets without a token and without an Origin header: they
+        // must always be served, or the UI renders unstyled (no CSS). This was the v0.6.0 bug.
+        assert!(req("GET", "/styles.css", &host));
+        assert!(req("GET", "/app.js", &host));
+        assert!(req("GET", "/core.js", &host));
+        assert!(req("GET", "/settings.js", &host));
+        assert!(req("GET", "/setup.js", &host));
+        assert!(req("GET", "/assets/logo.svg", &host));
+        assert!(req("GET", "/styles.css", &[("host", "127.0.0.1:3444"), ("sec-fetch-site", "same-origin"), ("sec-fetch-dest", "style")]));
+        assert!(req("GET", "/app.js", &[("host", "127.0.0.1:3444"), ("sec-fetch-site", "same-origin"), ("sec-fetch-dest", "script")]));
+        // ... but nothing behind /api or /v1 is public to a browser request.
+        let api = [("host", "127.0.0.1:3444"), ("sec-fetch-site", "same-origin"), ("sec-fetch-mode", "cors")];
+        assert!(!req("GET", "/api/status", &api));
+        assert!(!req("GET", "/api/secrets", &api));
+        assert!(!req("GET", "/api/../api/status", &api));
         // The page's own API calls carry Origin and must send the token from /api/session.
         assert!(!req("GET", "/api/status", &[("host", "127.0.0.1:3444"), ("origin", "http://127.0.0.1:3444")]));
         assert!(!req("GET", "/api/events", &[("host", "127.0.0.1:3444"), ("origin", "http://127.0.0.1:3444")]));
