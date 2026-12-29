@@ -32,6 +32,10 @@
       </div>
 
       <div class="titlebar-right">
+        <button class="title-pill mono cost-title-pill" id="btn-api-spend" data-i18n-title="title.api_spend" title="Estimated API key spend (USD)" hidden>
+          <span class="cost-dot" aria-hidden="true"></span>
+          <span id="api-spend-short">$0.00</span>
+        </button>
         <button class="title-pill mono" id="btn-copy-proxy" data-i18n-title="title.copy_proxy" title="Copy OPENAI_BASE_URL / ANTHROPIC_BASE_URL">
           <span class="status-dot" id="sse-dot"></span>
           <span id="proxy-short">Proxy /v1</span>
@@ -80,23 +84,22 @@
         </div>
 
         <div class="threads-scroll">
-          <div class="thread-group" id="group-projects">
-            <div class="group-label group-label-row"><span data-i18n="nav.projects">Projects</span><button type="button" class="group-add" id="btn-add-project" data-i18n-title="title.add_project" title="Open another folder as project">+</button></div>
-            <div class="project-list" id="projects-list"></div>
-          </div>
-
           <div class="thread-group" id="group-running-wrap" hidden>
             <div class="group-label" data-i18n="nav.running">Running</div>
             <div class="thread-list" id="threads-running"></div>
           </div>
 
-          <div class="thread-group">
+          <div class="thread-group" id="group-projects">
             <div class="group-label group-label-row">
-              <span data-i18n="nav.conversations">Conversations</span>
-              <button type="button" class="group-add" id="btn-refresh-sessions" data-i18n-title="title.refresh_sessions" data-i18n-aria="title.refresh_sessions" title="Refresh conversation list" aria-label="Refresh conversation list">↻</button>
+              <span data-i18n="nav.projects_chats">Projects &amp; Chats</span>
+              <span class="group-label-actions">
+                <button type="button" class="group-add" id="btn-refresh-sessions" data-i18n-title="title.refresh_sessions" data-i18n-aria="title.refresh_sessions" title="Refresh conversation list" aria-label="Refresh conversation list">↻</button>
+                <button type="button" class="group-add" id="btn-add-project" data-i18n-title="title.add_project" title="Open another folder as project">+</button>
+              </span>
             </div>
-            <div class="thread-list" id="threads-idle"></div>
+            <div class="project-tree" id="projects-list"></div>
           </div>
+          <div id="threads-idle" hidden></div>
         </div>
 
         <div class="rail-bottom">
@@ -317,8 +320,8 @@
           <div class="insp-panel" id="panel-swarm">
             <div class="panel-section">
               <div class="panel-title">
-                <span>Universal Swarm</span>
-                <button class="link-btn" id="btn-launch-swarm-inline" data-i18n="panel.new_swarm">New Swarm</button>
+                <span>Bat Swarm</span>
+                <span><button class="link-btn" id="btn-open-colony-inline" data-i18n="panel.open_colony">Colony</button> &nbsp;<button class="link-btn" id="btn-launch-swarm-inline" data-i18n="panel.new_swarm">New Swarm</button></span>
               </div>
               <div id="insp-swarm-lanes" class="mini-list"></div>
             </div>

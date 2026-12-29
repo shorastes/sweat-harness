@@ -21,17 +21,19 @@ const COPY_MAX_FILES: usize = 5_000;
 const COPY_MAX_BYTES: u64 = 200 * 1024 * 1024;
 const COPY_SKIP: &[&str] = &[".git", ".sweat-tmp", "node_modules", "target", ".venv", ".blood"];
 
-/// Per-run overrides chosen in the launcher UI (or CLI). Missing fields fall back to the manifest.
+/// Per-run overrides chosen in the launcher UI (or CLI / chat tool). Missing fields fall back to the manifest.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SwarmOptions {
-    /// Restrict the pool to these workers (empty = manifest pool / failover chain).
+    /// Restrict the pool to these workers or model names (empty = manifest pool / failover chain).
     pub workers: Vec<String>,
     /// How many lanes to run. When set, the orchestrator plan is not used and every lane gets the
     /// same goal in its own copy, so N identical processes compete on the same task.
     pub count: Option<usize>,
     /// Concurrency cap for this run (lane semaphore); falls back to `swarm.max_parallel`.
     pub max_parallel: Option<usize>,
+    /// Optional explicit orchestrator worker/model override.
+    pub orchestrator: Option<String>,
 }
 
 /// Hard ceiling for lanes in one run: each lane is a full copy/worktree plus a model process.
@@ -39,12 +41,28 @@ pub const SWARM_MAX_LANES: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwarmSubtask {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub worker: String,
+    /// Optional explicit model name (e.g. `claude-sonnet-4-6`, `gpt-4.1`, `qwen2.5-coder:14b`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub prompt: String,
     #[serde(default)]
     pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmBoardPost {
+    pub id: String,
+    pub ts_ms: u64,
+    pub author: String,
+    pub role: String, // "coordinator" | "worker" | "reviewer"
+    pub kind: String, // "plan" | "started" | "report" | "review" | "merge" | "error"
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +78,8 @@ pub struct SwarmWorkerOutcome {
     pub title: String,
     pub assigned_worker: String,
     pub winner_worker: String,
+    #[serde(default)]
+    pub model: String,
     /// "git-worktree" | "subdir"
     pub isolation_mode: String,
     pub workdir: String,
@@ -70,6 +90,8 @@ pub struct SwarmWorkerOutcome {
     pub git_diff: String,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
     pub elapsed_ms: u64,
     pub review: Option<LaneReview>,
     /// Content hashes of the copied workspace, to merge back only what the lane changed.
@@ -88,6 +110,12 @@ pub struct SwarmRunResult {
     pub merged: bool,
     pub discarded: bool,
     pub merge_summary: String,
+    #[serde(default)]
+    pub total_cost_usd: f64,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub board: Vec<SwarmBoardPost>,
     pub workers: Vec<SwarmWorkerOutcome>,
 }
 
@@ -117,6 +145,137 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Resolves a worker name, CLI alias (e.g. "claude" -> "claude-sub"), or probed API model name
+/// into an enabled worker ID on a mutable working manifest. When a user/AI asks for a model from
+/// a configured router (e.g. `claude-sonnet-4-6` or `gpt-4.1`), creates an ephemeral in-memory
+/// API worker for that swarm run without mutating `sweat.yaml`.
+pub fn resolve_or_synthesize_worker(
+    manifest: &mut HarnessManifest,
+    probed: &BTreeMap<String, crate::store::ProbedRouterRecord>,
+    spec: &str,
+    explicit_model: Option<&str>,
+) -> Option<String> {
+    let raw = spec.trim();
+    let model_override = explicit_model.map(str::trim).filter(|s| !s.is_empty());
+
+    // Helper: clone a base worker with a specific model override.
+    let clone_with_model = |m: &mut HarnessManifest, base_id: &str, model: &str| -> String {
+        let slug: String = model
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .collect();
+        let synth = format!("{}-{}", base_id, slug.trim_matches('-'));
+        if !m.workers.contains_key(&synth) {
+            if let Some(mut cfg) = m.workers.get(base_id).cloned() {
+                cfg.model = Some(model.to_string());
+                cfg.enabled = true;
+                m.workers.insert(synth.clone(), cfg);
+            }
+        }
+        synth
+    };
+
+    // 1. Exact worker ID match
+    if !raw.is_empty() {
+        if manifest.workers.get(raw).is_some_and(|w| w.enabled) {
+            return Some(match model_override {
+                Some(m) => clone_with_model(manifest, raw, m),
+                None => raw.to_string(),
+            });
+        }
+        // 2. Case-insensitive worker ID / preset / command / model match among existing workers
+        let low = raw.to_ascii_lowercase();
+        if let Some(id) = manifest
+            .workers
+            .iter()
+            .find(|(id, w)| {
+                w.enabled
+                    && (id.eq_ignore_ascii_case(&low)
+                        || w.preset.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&low))
+                        || w.command.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&low))
+                        || w.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&low))
+                        || id.to_ascii_lowercase().starts_with(&format!("{}-", low)))
+            })
+            .map(|(id, _)| id.clone())
+        {
+            return Some(match model_override {
+                Some(m) => clone_with_model(manifest, &id, m),
+                None => id,
+            });
+        }
+        // 3. Router ID + explicit model (e.g. worker="openrouter", model="anthropic/claude-sonnet-4")
+        if let Some(model) = model_override {
+            if let Some(rid) = manifest.routers.keys().find(|r| r.eq_ignore_ascii_case(&low)).cloned() {
+                let synth = format!("api-{}-{}", rid, model.replace('/', "-"));
+                manifest.workers.entry(synth.clone()).or_insert_with(|| crate::config::WorkerConfig {
+                    worker_type: "api".into(),
+                    router: Some(rid),
+                    model: Some(model.to_string()),
+                    enabled: true,
+                    ..Default::default()
+                });
+                return Some(synth);
+            }
+        }
+    }
+
+    // 4. Match a probed or manual model name across configured routers (either in `explicit_model` or `spec`)
+    let wanted_model = model_override.unwrap_or(raw);
+    if !wanted_model.is_empty() {
+        let low = wanted_model.to_ascii_lowercase();
+        // Exact match first, then substring match
+        for pass in [true, false] {
+            for (rid, rec) in probed {
+                if !manifest.routers.contains_key(rid) {
+                    continue;
+                }
+                if let Some(found) = rec.models.iter().find(|m| {
+                    let ml = m.to_ascii_lowercase();
+                    if pass {
+                        ml == low || ml.rsplit('/').next() == Some(low.as_str())
+                    } else {
+                        ml.contains(&low)
+                    }
+                }) {
+                    let slug: String = found
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(found)
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') { c.to_ascii_lowercase() } else { '-' })
+                        .collect();
+                    let synth = format!("api-{}", slug.trim_matches('-'));
+                    manifest.workers.entry(synth.clone()).or_insert_with(|| crate::config::WorkerConfig {
+                        worker_type: "api".into(),
+                        router: Some(rid.clone()),
+                        model: Some(found.clone()),
+                        enabled: true,
+                        ..Default::default()
+                    });
+                    return Some(synth);
+                }
+            }
+            for (rid, rcfg) in &manifest.routers {
+                if let Some(found) = rcfg.manual_models.iter().find(|m| {
+                    let ml = m.to_ascii_lowercase();
+                    if pass { ml == low } else { ml.contains(&low) }
+                }) {
+                    let synth = format!("api-{}-{}", rid, found.replace('/', "-"));
+                    manifest.workers.entry(synth.clone()).or_insert_with(|| crate::config::WorkerConfig {
+                        worker_type: "api".into(),
+                        router: Some(rid.clone()),
+                        model: Some(found.clone()),
+                        enabled: true,
+                        ..Default::default()
+                    });
+                    return Some(synth);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Universal Swarm Orchestrator (Part 2.3):
 /// 1. The chosen orchestrator splits `goal` into subtasks (or explicit subtasks are used)
 /// 2. Every worker gets its own `git worktree`, or a private copy outside Git repositories
@@ -134,36 +293,120 @@ pub async fn run_universal_swarm(
     if goal.trim().is_empty() {
         return Err("informe o objetivo do Swarm".into());
     }
-    let pool = worker_pool_with(manifest, &options.workers);
+    let mut work_manifest = manifest.clone();
+    let probed = ctx.store.load_probed_routers();
+
+    // Resolve requested pool entries (may be worker IDs, CLI aliases, or probed API model names).
+    let resolved_requested: Vec<String> = options
+        .workers
+        .iter()
+        .filter_map(|w| resolve_or_synthesize_worker(&mut work_manifest, &probed, w, None))
+        .collect();
+
+    // Resolve explicit subtasks' worker/model specs before validating the pool.
+    let resolved_tasks: Option<Vec<SwarmSubtask>> = explicit_tasks.map(|list| {
+        let fallback_pool = worker_pool_with(&work_manifest, &resolved_requested);
+        list.into_iter()
+            .enumerate()
+            .filter(|(_, t)| !t.prompt.trim().is_empty())
+            .take(SWARM_MAX_LANES)
+            .map(|(i, mut t)| {
+                if t.id.trim().is_empty() {
+                    t.id = format!("t{}", i + 1);
+                }
+                if t.title.trim().is_empty() {
+                    t.title = format!("Subtask {}", i + 1);
+                }
+                if let Some(wid) = resolve_or_synthesize_worker(
+                    &mut work_manifest,
+                    &probed,
+                    &t.worker,
+                    t.model.as_deref(),
+                ) {
+                    t.worker = wid;
+                } else if !fallback_pool.is_empty() {
+                    t.worker = fallback_pool[i % fallback_pool.len()].clone();
+                }
+                t
+            })
+            .collect()
+    });
+
+    let pool = worker_pool_with(&work_manifest, &resolved_requested);
     if pool.is_empty() {
         return Err("nenhum worker ativo no pool do Swarm".into());
     }
     let fixed_count = options.count.map(|n| n.clamp(1, SWARM_MAX_LANES));
-    let usable = |id: &str| manifest.workers.get(id).is_some_and(|w| w.enabled);
-    let orchestrator = if usable(&manifest.swarm.orchestrator) {
-        manifest.swarm.orchestrator.clone()
-    } else {
-        pool[0].clone()
-    };
+    let explicit_orch = options
+        .orchestrator
+        .as_deref()
+        .and_then(|o| resolve_or_synthesize_worker(&mut work_manifest, &probed, o, None));
+    let orchestrator = explicit_orch
+        .or_else(|| {
+            let id = &work_manifest.swarm.orchestrator;
+            work_manifest
+                .workers
+                .get(id)
+                .is_some_and(|w| w.enabled)
+                .then(|| id.clone())
+        })
+        .unwrap_or_else(|| pool[0].clone());
     let swarm_id = new_id("swm");
+    let created_at_ms = now_epoch_ms();
+    let mut board: Vec<SwarmBoardPost> = Vec::new();
+    let push_board = |board: &mut Vec<SwarmBoardPost>, author: &str, role: &str, kind: &str, text: String| {
+        let post = SwarmBoardPost {
+            id: new_id("post"),
+            ts_ms: now_epoch_ms(),
+            author: author.to_string(),
+            role: role.to_string(),
+            kind: kind.to_string(),
+            text,
+        };
+        ctx.emit("swarm.board", json!({ "swarm_id": swarm_id, "post": post }));
+        board.push(post);
+    };
+
     ctx.emit(
         "swarm.started",
         json!({ "swarm_id": swarm_id, "orchestrator": orchestrator, "goal": goal }),
     );
+    push_board(
+        &mut board,
+        "coordinator",
+        "coordinator",
+        "plan",
+        format!("Dispatched Swarm via {} — {}", orchestrator, goal),
+    );
 
-    let subtasks = match (explicit_tasks, fixed_count) {
+    let subtasks = match (resolved_tasks, fixed_count) {
         (Some(list), _) if !list.is_empty() => list,
         // Fixed N lanes: everyone gets the same goal, so the user picks "same model, N processes"
         // and every lane competes on the whole task.
         (_, Some(n)) => fixed_lanes(&pool, goal, n),
-        _ => plan_subtasks(ctx, manifest, workdir, &orchestrator, goal, &pool).await,
+        _ => plan_subtasks(ctx, &work_manifest, workdir, &orchestrator, goal, &pool).await,
     };
     if ctx.cancel.is_cancelled() {
         return Err("cancelado pelo usuário".into());
     }
     ctx.emit("swarm.planned", json!({ "swarm_id": swarm_id, "subtasks": subtasks }));
+    push_board(
+        &mut board,
+        "coordinator",
+        "coordinator",
+        "plan",
+        format!(
+            "Planned {} subagent(s): {}",
+            subtasks.len(),
+            subtasks
+                .iter()
+                .map(|t| format!("{} [{}]", t.title, t.worker))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ),
+    );
 
-    let use_worktree = manifest.swarm.isolation != "subdir"
+    let use_worktree = work_manifest.swarm.isolation != "subdir"
         && git(workdir, &["rev-parse", "--verify", "HEAD"]).is_ok();
     if use_worktree || git(workdir, &["rev-parse", "--git-dir"]).is_ok() {
         ignore_lane_dir(workdir);
@@ -171,14 +414,14 @@ pub async fn run_universal_swarm(
 
     let parallelism = options
         .max_parallel
-        .unwrap_or(manifest.swarm.max_parallel)
+        .unwrap_or(work_manifest.swarm.max_parallel)
         .clamp(1, SWARM_MAX_LANES);
     let slots = Arc::new(tokio::sync::Semaphore::new(parallelism));
     let mut handles = Vec::new();
     for (idx, task) in subtasks.into_iter().enumerate() {
         let mut lane_ctx = ctx.clone();
         lane_ctx.lane = Some(task.id.clone());
-        let manifest = manifest.clone();
+        let manifest = work_manifest.clone();
         let root = workdir.to_path_buf();
         let swarm_id = swarm_id.clone();
         let slots = slots.clone();
@@ -200,9 +443,48 @@ pub async fn run_universal_swarm(
         }
     }
 
+    for w in &workers {
+        let snippet: String = w.output.chars().take(240).collect();
+        let cost_note = if w.cost_usd > 0.0 {
+            format!(" · ${:.4}", w.cost_usd)
+        } else {
+            String::new()
+        };
+        push_board(
+            &mut board,
+            &w.task_id,
+            "worker",
+            if w.status == "completed" { "report" } else { "error" },
+            format!(
+                "{} ({} · {} · {:.1}s{}): {}",
+                w.title,
+                if w.winner_worker.is_empty() { &w.assigned_worker } else { &w.winner_worker },
+                w.status,
+                w.elapsed_ms as f64 / 1000.0,
+                cost_note,
+                snippet.replace('\n', " ")
+            ),
+        );
+        if let Some(ref rev) = w.review {
+            push_board(
+                &mut board,
+                &rev.reviewer,
+                "reviewer",
+                "review",
+                format!(
+                    "[{}] {} — {}",
+                    w.task_id,
+                    if rev.approved { "Approved" } else { "Rejected" },
+                    rev.notes
+                ),
+            );
+        }
+    }
+
+    let total_cost_usd: f64 = workers.iter().map(|w| w.cost_usd).sum();
     let all_ok = workers.iter().all(|w| w.status == "completed");
     let mut result = SwarmRunResult {
-        swarm_id,
+        swarm_id: swarm_id.clone(),
         goal: goal.to_string(),
         root: workdir.to_string_lossy().into(),
         orchestrator,
@@ -217,15 +499,30 @@ pub async fn run_universal_swarm(
         .into(),
         merged: false,
         discarded: false,
-        merge_summary: "Diffs prontos para revisão; nada foi mesclado ainda.".into(),
+        merge_summary: "Diffs ready for review; nothing merged yet.".into(),
+        total_cost_usd,
+        created_at_ms,
+        board,
         workers,
     };
     if auto_merge && !ctx.cancel.is_cancelled() {
         merge_swarm(&mut result, None);
+        push_board(
+            &mut result.board,
+            "coordinator",
+            "coordinator",
+            "merge",
+            result.merge_summary.clone(),
+        );
     }
     ctx.emit(
         "swarm.finished",
-        json!({ "swarm_id": result.swarm_id, "status": result.status, "merge_summary": result.merge_summary }),
+        json!({
+            "swarm_id": result.swarm_id,
+            "status": result.status,
+            "merge_summary": result.merge_summary,
+            "total_cost_usd": result.total_cost_usd
+        }),
     );
     Ok(result)
 }
@@ -316,6 +613,7 @@ async fn run_lane(
     }
     .into();
     res.winner_worker = outcome.winner_worker;
+    res.model = outcome.winner_model;
     res.failover_timeline = outcome.timeline;
     res.output = if outcome.output.is_empty() {
         outcome.last_error
@@ -324,6 +622,7 @@ async fn run_lane(
     };
     res.prompt_tokens = outcome.prompt_tokens;
     res.completion_tokens = outcome.completion_tokens;
+    res.cost_usd = outcome.cost_usd;
     res.git_diff = match lane.mode {
         "git-worktree" => capture_workspace_git_diff(&lane.dir, 64 * 1024),
         _ => copy_diff(&root, &lane.dir, &lane.baseline),
@@ -359,7 +658,7 @@ pub async fn agent_loop(
     let system = resolve_profile_prompt("default-coder");
     let tools = builtin_tool_schemas(manifest.mcp_gateway.enable_image_tool);
     let mut messages = vec![json!({ "role": "user", "content": prompt })];
-    let (mut pt, mut ct) = (0, 0);
+    let (mut pt, mut ct, mut usd) = (0u64, 0u64, 0.0f64);
     let mut step = 0;
     loop {
         let mut out = execute_chain_with_failover(
@@ -378,8 +677,10 @@ pub async fn agent_loop(
         .await;
         pt += out.prompt_tokens;
         ct += out.completion_tokens;
+        usd += out.cost_usd;
         out.prompt_tokens = pt;
         out.completion_tokens = ct;
+        out.cost_usd = usd;
         step += 1;
         if !out.succeeded || out.tool_calls.is_empty() {
             return out;
@@ -506,8 +807,9 @@ async fn plan_subtasks(
     // Inventing a split without a plan makes lanes collide, so fall back to one honest lane.
     vec![SwarmSubtask {
         id: "t1".into(),
-        title: "Tarefa completa (o orquestrador não devolveu um plano válido)".into(),
+        title: "Full task (orchestrator did not return a structured plan)".into(),
         worker: pool[0].clone(),
+        model: None,
         prompt: goal.to_string(),
         files: vec![],
     }]
@@ -520,8 +822,9 @@ fn fixed_lanes(pool: &[String], goal: &str, n: usize) -> Vec<SwarmSubtask> {
     (1..=n)
         .map(|i| SwarmSubtask {
             id: format!("t{}", i),
-            title: if n == 1 { "Tarefa completa".into() } else { format!("Tarefa completa ({}/{})", i, n) },
+            title: if n == 1 { "Full task".into() } else { format!("Lane {}/{}", i, n) },
             worker: pool[(i - 1) % pool.len()].clone(),
+            model: None,
             prompt: goal.to_string(),
             files: vec![],
         })
@@ -542,13 +845,14 @@ fn parse_subtasks(raw: &str, pool: &[String]) -> Option<Vec<SwarmSubtask>> {
         }
         out.push(SwarmSubtask {
             id,
-            title: item["title"].as_str().unwrap_or("Subtarefa").to_string(),
+            title: item["title"].as_str().unwrap_or("Subtask").to_string(),
             // The orchestrator may name a worker outside the pool the user chose.
             worker: item["worker"]
                 .as_str()
                 .filter(|w| pool.iter().any(|p| p == w))
                 .map(str::to_string)
                 .unwrap_or_else(|| pool[i % pool.len()].clone()),
+            model: item["model"].as_str().map(str::to_string),
             prompt: prompt.to_string(),
             files: item["files"]
                 .as_array()
@@ -864,6 +1168,9 @@ mod tests {
             merged: false,
             discarded: false,
             merge_summary: String::new(),
+            total_cost_usd: 0.0,
+            created_at_ms: 0,
+            board: vec![],
             workers,
         }
     }
@@ -949,5 +1256,53 @@ mod tests {
         assert_eq!(t.len(), 2);
         assert_eq!((t[0].worker.as_str(), t[1].worker.as_str()), ("a", "b"));
         assert_ne!(t[0].id, t[1].id);
+    }
+
+    #[test]
+    fn resolve_or_synthesize_worker_matches_aliases_and_probed_models() {
+        let mut m = HarnessManifest::default();
+        m.workers.insert(
+            "claude-sub".into(),
+            crate::config::WorkerConfig {
+                worker_type: "cli-bridge".into(),
+                preset: Some("claude".into()),
+                command: Some("claude".into()),
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        m.routers.insert(
+            "openrouter".into(),
+            crate::config::RouterConfig {
+                base_url: "https://openrouter.ai/api/v1".into(),
+                api_key_env: "OPENROUTER_API_KEY".into(),
+                ..Default::default()
+            },
+        );
+        let mut probed = BTreeMap::new();
+        probed.insert(
+            "openrouter".into(),
+            crate::store::ProbedRouterRecord {
+                router_id: "openrouter".into(),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                endpoint_used: "https://openrouter.ai/api/v1/models".into(),
+                provider_format: "openrouter".into(),
+                models: vec!["openai/gpt-4.1".into(), "anthropic/claude-sonnet-4-6".into()],
+                probed_at_ms: 0,
+                elapsed_ms: 10,
+                error: None,
+            },
+        );
+        // CLI shorthand resolves to claude-sub
+        assert_eq!(
+            resolve_or_synthesize_worker(&mut m, &probed, "claude", None).as_deref(),
+            Some("claude-sub")
+        );
+        // Probed API model synthesizes an ephemeral API worker on openrouter
+        let synth = resolve_or_synthesize_worker(&mut m, &probed, "gpt-4.1", None).unwrap();
+        let w = m.workers.get(&synth).unwrap();
+        assert_eq!(w.worker_type, "api");
+        assert_eq!(w.router.as_deref(), Some("openrouter"));
+        assert_eq!(w.model.as_deref(), Some("openai/gpt-4.1"));
     }
 }

@@ -6,6 +6,7 @@ mod forge;
 mod handoff;
 mod image_bridge;
 mod permission;
+mod pricing;
 mod proc;
 mod providers;
 mod proxy;

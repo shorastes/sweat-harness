@@ -35,24 +35,29 @@ It runs as an **independent program** alongside **[Sweat Hub](https://github.com
 ## Preview
 
 <p align="center">
-  <img src="docs/screenshots/harness-workspace.png" alt="Sweat Harness Studio — 3-pane workspace with Auto-Failover timeline and Shadow Snapshots" width="100%" />
+  <img src="docs/screenshots/harness-workspace.png" alt="Sweat Harness Studio — 3-pane workspace with project-grouped conversations, chat-driven Swarm, and live API USD spend" width="100%" />
 </p>
 <p align="center">
-  <em>3-pane Telemetry X-Ray Studio (EN / PT-BR) with multi-project sessions, Auto-Failover timeline (<code>codex-sub → claude-sub</code>), and Shadow-Git rollback.</em>
+  <em>3-pane Telemetry X-Ray Studio (EN / PT-BR) with project-grouped conversations, chat-driven Swarm orchestration, real-time API USD spend tracking, and Shadow-Git rollback.</em>
 </p>
 
 <table>
   <tr>
     <td width="50%" align="center">
+      <img src="docs/screenshots/harness-swarm.png" alt="Bat Swarm Colony UI — Overview, Board, Members, and Graph" width="100%" /><br />
+      <sub><strong>Bat Swarm Colony UI</strong> — ask in chat for N subagents &amp; models and monitor Overview, Board, Members, and Colony Graph live.</sub>
+    </td>
+    <td width="50%" align="center">
       <img src="docs/screenshots/harness-setup.png" alt="Guided 5-step Initial Setup Wizard" width="100%" /><br />
       <sub><strong>Guided Onboarding Wizard</strong> — detect installed CLIs &amp; local LLMs, order failover chains, configure your Key Vault, and pick Ask/Turbo &amp; Instruction Forge profiles.</sub>
     </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/harness-hub.png" alt="Live Sweat Hub integration tab inside Sweat Harness" width="100%" /><br />
-      <sub><strong>Live Sweat Hub Integration</strong> — toggle synced skills, instructions, and MCP servers with per-agent target badges and inline <code>SKILL.md</code> inspection.</sub>
-    </td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="docs/screenshots/harness-hub.png" alt="Live Sweat Hub integration tab inside Sweat Harness" width="76%" /><br />
+  <sub><strong>Live Sweat Hub Integration</strong> — toggle synced skills, instructions, and MCP servers with per-agent target badges and inline <code>SKILL.md</code> inspection.</sub>
+</p>
 
 ---
 
@@ -87,7 +92,8 @@ All release binaries and native desktop installers (`.exe`/`.msi`, `.dmg`, `.App
 ### Orchestration, Failover & Swarm
 - **Hybrid Workers (No Double Billing):** Mix native `api` / `local` tool-calling loops with headless `cli-bridge` workers. CLIs keep their own login — nothing is redirected to the local proxy unless you explicitly opt in (`use_local_proxy`).
 - **Auto-Failover with `git diff` Handoff:** Detects HTTP `429` / `402` / `529` and CLI quota exhaustion, preserves partial output, attaches the workspace `git diff`, and seamlessly hands off along `routing.default_chain`.
-- **Universal Swarm (`git worktree` Isolation):** A user-chosen Orchestrator splits tasks across parallel workers in isolated `git worktree` lanes (or isolated copies outside Git) with optional diff review, per-lane Auto-Failover, and conflict-safe `--merge`. Rejected lanes are never merged unless you approve them individually. Supports forcing a single model across all lanes and selecting `1–64` processes with built-in resource/token warnings.
+- **Chat-Driven Universal Swarm & Bat Colony UI (`git worktree` Isolation):** Describe the swarm you want right in chat (*"create a swarm with 3 subagents: Claude for backend, Codex for tests, and Sonnet API for docs"*) — the AI calls `launch_swarm` directly (or `<sweat-handoff>` for CLI workers), resolving CLIs and probed API models on the fly. Track every subagent in the pixel-art **Bat Swarm Studio** (`Overview`, `Board`, `Members`, `Graph`) with isolated `git worktree` lanes, diff review, Auto-Failover, and conflict-safe `--merge`.
+- **Real-Time API Key Spend Tracking (USD):** Tracks dollar spend automatically for API-key workers (exact when reported by OpenRouter, otherwise estimated from model token rates) in the titlebar, messages, Context X-Ray, Bat Colony cards, and *Settings → Keys*. Subscription CLIs and local LLMs always show `$0.00`.
 - **Role Delegation & Lead Agent:** Talk to one lead worker while delegating specialized roles (*Code*, *Architecture / Debug*, *Mechanical*, *Diff Reviewer*, *Images*) automatically inside the same conversation.
 
 ### Studio UX & Observability

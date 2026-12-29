@@ -610,12 +610,22 @@ async fn start_chat(state: &ServerState, body: &Value) -> Result<Started, Failur
         return Err(bad("o prompt não pode ser vazio"));
     }
     let session = opt_text(body, "session_id").unwrap_or_else(|| new_id("sess"));
+    let profile = opt_text(body, "profile").unwrap_or_else(|| "default-coder".into());
+    // Persist the session record synchronously BEFORE spawning the background task so
+    // immediate GET /api/session & GET /api/sessions calls never race with a 404 or drop it.
+    let clean_wd = clean_dir(&workdir);
+    if state.store.load_session(&session).is_err() {
+        let mut init_rec = new_session(&clean_wd, &prompt.chars().take(64).collect::<String>(), &profile);
+        init_rec.id = session.clone();
+        init_rec.status = "running".into();
+        let _ = state.store.save_session(&init_rec);
+    }
     let mut ctx = state.start("chat", body, Some(session.clone()), &prompt)?;
     ctx.read_only = review;
     let opts = RunSessionOptions {
         session_id: Some(session),
         prompt,
-        profile: opt_text(body, "profile").unwrap_or_else(|| "default-coder".into()),
+        profile,
         worker,
         smart_route: body["smart_route"].as_bool().unwrap_or(true),
         max_steps: body["max_steps"].as_u64().unwrap_or(DEFAULT_MAX_STEPS) as usize,
@@ -627,7 +637,7 @@ async fn start_chat(state: &ServerState, body: &Value) -> Result<Started, Failur
     let job = {
         let ctx = ctx.clone();
         async move {
-            let res = run_session_turn(&ctx, &manifest, &workdir, opts).await?;
+            let res = run_session_turn(&ctx, &manifest, &clean_wd, opts).await?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
     };
@@ -638,7 +648,7 @@ fn new_session(workdir: &Path, title: &str, profile: &str) -> SessionRecord {
     SessionRecord {
         id: new_id("sess"),
         title: title.into(),
-        workdir: workdir.to_string_lossy().to_string(),
+        workdir: clean_dir(workdir).to_string_lossy().to_string(),
         profile: profile.into(),
         status: "idle".into(),
         created_at_ms: now_epoch_ms(),
@@ -650,6 +660,7 @@ fn new_session(workdir: &Path, title: &str, profile: &str) -> SessionRecord {
         snapshots: vec![],
         total_prompt_tokens: 0,
         total_completion_tokens: 0,
+        total_cost_usd: 0.0,
     }
 }
 
@@ -809,12 +820,13 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
         // ---- Sessions ----
         ("GET", "/api/sessions") => {
             let list: Vec<Value> = store
-                .list_sessions(200)
+                .list_sessions(250)
                 .iter()
                 .map(|s| json!({
                     "id": s.id, "title": s.title, "workdir": s.workdir, "profile": s.profile, "status": s.status,
                     "created_at_ms": s.created_at_ms, "updated_at_ms": s.updated_at_ms, "message_count": s.messages.len(),
-                    "tokens": s.total_prompt_tokens + s.total_completion_tokens
+                    "tokens": s.total_prompt_tokens + s.total_completion_tokens,
+                    "cost_usd": s.total_cost_usd
                 }))
                 .collect();
             json!({ "ok": true, "sessions": list })
@@ -970,6 +982,7 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
                 "workers": string_list(&body["workers"]),
                 "count": body["count"].as_u64().map(|n| n as usize),
                 "max_parallel": body["max_parallel"].as_u64().map(|n| n as usize),
+                "orchestrator": opt_text(body, "orchestrator"),
             }))
             .unwrap_or_default();
             let ctx = state.start("swarm", body, None, &goal)?;
@@ -1152,6 +1165,24 @@ async fn status(state: &ServerState, manifest: &HarnessManifest, workdir: &Path)
             items.values_mut().filter(|v| v.is_object()).for_each(mask_key);
         }
     }
+    let now = now_epoch_ms();
+    let day_ms = 86_400_000u64;
+    let sessions_all = state.store.list_sessions(500);
+    let swarms_all = list_runs(state.store.root(), 100);
+    let mut total_usd = 0.0f64;
+    let mut today_usd = 0.0f64;
+    for s in &sessions_all {
+        total_usd += s.total_cost_usd;
+        if now.saturating_sub(s.updated_at_ms) < day_ms {
+            today_usd += s.total_cost_usd;
+        }
+    }
+    for sw in &swarms_all {
+        total_usd += sw.total_cost_usd;
+        if sw.created_at_ms > 0 && now.saturating_sub(sw.created_at_ms) < day_ms {
+            today_usd += sw.total_cost_usd;
+        }
+    }
     json!({
         "ok": true,
         "version": VERSION,
@@ -1168,6 +1199,10 @@ async fn status(state: &ServerState, manifest: &HarnessManifest, workdir: &Path)
             "skills": manifest.skills.iter().filter(|s| s.enabled).count(),
             "instructions": manifest.instructions.iter().filter(|s| s.enabled).count(),
             "mcp_servers": manifest.mcp_servers.iter().filter(|s| s.enabled).count()
+        },
+        "api_spend": {
+            "total_usd": total_usd,
+            "today_usd": today_usd
         },
         "runs": state.manager.list(),
         "needs_setup": needs_setup(manifest),
@@ -2788,7 +2823,7 @@ mod tests {
             let lanes = res["workers"].as_array().unwrap();
             assert_eq!(lanes.len(), 3, "{}", v);
             assert!(lanes.iter().all(|w| w["assigned_worker"] == "same"), "{}", v);
-            assert!(lanes.iter().all(|w| w["title"].as_str().unwrap().contains("Tarefa completa")), "{}", v);
+            assert!(lanes.iter().all(|w| w["title"].as_str().unwrap().contains("Lane ")), "{}", v);
             // Every lane ran on the chosen worker (the same model), not the manifest pool.
             assert!(lanes.iter().all(|w| w["winner_worker"] == "same"), "{}", v);
             let _ = fs::remove_dir_all(root);

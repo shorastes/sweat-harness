@@ -5,6 +5,7 @@ import {
   openModal, closeModal, readForm, field, check, newRunId,
 } from "/core.js";
 import { tr, onLangChange, langSwitchHtml } from "/i18n.js";
+import { formatUsd } from "/swarm_ui.js";
 import { loadStatus, loadProfiles, loadImages, launchSwarm, probeAll } from "/app.js";
 
 const getTabs = () => [
@@ -194,7 +195,21 @@ const PANES = {
           <div class="muted-xs">${tr("If you forget this password, Vault keys cannot be recovered.", "Se você esquecer a senha, as chaves do Cofre não podem ser recuperadas.")}</div>
           <div class="btn-row"><button class="btn btn-primary sm" type="submit">${tr("Encrypt Vault", "Criptografar o Cofre")}</button></div>
         </form>`;
+    const spend = (state.status && state.status.api_spend) || { total_usd: 0, today_usd: 0 };
+    const spendCard = `<div class="modal-card">
+      <div class="item-row flat">
+        <div class="item-main">
+          <div class="strong">${tr("API Key Spend (USD)", "Gasto em Chaves de API (USD)")}</div>
+          <div class="muted-xs">${tr("Tracked automatically for API-key workers (exact when reported by OpenRouter, otherwise estimated from model token rates). Subscription CLIs and local LLMs are $0.00.", "Calculado automaticamente para workers de API (exato quando informado pelo OpenRouter, ou estimado pelo preço do modelo). CLIs com assinatura e LLMs locais custam $0.00.")}</div>
+        </div>
+        <div class="item-actions">
+          <span class="cost-pill mono">${tr("24h:", "24h:")} ${formatUsd(spend.today_usd)}</span>
+          <span class="cost-pill mono">${tr("Total:", "Total:")} ${formatUsd(spend.total_usd)}</span>
+        </div>
+      </div>
+    </div>`;
     return `${section(tr("Key Vault", "Cofre de Chaves"), protectedVault ? tr("Password-encrypted (AES-256-GCM). Unlock lasts for this session.", "Criptografado com senha (AES-256-GCM). O desbloqueio vale para esta sessão.") : tr("Stored only on this machine. Without a password, anyone with OS account access can read them.", "Salvas só neste computador. Sem senha de criptografia, quem acessa sua conta do sistema consegue lê-las."))}
+      ${spendCard}
       ${vaultNotice}
       ${rawKeyBanner()}
       ${vaultControls}
@@ -1027,6 +1042,7 @@ export function openSwarm() {
 }
 
 actions["settings-open"] = (el) => openSettings(el.dataset.tab);
+actions["colony-new-manual"] = () => openSwarm();
 actions["swarm-go"] = async () => {
   const goal = $("m-goal").value.trim();
   if (!goal) return toast(tr("Describe the goal", "Descreva o objetivo"), "", false);

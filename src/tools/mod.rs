@@ -301,7 +301,7 @@ pub async fn dispatch_tool(
         ctx.tool_finished(call_id, false, &res.output);
         res
     };
-    let mutates = matches!(tool_name, "edit" | "write" | "shell" | "snapshot_rollback" | "generate_image" | "delegate");
+    let mutates = matches!(tool_name, "edit" | "write" | "shell" | "snapshot_rollback" | "generate_image" | "delegate" | "launch_swarm");
     if ctx.read_only && mutates {
         return blocked(true, format!("{} is not available: this is a read-only turn (review). Answer with text.", tool_name));
     }
@@ -311,9 +311,8 @@ pub async fn dispatch_tool(
             format!("Permission denied by policy for {} ({})", tool_name, resource),
         );
     }
-    // Delegating is not asked about by itself: starting the other CLI is, and so is each tool of an
-    // API worker.
-    if effect == Effect::Ask && !ctx.turbo && tool_name != "delegate" {
+    // Delegating & launching a swarm ask per-lane/per-tool instead of double-prompting.
+    if effect == Effect::Ask && !ctx.turbo && !matches!(tool_name, "delegate" | "launch_swarm") {
         if matches!(ctx.approver, crate::run_ctx::Approver::None) {
             return blocked(
                 false,
@@ -484,6 +483,9 @@ pub async fn dispatch_tool(
         "delegate" => {
             let arg = |k: &str| args[k].as_str().unwrap_or("");
             crate::handoff::run_delegate(ctx, manifest, workdir, call_id, arg("to"), arg("task")).await
+        }
+        "launch_swarm" => {
+            crate::handoff::run_chat_swarm(ctx, manifest, workdir, args).await
         }
         other => Err(format!("unknown tool: {}", other)),
     };

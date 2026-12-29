@@ -57,6 +57,7 @@ pub struct WorkerCallResult {
     pub tool_calls: Vec<ParsedToolCall>,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    pub cost_usd: f64,
     pub elapsed_ms: u64,
 }
 
@@ -75,6 +76,7 @@ pub struct FailoverChainOutcome {
     pub git_diff: String,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    pub cost_usd: f64,
     pub last_error: String,
 }
 
@@ -461,6 +463,7 @@ pub async fn execute_chain_with_failover(
         git_diff: String::new(),
         prompt_tokens: 0,
         completion_tokens: 0,
+        cost_usd: 0.0,
         last_error: String::new(),
     };
     if let Some(w) = req.explicit_worker.filter(|w| !w.trim().is_empty()) {
@@ -554,10 +557,12 @@ pub async fn execute_chain_with_failover(
             elapsed_ms: res.elapsed_ms,
             prompt_tokens: res.prompt_tokens,
             completion_tokens: res.completion_tokens,
+            cost_usd: res.cost_usd,
         });
         out.timeline = format_timeline(&out.attempts);
         out.prompt_tokens += res.prompt_tokens;
         out.completion_tokens += res.completion_tokens;
+        out.cost_usd += res.cost_usd;
 
         if res.succeeded {
             out.succeeded = true;
@@ -772,6 +777,7 @@ struct StreamState {
     tools: std::collections::BTreeMap<u64, (String, String, String)>,
     prompt_tokens: u64,
     completion_tokens: u64,
+    provider_cost_usd: Option<f64>,
     error: Option<String>,
     finished: bool,
 }
@@ -785,6 +791,9 @@ impl StreamState {
         if let Some(n) = v["usage"]["prompt_tokens"].as_u64() {
             self.prompt_tokens = n;
             self.completion_tokens = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+        }
+        if let Some(c) = v["usage"]["cost"].as_f64().or_else(|| v["usage"]["total_cost"].as_f64()) {
+            self.provider_cost_usd = Some(c);
         }
         let choice = &v["choices"][0];
         if choice["finish_reason"].is_string() {
@@ -1118,10 +1127,18 @@ async fn execute_api_worker(
         }
 
         let tool_calls = st.tool_calls();
+        let cost = crate::pricing::compute_cost(
+            &worker.worker_type,
+            &model,
+            st.prompt_tokens,
+            st.completion_tokens,
+            st.provider_cost_usd,
+        );
         let mut res = WorkerCallResult {
             http_status: status,
             prompt_tokens: st.prompt_tokens,
             completion_tokens: st.completion_tokens,
+            cost_usd: cost.usd,
             elapsed_ms: started.elapsed().as_millis() as u64,
             ..Default::default()
         };

@@ -75,6 +75,8 @@ pub struct SessionMessage {
     pub snapshot: Option<String>,
     #[serde(default)]
     pub tokens_est: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
     pub created_at_ms: u64,
 }
 
@@ -93,6 +95,8 @@ pub struct WorkerAttempt {
     pub elapsed_ms: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +122,8 @@ pub struct SessionRecord {
     pub total_prompt_tokens: u64,
     #[serde(default)]
     pub total_completion_tokens: u64,
+    #[serde(default)]
+    pub total_cost_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,13 +238,18 @@ impl HarnessStore {
     }
 
     pub fn load_session(&self, id: &str) -> Result<SessionRecord, String> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.session_path(id);
+        Self::read_session_file(&path, id)
+    }
+
+    fn read_session_file(path: &Path, label: &str) -> Result<SessionRecord, String> {
         let mut last_err = None;
         for attempt in 0..6u64 {
-            match fs::read_to_string(&path) {
+            match fs::read_to_string(path) {
                 Ok(raw) => {
                     return serde_json::from_str(&raw)
-                        .map_err(|e| format!("corrupt session {}: {}", id, e));
+                        .map_err(|e| format!("corrupt session {}: {}", label, e));
                 }
                 Err(e) => {
                     let transient = e.kind() == std::io::ErrorKind::PermissionDenied
@@ -253,12 +264,13 @@ impl HarnessStore {
         }
         Err(format!(
             "session {} not found: {}",
-            id,
+            label,
             last_err.map(|e| e.to_string()).unwrap_or_default()
         ))
     }
 
     pub fn delete_session(&self, id: &str) -> Result<(), String> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.session_path(id);
         if path.exists() {
             fs::remove_file(&path).map_err(|e| format!("failed to delete session {}: {}", id, e))?;
@@ -267,16 +279,21 @@ impl HarnessStore {
     }
 
     pub fn list_sessions(&self, limit: usize) -> Vec<SessionRecord> {
+        // Hold io_lock so concurrent save_session atomic renames on Windows never cause
+        // transient PermissionDenied/sharing-violation drops in the sidebar list.
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let dir = self.root.join("sessions");
         let mut out = Vec::new();
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("json") {
-                    if let Ok(raw) = fs::read_to_string(&p) {
-                        if let Ok(rec) = serde_json::from_str::<SessionRecord>(&raw) {
-                            out.push(rec);
-                        }
+                    let label = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("session");
+                    if let Ok(rec) = Self::read_session_file(&p, label) {
+                        out.push(rec);
                     }
                 }
             }
@@ -494,6 +511,7 @@ mod tests {
             snapshots: vec![],
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
+            total_cost_usd: 0.0,
         };
         store.save_session(&sess).unwrap();
 

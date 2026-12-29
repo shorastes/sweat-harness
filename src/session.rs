@@ -41,6 +41,7 @@ pub struct RunSessionResult {
     pub tool_results: Vec<ToolCallResult>,
     pub snapshot_before: Option<String>,
     pub snapshot_after: Option<String>,
+    pub total_cost_usd: f64,
     pub context_usage: ContextUsageReport,
 }
 
@@ -157,9 +158,10 @@ pub async fn run_session_turn(
         snapshots: vec![],
         total_prompt_tokens: 0,
         total_completion_tokens: 0,
+        total_cost_usd: 0.0,
     });
     session.status = "running".into();
-    if session.messages.is_empty() && matches!(session.title.as_str(), "" | "Nova conversa") {
+    if session.messages.is_empty() && matches!(session.title.as_str(), "" | "Nova conversa" | "New conversation") {
         session.title = opts.prompt.chars().take(64).collect();
     }
     store.save_session(&session)?;
@@ -213,6 +215,7 @@ pub async fn run_session_turn(
     if handoffs {
         let current = opts.worker.as_deref().or(handoff::lead(manifest)).unwrap_or("");
         tools.extend(handoff::delegate_schema(manifest, current));
+        tools.extend(handoff::launch_swarm_schema(manifest, store));
     }
     let tool_schemas_chars = serde_json::to_string(&tools).map(|s| s.len()).unwrap_or(0);
 
@@ -288,6 +291,7 @@ pub async fn run_session_turn(
         timeline = outcome.timeline.clone();
         session.total_prompt_tokens += outcome.prompt_tokens;
         session.total_completion_tokens += outcome.completion_tokens;
+        session.total_cost_usd += outcome.cost_usd;
 
         if !outcome.succeeded {
             status = if outcome.cancelled {
@@ -338,6 +342,7 @@ pub async fn run_session_turn(
             role: "assistant".into(),
             content: outcome.output.clone(),
             tokens_est: estimate_tokens(&outcome.output),
+            cost_usd: outcome.cost_usd,
             created_at_ms: now_epoch_ms(),
             tool_calls: outcome.tool_calls.clone(),
             worker: Some(outcome.winner_worker.clone()),
@@ -401,14 +406,18 @@ pub async fn run_session_turn(
                     None => tr.output.clone(),
                 };
                 final_output = format!("{}\n\n{}", final_output, text).trim().to_string();
-                if tc.name == "delegate" {
+                if tc.name == "delegate" || tc.name == "launch_swarm" {
                     session.messages.push(SessionMessage {
                         id: new_id("msg"),
                         role: "assistant".into(),
                         tokens_est: estimate_tokens(&text),
                         content: text,
                         created_at_ms: now_epoch_ms(),
-                        worker: handoff::worker_for(manifest, tc.arguments["to"].as_str().unwrap_or("")),
+                        worker: if tc.name == "launch_swarm" {
+                            Some("swarm".into())
+                        } else {
+                            handoff::worker_for(manifest, tc.arguments["to"].as_str().unwrap_or(""))
+                        },
                         ..Default::default()
                     });
                 }
@@ -489,6 +498,7 @@ pub async fn run_session_turn(
         tool_results: all_tool_results,
         snapshot_before,
         snapshot_after,
+        total_cost_usd: session.total_cost_usd,
         context_usage: final_usage,
     })
 }

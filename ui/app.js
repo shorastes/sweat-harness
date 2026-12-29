@@ -4,6 +4,7 @@ import {
 } from "/core.js";
 import { tr, applyHtmlI18n, onLangChange } from "/i18n.js";
 import { openSettings, openForge, openSwarm, openImages, drawGallery, refreshSettings } from "/settings.js";
+import { batAvatarSvg, formatUsd, openColonyModal, refreshColonyModal } from "/swarm_ui.js";
 import { openSetup } from "/setup.js";
 
 const getSlashCommands = () => [
@@ -33,7 +34,23 @@ export async function loadStatus() {
 }
 
 export async function loadSessions() {
-  state.sessions = (await api("/api/sessions")).sessions || [];
+  const fetched = (await api("/api/sessions")).sessions || [];
+  // Keep any active/pending in-memory session pinned so a brand-new run never blinks out of the sidebar.
+  const seen = new Set(fetched.map((s) => s.id));
+  for (const run of state.runs.values()) {
+    if (run.session_id && !seen.has(run.session_id)) {
+      fetched.unshift({
+        id: run.session_id,
+        title: (run.prompt || tr("New conversation", "Nova conversa")).slice(0, 64),
+        workdir: (state.status && state.status.workdir) || "",
+        status: "running",
+        updated_at_ms: Date.now(),
+        cost_usd: 0,
+      });
+      seen.add(run.session_id);
+    }
+  }
+  state.sessions = fetched;
   renderThreads();
 }
 
@@ -48,7 +65,11 @@ export async function loadProjects() {
 }
 
 function normDir(p) {
-  return String(p || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return String(p || "")
+    .replace(/^\\\\\?\\/, "")
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "")
+    .toLowerCase();
 }
 
 function lastSessionKey(workdir) {
@@ -70,15 +91,15 @@ async function loadSession(id = state.activeSessionId) {
       if (state.activeSessionId !== id) return; // the user switched meanwhile
       const session = data && data.session && typeof data.session === "object" ? data.session : null;
       if (!session) {
-        if (!runOf(id)) state.session = null;
+        if (!runOf(id) && !(state.session && state.session.id === id)) state.session = null;
       } else {
         if (!Array.isArray(session.messages)) session.messages = [];
         state.session = session;
         rememberActiveSession(session.id, session.workdir);
       }
     } catch (err) {
-      // A brand-new conversation only reaches the disk when its run starts.
-      if (!runOf(id)) {
+      // Never wipe an already-rendered or in-flight conversation on a transient error.
+      if (!runOf(id) && err.status === 404 && !(state.session && state.session.id === id)) {
         if (state.activeSessionId === id) state.activeSessionId = null;
         state.session = null;
       }
@@ -335,6 +356,17 @@ function renderShell() {
   $("crumb-project-name").textContent = $("empty-project").textContent = st.project_name || "workspace";
   $("btn-switch-workdir").title = `${st.workdir} — ${tr("switch folder (/cd)", "trocar pasta (/cd)")}`;
   $("proxy-short").textContent = `Proxy ${st.bind_url.replace("http://", "")}/v1`;
+  const spendEl = $("btn-api-spend");
+  if (spendEl) {
+    const spend = st.api_spend || { total_usd: 0, today_usd: 0 };
+    const hasApiWorker = Object.values(workers()).some((w) => w.enabled !== false && w.type === "api");
+    const showSpend = spend.total_usd > 0 || hasApiWorker;
+    spendEl.hidden = !showSpend;
+    if ($("api-spend-short")) {
+      $("api-spend-short").textContent = `${formatUsd(spend.total_usd)} API`;
+    }
+    spendEl.title = `${tr("API spend (24h / Total):", "Gasto de API (24h / Total):")} ${formatUsd(spend.today_usd)} / ${formatUsd(spend.total_usd)} — ${tr("click to open Keys", "clique para abrir Chaves")}`;
+  }
   $("left-workers-count").textContent = Object.values(workers()).filter((w) => w.enabled !== false).length;
   $("left-swarm-badge").textContent = m.swarm && m.swarm.isolation === "subdir" ? "DIR" : "WT";
   const chain = (m.routing && m.routing.default_chain) || [];
@@ -447,17 +479,22 @@ function sameDir(a, b) {
   return normDir(a) === normDir(b);
 }
 
+const collapsedProjects = new Set(
+  (() => {
+    try { return JSON.parse(prefs.get("collapsedProjects", "[]")); } catch { return []; }
+  })()
+);
+
+function toggleProjectCollapse(key) {
+  if (collapsedProjects.has(key)) collapsedProjects.delete(key);
+  else collapsedProjects.add(key);
+  prefs.set("collapsedProjects", JSON.stringify([...collapsedProjects]));
+  renderThreads();
+}
+
 function renderProjects() {
-  const box = $("projects-list");
-  if (!box) return;
-  const list = state.projects || [];
-  box.innerHTML = list.length
-    ? list.map((p) => `<button type="button" class="project-item ${p.current ? "active" : ""} ${p.exists === false ? "missing" : ""}" data-act="open-project" data-path="${esc(p.path)}" title="${esc(p.path)}${p.exists === false ? tr(" (folder not found)", " (pasta não encontrada)") : ""}">
-        <svg class="project-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-        <span class="project-name">${esc(p.name)}</span>
-        ${p.chats ? `<span class="project-count mono">${p.chats}</span>` : ""}
-      </button>`).join("")
-    : `<div class="muted-xs pad"><button type="button" class="link-btn" data-act="open-workdir-modal">${tr("Open a folder", "Abrir uma pasta")}</button></div>`;
+  // Unified sidebar: projects and all their conversations render together in renderThreads().
+  renderThreads();
 }
 
 function renderThreads() {
@@ -465,22 +502,98 @@ function renderThreads() {
   const item = (s) => {
     const run = runOf(s.id);
     const waiting = run && run.approvals.size;
-    return `<div class="thread-item ${s.id === state.activeSessionId ? "active" : ""}" data-act="open-thread" data-id="${esc(s.id)}" title="${esc(s.workdir)}">
+    const costBadge = s.cost_usd > 0 ? `<span class="cost-pill mono" title="${tr("Estimated API cost", "Custo estimado de API")}">${formatUsd(s.cost_usd)}</span>` : "";
+    return `<div class="thread-item ${s.id === state.activeSessionId ? "active" : ""}" data-act="open-thread" data-id="${esc(s.id)}" title="${esc(s.workdir || "")}">
       ${run ? `<span class="thread-running-dot"></span>` : ""}
       <span class="thread-title">${esc(s.title || tr("New conversation", "Nova conversa"))}</span>
       ${waiting ? `<span class="badge warn">${tr("approve", "aprovar")}</span>` : ""}
+      ${costBadge}
       <span class="thread-time mono">${relTime(s.updated_at_ms)}</span>
       <button class="thread-del" data-act="delete-thread" data-id="${esc(s.id)}" data-confirm="${tr("Delete?", "Excluir?")}" title="${tr("Delete conversation", "Excluir conversa")}">✕</button>
     </div>`;
   };
-  // Like Codex: the list shows the conversations of the open project folder.
-  const here = state.status ? state.status.workdir : "";
-  const mine = here ? state.sessions.filter((s) => sameDir(s.workdir, here)) : state.sessions;
-  const running = mine.filter(isRunning);
-  const idle = mine.filter((s) => !isRunning(s));
-  $("group-running-wrap").hidden = running.length === 0;
-  $("threads-running").innerHTML = running.map(item).join("");
-  $("threads-idle").innerHTML = idle.map(item).join("") || `<div class="muted-xs pad">${tr("No conversations in this project yet.", "Nenhuma conversa neste projeto ainda.")}</div>`;
+
+  // Running conversations pinned at top across all projects
+  const runningAll = state.sessions.filter(isRunning);
+  $("group-running-wrap").hidden = runningAll.length === 0;
+  $("threads-running").innerHTML = runningAll.map(item).join("");
+
+  // Build unified project groups so EVERY conversation is visible directly in the sidebar,
+  // organized by project folder without requiring clicking into a project first!
+  const curDir = state.status ? state.status.workdir : "";
+  const curKey = normDir(curDir);
+  const groups = new Map(); // normDir -> { key, name, path, current, exists, sessions: [] }
+
+  for (const p of state.projects || []) {
+    const key = normDir(p.path);
+    if (!key) continue;
+    groups.set(key, {
+      key,
+      name: p.name || p.path,
+      path: p.path,
+      current: p.current || key === curKey,
+      exists: p.exists !== false,
+      sessions: [],
+    });
+  }
+  if (curKey && !groups.has(curKey)) {
+    groups.set(curKey, {
+      key: curKey,
+      name: (state.status && state.status.project_name) || curDir,
+      path: curDir,
+      current: true,
+      exists: true,
+      sessions: [],
+    });
+  }
+  for (const s of state.sessions) {
+    const key = normDir(s.workdir) || "__other__";
+    if (!groups.has(key)) {
+      const parts = String(s.workdir || "").replace(/\\/g, "/").replace(/\/+$/, "").split("/");
+      groups.set(key, {
+        key,
+        name: parts.pop() || tr("Other", "Outros"),
+        path: s.workdir || "",
+        current: key === curKey,
+        exists: true,
+        sessions: [],
+      });
+    }
+    groups.get(key).sessions.push(s);
+  }
+
+  const ordered = [...groups.values()].sort((a, b) => {
+    if (a.current !== b.current) return a.current ? -1 : 1;
+    const at = a.sessions[0] ? a.sessions[0].updated_at_ms || 0 : 0;
+    const bt = b.sessions[0] ? b.sessions[0].updated_at_ms || 0 : 0;
+    if (at !== bt) return bt - at;
+    return a.name.localeCompare(b.name);
+  });
+
+  const box = $("projects-list");
+  if (box) {
+    box.innerHTML = ordered.length
+      ? ordered.map((g) => {
+          const isCollapsed = collapsedProjects.has(g.key);
+          const threadsHtml = g.sessions.length
+            ? g.sessions.map(item).join("")
+            : `<div class="muted-xs proj-empty">${tr("No conversations yet.", "Nenhuma conversa ainda.")}</div>`;
+          return `<div class="proj-group ${g.current ? "is-current" : ""} ${isCollapsed ? "is-collapsed" : ""}">
+            <div class="proj-head">
+              <button type="button" class="proj-toggle" data-act="toggle-project-group" data-key="${esc(g.key)}" title="${esc(g.path)}${g.exists === false ? tr(" (folder not found)", " (pasta não encontrada)") : ""}">
+                <span class="proj-chev">${isCollapsed ? "▸" : "▾"}</span>
+                <svg class="project-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                <span class="project-name">${esc(g.name)}</span>
+                <span class="project-count mono">${g.sessions.length}</span>
+              </button>
+              <button type="button" class="proj-new-btn" data-act="new-in-project" data-path="${esc(g.path)}" title="${tr("New conversation in this project", "Nova conversa neste projeto")}">+</button>
+            </div>
+            <div class="proj-threads">${threadsHtml}</div>
+          </div>`;
+        }).join("")
+      : `<div class="muted-xs pad"><button type="button" class="link-btn" data-act="open-workdir-modal">${tr("Open a folder", "Abrir uma pasta")}</button></div>`;
+  }
+
   const cur = state.sessions.find((s) => s.id === state.activeSessionId);
   $("crumb-thread-title").textContent = (cur && cur.title) || tr("New conversation", "Nova conversa");
 }
@@ -561,7 +674,10 @@ function renderTimeline() {
             .join("")}</div></details>` : ""}
         ${m.content.trim() ? `<div class="msg-actions">
           <button class="msg-act-btn" data-act="copy-message" data-idx="${i}">${tr("Copy", "Copiar")}</button>
-          ${m.worker ? `<span class="mono">${esc(m.worker)}</span>` : ""}<span class="mono">${relTime(m.created_at_ms)}</span>
+          ${m.worker ? `<span class="mono">${esc(m.worker)}</span>` : ""}
+          ${m.cost_usd > 0 ? `<span class="cost-pill mono" title="${tr("Estimated API cost for this reply", "Custo estimado de API desta resposta")}">${formatUsd(m.cost_usd)}</span>` : ""}
+          ${m.worker === "swarm" ? `<button class="msg-act-btn" data-act="open-colony">${tr("Open Bat Swarm", "Abrir Colônia Swarm")}</button>` : ""}
+          <span class="mono">${relTime(m.created_at_ms)}</span>
         </div>` : ""}
       </div>`;
     } else if (m.role === "tool") {
@@ -661,11 +777,15 @@ function renderOverview() {
     : tr("No snapshots captured yet.", "Nenhum snapshot capturado ainda.");
   const ctx = state.latestContext;
   const total = sess ? (sess.total_prompt_tokens || 0) + (sess.total_completion_tokens || 0) : 0;
+  const sessCost = sess ? Number(sess.total_cost_usd || 0) : 0;
   $("insp-tokens-badge").textContent = total > 9999 ? `${Math.round(total / 1000)}k` : total;
+  const costRow = sessCost > 0
+    ? `<div class="ctx-bucket-row mono"><span><i class="dot" style="background:#4ade80"></i>${tr("API Spend (this chat)", "Gasto de API (esta conversa)")}</span><span class="cost-pill">${formatUsd(sessCost)}</span></div>`
+    : "";
   if (!ctx) {
-    $("xray-pct").textContent = "";
+    $("xray-pct").textContent = sessCost > 0 ? formatUsd(sessCost) : "";
     $("xray-bar").innerHTML = "";
-    $("xray-buckets").innerHTML = `<div class="muted-xs">${tr("Send a message to measure tokens by category.", "Envie uma mensagem para medir tokens por categoria.")}</div>`;
+    $("xray-buckets").innerHTML = `${costRow}<div class="muted-xs">${tr("Send a message to measure tokens by category.", "Envie uma mensagem para medir tokens por categoria.")}</div>`;
     return;
   }
   const colors = ["#7AB7FF", "#5EEAD4", "#C4A5FF", "#FBBF24", "#F0445E"];
@@ -674,9 +794,10 @@ function renderOverview() {
   $("xray-bar").innerHTML = ctx.buckets
     .map((b, i) => `<div style="width:${b.tokens ? Math.max((b.tokens / sum) * 100, 3) : 0}%;background:${colors[i % 5]}"></div>`)
     .join("");
-  $("xray-buckets").innerHTML = ctx.buckets
-    .map((b, i) => `<div class="ctx-bucket-row mono"><span><i class="dot" style="background:${colors[i % 5]}"></i>${esc(b.label)}</span><span>${b.tokens}</span></div>`)
-    .join("");
+  $("xray-buckets").innerHTML =
+    ctx.buckets
+      .map((b, i) => `<div class="ctx-bucket-row mono"><span><i class="dot" style="background:${colors[i % 5]}"></i>${esc(b.label)}</span><span>${b.tokens}</span></div>`)
+      .join("") + costRow;
 }
 
 function renderDiffPanel() {
@@ -725,18 +846,41 @@ function renderSwarmPanel() {
   const det = (key, title, body) => `<details data-key="${esc(key)}" ${open.has(key) ? "open" : ""}><summary>${title}</summary>${body}</details>`;
   let html = "";
   if (live) {
-    html += `<div class="modal-card"><div class="panel-title"><span>${tr("Running", "Em execução")}</span><button class="link-btn" data-act="cancel-run" data-id="${esc(live.run_id)}">${tr("Stop", "Parar")}</button></div>
-      <div class="muted-xs">${esc(live.prompt)}</div>
-      ${[...live.lanes].map(([id, l]) => `<div class="lane-live"><div class="mono"><span class="spinner-dot"></span> ${esc(id)} · ${esc(l.worker)}</div>
-        ${l.tool ? `<div class="muted-xs mono clip">${esc(l.tool)}</div>` : ""}<div class="muted-xs lane-text">${esc(l.text.slice(-280))}</div></div>`).join("") || `<div class="muted-xs">${tr("Planning subtasks…", "Planejando subtarefas…")}</div>`}</div>`;
+    html += `<div class="modal-card swarm-mini-card">
+      <div class="swarm-mini-head">
+        ${batAvatarSvg({ coordinator: true, size: 32, animated: true })}
+        <div class="swarm-mini-meta">
+          <div class="panel-title"><span>${tr("Live Bat Swarm", "Colônia ao vivo")}</span><button class="link-btn" data-act="cancel-run" data-id="${esc(live.run_id)}">${tr("Stop", "Parar")}</button></div>
+          <div class="muted-xs clip">${esc(live.prompt)}</div>
+        </div>
+      </div>
+      ${[...live.lanes].map(([id, l], idx) => `<div class="lane-live lane-bat-row">
+        ${batAvatarSvg({ coordinator: false, index: idx, size: 24, animated: l.status !== "completed" && l.status !== "failed" })}
+        <div class="lane-bat-info">
+          <div class="mono">${esc(l.title || id)} · ${esc(l.worker)}</div>
+          ${l.tool ? `<div class="muted-xs mono clip">${esc(l.tool)}</div>` : ""}<div class="muted-xs lane-text">${esc((l.text || "").slice(-160))}</div>
+        </div>
+      </div>`).join("") || `<div class="muted-xs">${tr("Planning subtasks…", "Planejando subtarefas…")}</div>`}
+      <button type="button" class="btn btn-secondary sm" style="width:100%" data-act="open-colony" data-id="__live__">${tr("Open Colony View", "Abrir Visão da Colônia")}</button>
+    </div>`;
   }
   html += state.swarms
     .map((s) => {
       const pending = !s.discarded && s.workers.some((w) => w.status !== "merged" && w.workdir);
-      return `<div class="modal-card"><div class="panel-title"><span class="clip" title="${esc(s.goal)}">${esc(s.goal)}</span></div>
-        <div class="muted-xs">${esc(s.merge_summary)}</div>
+      const done = s.workers.filter((w) => ["completed", "merged"].includes(w.status)).length;
+      return `<div class="modal-card swarm-mini-card">
+        <div class="swarm-mini-head">
+          ${batAvatarSvg({ coordinator: true, size: 32, animated: false, status: s.status })}
+          <div class="swarm-mini-meta">
+            <div class="panel-title">
+              <span class="clip" title="${esc(s.goal)}">${esc(s.goal)}</span>
+              <button type="button" class="link-btn" data-act="open-colony" data-id="${esc(s.swarm_id)}">${tr("Open", "Abrir")}</button>
+            </div>
+            <div class="muted-xs mono">${done}/${s.workers.length} ${tr("bats", "morcegos")}${s.total_cost_usd > 0 ? ` · ${formatUsd(s.total_cost_usd)}` : ""}</div>
+          </div>
+        </div>
         ${s.workers.map((w) => det(`${s.swarm_id}-${w.task_id}`,
-          `<span class="badge ${w.status === "merged" || (w.status === "completed" && !rejected(w)) ? "ok" : "bad"}">${esc(rejected(w) ? tr("rejected", "reprovada") : getLaneStatus(w.status))}</span> ${esc(w.title || w.task_id)}`,
+          `<span class="badge ${w.status === "merged" || (w.status === "completed" && !rejected(w)) ? "ok" : "bad"}">${esc(rejected(w) ? tr("rejected", "reprovada") : getLaneStatus(w.status))}</span> ${esc(w.title || w.task_id)}${w.cost_usd > 0 ? ` <span class="cost-pill mono">${formatUsd(w.cost_usd)}</span>` : ""}`,
           `<div class="muted-xs mono">${esc(w.failover_timeline)}</div>
            ${w.review ? `<div class="muted-xs"><strong>${w.review.approved ? tr("Approved", "Aprovada") : tr("Rejected", "Reprovada")} ${tr("by", "por")} ${esc(w.review.reviewer)}</strong> ${esc(w.review.notes)}</div>` : ""}
            <div class="md-body small">${renderMarkdown(w.output.slice(0, 3000))}</div>
@@ -746,7 +890,8 @@ function renderSwarmPanel() {
           <button class="btn btn-primary sm" data-act="swarm-merge" data-id="${esc(s.swarm_id)}">${tr("Merge approved", "Mesclar aprovadas")}</button></div>` : ""}</div>`;
     })
     .join("");
-  el.innerHTML = html || `<div class="muted-xs">${tr("No Swarm yet. Toggle ⚡ Swarm in the composer or type /swarm.", "Nenhum Swarm ainda. Ative ⚡ Swarm no compositor ou digite /swarm.")}</div>`;
+  el.innerHTML = html || `<div class="muted-xs">${tr("No Bat Swarm yet. Describe a Swarm in chat (e.g. \"create a swarm with 3 subagents...\") or click New Swarm.", "Nenhum Swarm ainda. Peça no chat (ex.: \"crie um swarm com 3 subagentes...\") ou clique em Novo Swarm.")}</div>`;
+  refreshColonyModal();
 }
 
 function selectPanel(name) {
@@ -781,7 +926,7 @@ async function openThread(id) {
     try {
       await api("/api/workdir", { body: { path: sess.workdir } });
       await loadStatus();
-      toast(tr("Project switched", "Projeto trocado"), sess.workdir);
+      loadFilesAndDiff();
     } catch {
       toast(tr("This conversation's original folder no longer exists", "A pasta original desta conversa não existe mais"), sess.workdir, false);
     }
@@ -796,7 +941,19 @@ async function openThread(id) {
 async function startChat(job, sessionId) {
   const run_id = newRunId();
   const sid = sessionId || `sess_${run_id.slice(4)}`;
-  if (!sessionId) state.activeSessionId = sid;
+  if (!sessionId) {
+    state.activeSessionId = sid;
+    if (!state.sessions.some((s) => s.id === sid)) {
+      state.sessions.unshift({
+        id: sid,
+        title: (job.prompt || tr("New conversation", "Nova conversa")).slice(0, 64),
+        workdir: (state.status && state.status.workdir) || "",
+        status: "running",
+        updated_at_ms: Date.now(),
+        cost_usd: 0,
+      });
+    }
+  }
   rememberActiveSession(sid);
   track(run_id, { session_id: sid, prompt: job.prompt || tr("Review current diff", "Revisar o diff atual"), pending: true });
   renderRunState();
@@ -806,7 +963,10 @@ async function startChat(job, sessionId) {
     await api("/api/run", { body: { ...job, run_id, session_id: sid } });
   } catch (err) {
     state.runs.delete(run_id);
-    if (!sessionId && state.activeSessionId === sid) state.activeSessionId = null;
+    if (!sessionId && state.activeSessionId === sid) {
+      state.activeSessionId = null;
+      state.sessions = state.sessions.filter((s) => s.id !== sid);
+    }
     renderRunState();
     renderLive();
     if (job.typed && !$("composer-input").value) $("composer-input").value = job.typed;
@@ -1011,6 +1171,16 @@ Object.assign(actions, {
   "open-recent": (el) => switchWorkdir(el.dataset.path),
   "workdir-go": () => switchWorkdir($("m-workdir").value.trim()),
   "cancel-run": (el) => api("/api/run/cancel", { raw: true, body: { run_id: el.dataset.id } }),
+  "toggle-project-group": (el) => toggleProjectCollapse(el.dataset.key),
+  "new-in-project": async (el) => {
+    const p = el.dataset.path || "";
+    if (p && state.status && !sameDir(p, state.status.workdir)) {
+      await api("/api/workdir", { body: { path: p } });
+      await loadStatus();
+      await loadProjects();
+    }
+    newThread();
+  },
   "open-project": async (el) => {
     const path = el.dataset.path || "";
     if (!path) return;
@@ -1190,10 +1360,62 @@ async function connectEvents(forceFreshToken = false) {
   });
   bind("workdir.changed", () => refreshStatus());
   bind("image.generated", () => loadImages().then(drawGallery).catch(() => {}));
-  bind("swarm.planned", (ev) => {
-    const run = state.runs.get(ev.payload.run_id);
-    if (run) ev.payload.subtasks.forEach((t) => run.lanes.set(t.id, { text: t.title, tool: "", worker: t.worker }));
+  bind("swarm.started", (ev) => {
+    const p = ev.payload || {};
+    const run = state.runs.get(p.run_id) || swarmRun();
+    if (run) {
+      run.swarm_id = p.swarm_id;
+      run.orchestrator = p.orchestrator;
+      if (!run.board) run.board = [];
+    }
     scheduleSwarm();
+  });
+  bind("swarm.planned", (ev) => {
+    const p = ev.payload || {};
+    const run = state.runs.get(p.run_id) || swarmRun();
+    if (run) {
+      (p.subtasks || []).forEach((t) =>
+        run.lanes.set(t.id, { title: t.title, text: "", tool: "", worker: t.worker, model: t.model || "", status: "working" })
+      );
+    }
+    scheduleSwarm();
+  });
+  bind("swarm.worker.started", (ev) => {
+    const p = ev.payload || {};
+    const run = swarmRun();
+    if (run && p.task_id) {
+      const prev = run.lanes.get(p.task_id) || {};
+      run.lanes.set(p.task_id, { ...prev, title: p.title || prev.title || p.task_id, worker: p.worker || prev.worker || "", status: "working" });
+      scheduleSwarm();
+    }
+  });
+  bind("swarm.worker.finished", (ev) => {
+    const p = ev.payload || {};
+    const run = swarmRun();
+    if (run && p.task_id) {
+      const prev = run.lanes.get(p.task_id) || {};
+      run.lanes.set(p.task_id, { ...prev, status: p.status || "completed", text: p.output || prev.text || "" });
+      scheduleSwarm();
+    }
+  });
+  bind("swarm.board", (ev) => {
+    const p = ev.payload || {};
+    const run = swarmRun();
+    if (run && p.post) {
+      if (!run.board) run.board = [];
+      run.board.push(p.post);
+      scheduleSwarm();
+    }
+  });
+  bind("swarm.finished", () => {
+    loadSwarms();
+    refreshStatus();
+  });
+  bind("swarm.chat_launched", (ev) => {
+    loadSwarms();
+    refreshStatus();
+    const p = ev.payload || {};
+    toast(tr("Bat Swarm finished", "Colônia Swarm concluída"), `${p.goal || p.swarm_id} (${p.lanes || 0} ${tr("bats", "morcegos")})`);
   });
 }
 
@@ -1241,7 +1463,9 @@ if ($("btn-reconnect-now")) {
   });
 }
 on("workdir.changed", () => { loadProjects(); renderThreads(); });
-click("btn-open-swarm-modal", openSwarm);
+click("btn-open-swarm-modal", () => openColonyModal());
+if ($("btn-open-colony-inline")) click("btn-open-colony-inline", () => openColonyModal());
+if ($("btn-api-spend")) click("btn-api-spend", () => openSettings("keys"));
 click("btn-launch-swarm-inline", openSwarm);
 click("btn-open-forge-modal", openForge);
 click("btn-open-workers-modal", () => openSettings("workers"));
