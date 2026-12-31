@@ -157,6 +157,16 @@ pub fn launch_swarm_schema(manifest: &HarnessManifest, store: &HarnessStore) -> 
 
 /// Instructions for a CLI worker; `None` when it has nobody to hand work to.
 pub fn protocol(manifest: &HarnessManifest, current: &str) -> Option<String> {
+    protocol_with_store(manifest, None, current)
+}
+
+/// Same as [`protocol`], also listing probed API models from the local store so CLI workers can
+/// launch Universal Swarms with explicit models requested by the user in chat.
+pub fn protocol_with_store(
+    manifest: &HarnessManifest,
+    store: Option<&HarnessStore>,
+    current: &str,
+) -> Option<String> {
     let mut lines = Vec::new();
     if let Some((id, cfg)) = ready_image_worker(manifest) {
         if cfg.agent.as_deref() != Some(current) {
@@ -173,10 +183,24 @@ pub fn protocol(manifest: &HarnessManifest, current: &str) -> Option<String> {
         .filter(|(_, w)| w.enabled)
         .map(|(id, w)| format!("{} ({})", id, w.model.as_deref().or(w.preset.as_deref()).unwrap_or(&w.worker_type)))
         .collect();
-    if !enabled_workers.is_empty() {
+    let mut models_hint = Vec::new();
+    if let Some(st) = store {
+        for (rid, rec) in st.load_probed_routers() {
+            for m in rec.models.into_iter().take(6) {
+                models_hint.push(format!("{} [{}]", m, rid));
+            }
+        }
+    }
+    if !enabled_workers.is_empty() || !models_hint.is_empty() {
+        let models_suffix = if models_hint.is_empty() {
+            String::new()
+        } else {
+            format!(" | API models: {}", models_hint.into_iter().take(16).collect::<Vec<_>>().join(", "))
+        };
         lines.push(format!(
-            "- \"swarm\": launching parallel isolated subagents when the user asks for a Swarm with N agents/models. Use JSON fields: \"goal\", optional \"count\", optional \"workers\" (array), optional \"merge\" (bool), and optional \"subtasks\" ([{{\"title\":\"...\",\"worker\":\"...\",\"model\":\"...\",\"prompt\":\"...\",\"files\":[...]}}]). Available workers: {}",
-            enabled_workers.join(", ")
+            "- \"swarm\": launching parallel isolated subagents when the user asks for a Swarm with N agents/models. Use JSON fields: \"goal\", optional \"count\", optional \"workers\" (array of worker IDs, CLI names like claude/codex/opencode/gemini/agy/hermes, or API model names), optional \"orchestrator\", optional \"merge\" (bool), and optional \"subtasks\" ([{{\"title\":\"...\",\"worker\":\"...\",\"model\":\"...\",\"prompt\":\"...\",\"files\":[...]}}]). Available workers: {}{}",
+            enabled_workers.join(", "),
+            models_suffix
         ));
     }
     if lines.is_empty() {
@@ -191,7 +215,7 @@ To hand work over, end your reply with one block per task, exactly in this form,
 {OPEN}{{"to":"image","task":"...","then":"finish"}}{CLOSE}
 
 - "task" must be complete and self-contained: the other agent does not see this conversation.
-- For "to":"swarm", provide "goal" plus optional "subtasks"/"count"/"workers"/"merge" (set "then":"finish" to show the swarm summary right away).
+- For "to":"swarm", provide "goal" plus optional "subtasks"/"count"/"workers"/"orchestrator"/"merge" (set "then":"finish" to show the swarm summary right away).
 - "then":"finish" when the result is itself what the user asked for. "then":"resume" when you need the result to go on: you are called again with it.
 - Whenever a request matches the list, hand it over. Never answer that you cannot do it, never draw a picture with code or SVG as a substitute, and never claim a result you have not received.
 - Everything else you do yourself, without any block.

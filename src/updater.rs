@@ -27,7 +27,25 @@ pub struct UpdateInfo {
     pub asset_name: String,
     pub asset_url: String,
     pub size: u64,
+    #[serde(default)]
+    pub is_desktop: bool,
+    #[serde(default)]
+    pub mode: String, // "installer" | "inplace"
+    #[serde(default)]
+    pub installer_name: String,
+    #[serde(default)]
+    pub installer_url: String,
+    #[serde(default)]
+    pub installer_size: u64,
     pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyOutcome {
+    pub version: String,
+    pub mode: String, // "installer" | "inplace"
+    pub restart_required: bool,
+    pub message: String,
 }
 
 /// "v0.4.0" / "0.4.0" -> (0, 4, 0). Anything unparsable is older than everything.
@@ -69,9 +87,65 @@ fn exe_name() -> &'static str {
     if cfg!(windows) { "sweat-harness.exe" } else { "sweat-harness" }
 }
 
-/// Asks GitHub for the latest release and picks this platform's asset.
+/// True when running inside the bundled Tauri Desktop app (where `sweat-harness.exe` sits in
+/// `binaries/` or `resources/` next to `Sweat Harness.exe`, often under `Program Files` or
+/// `%LOCALAPPDATA%\Sweat Harness`).
+pub fn is_desktop_install() -> bool {
+    if std::env::var("SWEAT_DESKTOP").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        return true;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let lower = exe.to_string_lossy().to_ascii_lowercase();
+        if lower.contains("program files")
+            || lower.contains("\\binaries\\")
+            || lower.contains("/binaries/")
+            || lower.contains(".app/contents/")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_platform_installer_asset(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        low.ends_with("-setup.exe") || low.ends_with("_x64-setup.exe")
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        low.ends_with(".dmg")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        low.ends_with(".appimage")
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        let _ = low;
+        false
+    }
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".sweat-write-test-{}", new_id("w")));
+    if fs::write(&probe, b"1").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+/// Asks GitHub for the latest release and picks this platform's asset (plus desktop installer).
 pub async fn check() -> UpdateInfo {
     let current = env!("CARGO_PKG_VERSION").to_string();
+    let is_desktop = is_desktop_install();
     let mut info = UpdateInfo {
         current: current.clone(),
         latest: current.clone(),
@@ -81,6 +155,11 @@ pub async fn check() -> UpdateInfo {
         asset_name: String::new(),
         asset_url: String::new(),
         size: 0,
+        is_desktop,
+        mode: "inplace".into(),
+        installer_name: String::new(),
+        installer_url: String::new(),
+        installer_size: 0,
         error: String::new(),
     };
     let client = match build_http_client() {
@@ -127,11 +206,32 @@ pub async fn check() -> UpdateInfo {
     info.asset_name = wanted.clone();
     if let Some(arr) = json["assets"].as_array() {
         for a in arr {
-            if a["name"].as_str() == Some(wanted.as_str()) {
-                info.asset_url = a["browser_download_url"].as_str().unwrap_or("").to_string();
-                info.size = a["size"].as_u64().unwrap_or(0);
+            let name = a["name"].as_str().unwrap_or("");
+            let dl = a["browser_download_url"].as_str().unwrap_or("");
+            let sz = a["size"].as_u64().unwrap_or(0);
+            if name == wanted {
+                info.asset_url = dl.to_string();
+                info.size = sz;
+            } else if info.installer_url.is_empty() && is_platform_installer_asset(name) {
+                info.installer_name = name.to_string();
+                info.installer_url = dl.to_string();
+                info.installer_size = sz;
             }
         }
+    }
+    let writable = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(is_dir_writable))
+        .unwrap_or(false);
+    // On Windows Desktop (or read-only install dirs like Program Files), run the verified NSIS installer
+    // so the Tauri shell, sidecar, and bundled UI all upgrade together with proper UAC if needed.
+    if cfg!(windows) && !info.installer_url.is_empty() && (is_desktop || !writable || info.asset_url.is_empty()) {
+        info.mode = "installer".into();
+        info.asset_name = info.installer_name.clone();
+        info.asset_url = info.installer_url.clone();
+        info.size = info.installer_size;
+    } else {
+        info.mode = "inplace".into();
     }
     if info.available && info.asset_url.is_empty() {
         info.error = format!("a release {} não tem binário para esta plataforma ({})", tag, wanted);
@@ -140,18 +240,44 @@ pub async fn check() -> UpdateInfo {
     info
 }
 
-/// Downloads the asset, checks its SHA-256 against SHA256SUMS.txt and swaps files in place.
-pub async fn apply(info: &UpdateInfo) -> Result<String, String> {
+/// Downloads the asset, checks its SHA-256 against SHA256SUMS.txt and either launches the native
+/// desktop installer (Windows Desktop / read-only Program Files) or swaps portable files in place.
+pub async fn apply(info: &UpdateInfo) -> Result<ApplyOutcome, String> {
     if !info.available || info.asset_url.is_empty() {
         return Err("não há atualização disponível para esta plataforma".into());
     }
     let client = build_http_client()?;
     let ua = format!("sweat-harness/{}", info.current);
     let bytes = fetch_bytes(&client, &info.asset_url, &ua).await?;
-    let sums_url = info.asset_url.rsplit_once('/').map(|(base, _)| format!("{}/SHA256SUMS.txt", base)).unwrap_or_default();
+    let sums_url = info
+        .asset_url
+        .rsplit_once('/')
+        .map(|(base, _)| format!("{}/SHA256SUMS.txt", base))
+        .unwrap_or_default();
     let sums = fetch_bytes(&client, &sums_url, &ua).await?;
     let sums_text = String::from_utf8_lossy(&sums);
     verify_sha256(&bytes, &info.asset_name, &sums_text)?;
+
+    if info.mode == "installer" && cfg!(windows) {
+        let safe_name: String = info
+            .asset_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+            .collect();
+        let installer_path = std::env::temp_dir().join(format!("sweat-update-{}", safe_name));
+        fs::write(&installer_path, &bytes)
+            .map_err(|e| format!("não consegui salvar o instalador: {}", e))?;
+        launch_windows_installer(&installer_path)?;
+        return Ok(ApplyOutcome {
+            version: info.latest.clone(),
+            mode: "installer".into(),
+            restart_required: false,
+            message: format!(
+                "Instalador {} verificado (SHA-256 OK) e iniciado. Feche o Sweat Harness se solicitado para concluir a atualização.",
+                info.latest
+            ),
+        });
+    }
 
     let exe = std::env::current_exe().map_err(|e| format!("não sei onde estou rodando: {}", e))?;
     let dir = exe.parent().map(Path::to_path_buf).ok_or("o executável não tem pasta")?;
@@ -160,7 +286,40 @@ pub async fn apply(info: &UpdateInfo) -> Result<String, String> {
     let result = install(&bytes, &info.asset_name, &tmp, &dir, &exe);
     let _ = fs::remove_dir_all(&tmp);
     result?;
-    Ok(info.latest.clone())
+    Ok(ApplyOutcome {
+        version: info.latest.clone(),
+        mode: "inplace".into(),
+        restart_required: true,
+        message: format!(
+            "Atualizado para {}. Feche e abra o Sweat Harness novamente para usar a nova versão.",
+            info.latest
+        ),
+    })
+}
+
+#[cfg(windows)]
+fn launch_windows_installer(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let escaped = path.to_string_lossy().replace('\'', "''");
+    // Start-Process uses ShellExecute so UAC elevation works seamlessly if installed in Program Files.
+    std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &format!("Start-Process -FilePath '{}'", escaped),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("não consegui abrir o instalador {}: {}", path.display(), e))?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn launch_windows_installer(_path: &Path) -> Result<(), String> {
+    Err("instalador Windows só pode ser executado no Windows".into())
 }
 
 async fn fetch_bytes(client: &reqwest::Client, url: &str, ua: &str) -> Result<Vec<u8>, String> {
@@ -177,16 +336,23 @@ async fn fetch_bytes(client: &reqwest::Client, url: &str, ua: &str) -> Result<Ve
     Ok(r.bytes().await.map_err(|e| format!("download falhou: {}", e))?.to_vec())
 }
 
+fn normalize_asset_name(name: &str) -> String {
+    name.trim().trim_start_matches('*').replace(' ', ".").to_ascii_lowercase()
+}
+
 /// Looks the file name up in the `<sha256>  <name>` lines of SHA256SUMS.txt.
+/// Handles spaces in filenames (e.g. `Sweat Harness_0.6.5_x64-setup.exe`) and GitHub Releases'
+/// automatic space-to-dot renaming (`Sweat.Harness_0.6.5_x64-setup.exe`).
 pub fn verify_sha256(bytes: &[u8], name: &str, sums_text: &str) -> Result<(), String> {
     use sha2::{Digest, Sha256};
+    let target_norm = normalize_asset_name(name);
     let want = sums_text
         .lines()
         .filter_map(|l| {
-            let mut parts = l.split_whitespace();
-            let hash = parts.next()?;
-            let file = parts.next()?.trim_start_matches('*');
-            (file == name).then(|| hash.to_ascii_lowercase())
+            let trimmed = l.trim();
+            let (hash, rest) = trimmed.split_once(char::is_whitespace)?;
+            let file = rest.trim().trim_start_matches('*');
+            (normalize_asset_name(file) == target_norm).then(|| hash.to_ascii_lowercase())
         })
         .next()
         .ok_or_else(|| format!("SHA256SUMS.txt não tem uma linha para {}", name))?;
@@ -224,23 +390,31 @@ fn install(bytes: &[u8], asset_name: &str, tmp: &Path, dir: &Path, exe: &Path) -
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
     }
-    // Update the bundled UI when the package carries one (the Web UI is served from this folder).
+    // Update the bundled UI when the package carries one (both next to the exe AND active SWEAT_UI_DIR).
     let ui_src = new_exe.parent().map(|p| p.join("ui")).filter(|p| p.is_dir()).or_else(|| find_dir(tmp, "ui"));
     if let Some(ui_src) = ui_src {
-        let ui_dst = dir.join("ui");
-        let staged = dir.join(".ui-new");
-        let _ = fs::remove_dir_all(&staged);
-        if copy_dir(&ui_src, &staged).is_ok() {
-            let backup = dir.join(".ui-old");
-            let _ = fs::remove_dir_all(&backup);
-            let had = ui_dst.exists();
-            if had {
-                let _ = fs::rename(&ui_dst, &backup);
+        let mut ui_targets = vec![dir.join("ui")];
+        if let Some(active_ui) = std::env::var_os("SWEAT_UI_DIR").filter(|v| !v.is_empty()).map(PathBuf::from) {
+            if active_ui != ui_targets[0] && active_ui.parent().is_some_and(is_dir_writable) {
+                ui_targets.push(active_ui);
             }
-            if fs::rename(&staged, &ui_dst).is_ok() {
+        }
+        for ui_dst in ui_targets {
+            let Some(parent) = ui_dst.parent() else { continue };
+            let staged = parent.join(".ui-new");
+            let _ = fs::remove_dir_all(&staged);
+            if copy_dir(&ui_src, &staged).is_ok() {
+                let backup = parent.join(".ui-old");
                 let _ = fs::remove_dir_all(&backup);
-            } else if had {
-                let _ = fs::rename(&backup, &ui_dst);
+                let had = ui_dst.exists();
+                if had {
+                    let _ = fs::rename(&ui_dst, &backup);
+                }
+                if fs::rename(&staged, &ui_dst).is_ok() {
+                    let _ = fs::remove_dir_all(&backup);
+                } else if had {
+                    let _ = fs::rename(&backup, &ui_dst);
+                }
             }
         }
     }
@@ -345,8 +519,16 @@ mod tests {
         use sha2::{Digest, Sha256};
         let data = b"sweat";
         let hash = hex::encode(Sha256::digest(data));
-        let sums = format!("{}  other.zip\n{}  pkg.zip\n", "0".repeat(64), hash);
+        let sums = format!(
+            "{}  other.zip\n{}  pkg.zip\n{}  Sweat Harness_0.6.5_x64-setup.exe\n",
+            "0".repeat(64),
+            hash,
+            hash
+        );
         assert!(verify_sha256(data, "pkg.zip", &sums).is_ok());
+        // GitHub Releases turns spaces in installer filenames into dots.
+        assert!(verify_sha256(data, "Sweat.Harness_0.6.5_x64-setup.exe", &sums).is_ok());
+        assert!(verify_sha256(data, "Sweat Harness_0.6.5_x64-setup.exe", &sums).is_ok());
         assert!(verify_sha256(b"tampered", "pkg.zip", &sums).is_err());
         assert!(verify_sha256(data, "missing.zip", &sums).is_err());
     }

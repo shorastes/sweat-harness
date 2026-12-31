@@ -964,9 +964,15 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
             if !info.error.is_empty() {
                 return Err((502, info.error));
             }
-            let version = crate::updater::apply(&info).await.map_err(bad)?;
-            state.store.emit("update.applied", None, json!({ "version": version }));
-            json!({ "ok": true, "version": version, "restart_required": true })
+            let applied = crate::updater::apply(&info).await.map_err(bad)?;
+            state.store.emit("update.applied", None, json!({ "version": applied.version, "mode": applied.mode }));
+            json!({
+                "ok": true,
+                "version": applied.version,
+                "mode": applied.mode,
+                "restart_required": applied.restart_required,
+                "message": applied.message
+            })
         }
         ("POST", "/api/setup") => run_setup(state, body).await?,
 
@@ -1979,7 +1985,7 @@ async fn config_api(state: &ServerState, req: &Request, body: &Value) -> Result<
                 return Err((409, format!("já existe um provedor '{}'", id)));
             }
             let base = section.workers.get(&old).cloned().unwrap_or_default();
-            let mut worker: ImageWorkerConfig = overlay(&base, body, &["id", "original_id", "create", "make_default"])?;
+            let mut worker: ImageWorkerConfig = overlay(&base, body, &["id", "original_id", "create", "make_default", "api_key_value"])?;
             let cli = worker.provider == "cli-bridge" || worker.worker_type == "cli-bridge";
             worker.worker_type = if cli { "cli-bridge" } else { "api" }.into();
             if cli && worker.command.is_none() {
@@ -1997,7 +2003,33 @@ async fn config_api(state: &ServerState, req: &Request, body: &Value) -> Result<
             if let Some(u) = &worker.base_url {
                 clean_url(u)?;
             }
-            worker.api_key_env = vault_raw_key(&worker.api_key_env, &id)?;
+            // If the user typed/pasted an API key directly in the Images form, store it safely
+            // in the local Key Vault under the chosen key name (never plaintext in YAML).
+            if let Some(raw_secret) = opt_text(body, "api_key_value") {
+                let default_key = match worker.provider.to_ascii_lowercase().as_str() {
+                    "gemini" | "google" => "GEMINI_API_KEY".to_string(),
+                    "openai" | "dall-e" => "OPENAI_API_KEY".to_string(),
+                    "fal-ai" | "fal" => "FAL_KEY".to_string(),
+                    "xai" | "grok" => "XAI_API_KEY".to_string(),
+                    "openrouter" => "OPENROUTER_API_KEY".to_string(),
+                    "stability" | "stability-ai" => "STABILITY_API_KEY".to_string(),
+                    _ => format!(
+                        "SWEAT_IMG_{}_KEY",
+                        id.chars()
+                            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+                            .collect::<String>()
+                    ),
+                };
+                let key_name = if worker.api_key_env.trim().is_empty() || secrets::looks_like_raw_key(&worker.api_key_env) {
+                    default_key
+                } else {
+                    worker.api_key_env.trim().to_string()
+                };
+                secrets::set(&key_name, &raw_secret).map_err(bad)?;
+                worker.api_key_env = key_name;
+            } else {
+                worker.api_key_env = vault_raw_key(&worker.api_key_env, &id)?;
+            }
             let path = state.owner_of(|m| m.image_workers.workers.contains_key(&old)).await;
             let make_default = body["make_default"] == true;
             state

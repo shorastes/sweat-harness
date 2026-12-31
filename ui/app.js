@@ -3,7 +3,7 @@ import {
   imageUrl, options, actions, busy, openModal, closeModal, modalOpen, sessionToken, resetSessionToken,
 } from "/core.js";
 import { tr, applyHtmlI18n, onLangChange } from "/i18n.js";
-import { openSettings, openForge, openSwarm, openImages, drawGallery, refreshSettings } from "/settings.js";
+import { openSettings, openForge, openSwarm, openImages, drawGallery, refreshSettings, checkUpdatesSilently, openUpdateDialog } from "/settings.js";
 import { batAvatarSvg, formatUsd, openColonyModal, refreshColonyModal } from "/swarm_ui.js";
 import { openSetup } from "/setup.js";
 
@@ -1710,6 +1710,7 @@ onLangChange(() => {
 });
 
 connectEvents();
+if ($("btn-update-pill")) $("btn-update-pill").addEventListener("click", () => openUpdateDialog());
 let setupOffered = false;
 loadAll()
   .then(() => refreshSettings())
@@ -1719,4 +1720,6 @@ loadAll()
       setupOffered = true;
       openSetup();
     }
+    // Check GitHub releases automatically in the background shortly after boot.
+    setTimeout(() => checkUpdatesSilently(), 2200);
   });

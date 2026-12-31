@@ -2,7 +2,7 @@
 
 import {
   $, state, manifest, workers, routers, imageWorkers, esc, toast, api, copyText, imageUrl, options, actions, busy,
-  openModal, closeModal, readForm, field, check, newRunId,
+  openModal, closeModal, readForm, field, check, newRunId, prefs,
 } from "/core.js";
 import { tr, onLangChange, langSwitchHtml } from "/i18n.js";
 import { formatUsd } from "/swarm_ui.js";
@@ -28,7 +28,7 @@ const getRoles = () => [
   ["mechanical", tr("Mechanical", "Mecânico")],
   ["reviewer", tr("Reviewer", "Revisor")],
 ];
-const KEY_NAMES = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "FAL_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "DEEPSEEK_API_KEY"];
+const KEY_NAMES = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "FAL_KEY", "XAI_API_KEY", "STABILITY_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "DEEPSEEK_API_KEY"];
 const ROUTER_PRESETS = {
   openrouter: ["https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"],
   openai: ["https://api.openai.com/v1", "OPENAI_API_KEY"],
@@ -40,17 +40,20 @@ const ROUTER_PRESETS = {
   "lm-studio": ["http://localhost:1234/v1", ""],
 };
 const getImageProviders = () => ({
-  agent: { label: tr("Installed app (agy, Codex…)", "App instalado (agy, Codex…)"), models: [], agent: true },
-  gemini: { label: "Google Gemini / Imagen", key: "GEMINI_API_KEY", models: ["gemini-2.5-flash-image", "imagen-4.0-generate-001", "imagen-4.0-fast-generate-001", "imagen-3.0-generate-002"] },
-  openai: { label: tr("OpenAI (or compatible)", "OpenAI (ou compatível)"), key: "OPENAI_API_KEY", models: ["gpt-image-1", "dall-e-3"] },
+  agent: { label: tr("Installed app (agy, Codex, Gemini, Grok, Qwen…)", "App instalado (agy, Codex, Gemini, Grok, Qwen…)"), models: [], agent: true },
+  gemini: { label: "Google Gemini / Imagen (Nano Banana)", key: "GEMINI_API_KEY", models: ["gemini-2.5-flash-image", "gemini-3.1-flash-image-preview", "imagen-4.0-generate-001", "imagen-4.0-fast-generate-001", "imagen-3.0-generate-002"] },
+  openai: { label: tr("OpenAI (or compatible)", "OpenAI (ou compatível)"), key: "OPENAI_API_KEY", models: ["gpt-image-1", "gpt-image-1.5", "dall-e-3"] },
+  xai: { label: "xAI Grok Imagine", key: "XAI_API_KEY", models: ["grok-2-image-1212", "grok-imagine-image"] },
+  openrouter: { label: "OpenRouter (Gemini / GPT Image)", key: "OPENROUTER_API_KEY", models: ["google/gemini-2.5-flash-image", "openai/gpt-5-image"] },
   "fal-ai": { label: "fal.ai Flux", key: "FAL_KEY", models: ["fal-ai/flux/schnell", "fal-ai/flux/dev", "fal-ai/flux-pro/v1.1", "fal-ai/flux-pro/v1.1-ultra"] },
+  stability: { label: "Stability AI (Stable Image)", key: "STABILITY_API_KEY", models: ["core", "ultra", "sd3"] },
   automatic1111: { label: tr("Local Stable Diffusion (AUTOMATIC1111)", "Stable Diffusion local (AUTOMATIC1111)"), url: "http://127.0.0.1:7860", models: [] },
   comfyui: { label: tr("Local ComfyUI", "ComfyUI local"), url: "http://127.0.0.1:8188", models: [], workflow: true },
   "cli-bridge": { label: tr("Custom script / CLI", "Script / CLI próprio"), models: [], cli: true },
 });
 
-// CLIs that ship with an image tool of their own.
-const DRAWING_CLIS = ["agy", "codex", "hermes"];
+// CLIs that ship with an image tool or official image extension.
+const DRAWING_CLIS = ["agy", "codex", "hermes", "gemini", "grok", "cursor", "opencode", "qwen"];
 
 let tab = "keys";
 let hubStatusFilter = "all";
@@ -327,16 +330,24 @@ const PANES = {
   },
 
   async images() {
-    const { targets } = await api("/api/mcp-image");
+    const [{ targets }, { secrets }] = await Promise.all([api("/api/mcp-image"), api("/api/secrets")]);
+    const secretMap = new Map((secrets || []).map((s) => [s.name, s]));
     const def = (manifest().image_workers || {}).default;
     const list = Object.entries(imageWorkers());
     const providers = getImageProviders();
-    return `${section(tr("Image providers", "Provedores de imagem"), tr("Used by /image, the gallery, and agents.", "Usados por /image, pela galeria e pelos agentes."), btn("edit-image", tr("+ New provider", "+ Novo provedor"), {}, "btn btn-primary sm"))}
+    const keyStatusBadge = (w) => {
+      if (w.provider === "agent" || w.provider === "automatic1111" || w.provider === "comfyui" || w.type === "cli-bridge") return "";
+      if (!w.api_key_env) return `<span class="badge warn">${tr("no key", "sem chave")}</span>`;
+      const s = secretMap.get(w.api_key_env);
+      if (s && s.source !== "missing") return `<span class="badge ok">${tr("key ready", "chave pronta")}</span>`;
+      return `<span class="badge bad">${tr("key missing", "falta chave")}</span>`;
+    };
+    return `${section(tr("Image providers", "Provedores de imagem"), tr("Use your own API key (Gemini, OpenAI, xAI Grok, OpenRouter, fal.ai, Stability) or an installed agent with built-in image generation.", "Use sua própria chave de API (Gemini, OpenAI, xAI Grok, OpenRouter, fal.ai, Stability) ou um app instalado com gerador de imagens."), btn("edit-image", tr("+ New provider", "+ Novo provedor"), {}, "btn btn-primary sm"))}
       ${list.map(([id, w]) => `<div class="item-row ${w.enabled === false ? "off" : ""}"><label class="switch"><input type="checkbox" data-change="toggle-image" data-id="${esc(id)}" ${w.enabled === false ? "" : "checked"} aria-label="${tr("Enable", "Ativar")} ${esc(id)}" /><i></i></label>
-        <div class="item-main"><div><span class="mono strong">${esc(id)}</span> ${id === def ? `<span class="badge ok">${tr("default", "padrão")}</span>` : ""}</div>
+        <div class="item-main"><div><span class="mono strong">${esc(id)}</span> ${id === def ? `<span class="badge ok">${tr("default", "padrão")}</span>` : ""}${keyStatusBadge(w)}</div>
         <div class="muted-xs mono clip">${esc((providers[w.provider] || { label: w.provider || w.type }).label)} · ${esc(w.provider === "agent" ? `${w.agent} · ${tr("uses app login", "usa o login do app")}` : `${w.model || w.command || ""} · ${w.api_key_env || tr("no key", "sem chave")}`)}</div></div>
-        <div class="item-actions">${id === def ? "" : btn("image-default", tr("Set default", "Tornar padrão"), { id })}${btn("edit-image", tr("Edit", "Editar"), { id })}${btn("delete-image", tr("Remove", "Remover"), { id, confirm: tr("Confirm?", "Confirmar?") }, "btn btn-danger sm")}</div></div>`).join("") || empty(`${tr("No providers.", "Nenhum provedor.")} ${btn("image-presets", tr("Add Gemini, OpenAI, and fal.ai", "Adicionar Gemini, OpenAI e fal.ai"), {}, "link-btn")}`)}
-      ${section(tr("Generate images from other agents", "Gerar imagens a partir de outros agentes"), tr("Installs the generate_image tool (sweat-image MCP) into each CLI's config.", "Instala a ferramenta generate_image (MCP sweat-image) na configuração de cada CLI."))}
+        <div class="item-actions">${id === def ? "" : btn("image-default", tr("Set default", "Tornar padrão"), { id })}${btn("edit-image", tr("Edit / Key", "Editar / Chave"), { id })}${btn("delete-image", tr("Remove", "Remover"), { id, confirm: tr("Confirm?", "Confirmar?") }, "btn btn-danger sm")}</div></div>`).join("") || empty(`${tr("No providers.", "Nenhum provedor.")} ${btn("image-presets", tr("Add Gemini, OpenAI, and fal.ai", "Adicionar Gemini, OpenAI e fal.ai"), {}, "link-btn")}`)}
+      ${section(tr("Generate images from other agents", "Gerar imagens a partir de outros agentes"), tr("Installs the generate_image tool (sweat-image MCP) into each CLI's config (Codex, Claude Code, OpenCode, Gemini CLI, Cursor, Qwen Code).", "Instala a ferramenta generate_image (MCP sweat-image) na configuração de cada CLI (Codex, Claude Code, OpenCode, Gemini CLI, Cursor, Qwen Code)."))}
       ${targets.map((t) => `<div class="modal-card"><div class="item-row flat"><div class="item-main"><span class="strong">${esc(t.label)}</span> ${t.installed ? `<span class="badge ok">${tr("installed", "instalado")}</span>` : ""}${t.available ? "" : `<span class="badge">${tr("CLI not found", "CLI não encontrado")}</span>`}</div>
         <div class="item-actions">${t.installed ? btn("mcp-install", tr("Remove", "Remover"), { id: t.id, remove: "1", confirm: tr("Confirm?", "Confirmar?") }, "btn btn-danger sm") : t.available ? btn("mcp-install", tr("Install", "Instalar"), { id: t.id }, "btn btn-primary sm") : ""}</div></div>
         <details><summary class="muted-xs">${tr("Install manually", "Instalar manualmente")}</summary><pre class="diff-viewer mono">${esc(t.snippet)}</pre></details></div>`).join("")}`;
@@ -563,9 +574,14 @@ async function editImage(id) {
       <div class="row-2">${field(tr("Name", "Nome"), `<input name="id" class="mono" required value="${esc(id || "")}" placeholder="gemini-image" />`)}
       ${field(tr("Provider", "Provedor"), `<select name="provider" data-change="image-provider">${options(Object.entries(providers).map(([k, v]) => [k, v.label]), provider)}</select>`)}</div>
       ${field(tr("Model", "Modelo"), `<input name="model" class="mono" list="image-models" value="${esc(w.model || "")}" autocomplete="off" />`)}<datalist id="image-models"></datalist>
-      <div data-agent>${field("App", `<select name="agent">${options([["", tr("Choose an app", "Escolha um app")], ...Object.entries(workers()).filter(([, x]) => x.type === "cli-bridge").map(([wid]) => [wid, drawingWorkers().includes(wid) ? `${wid} · ${tr("has image generator", "tem gerador de imagens")}` : wid])], w.agent || "")}</select>`, tr("Uses the app's own login without an API key. The app must include an image generator.", "Usa o login do próprio app, sem chave de API. O app precisa ter um gerador de imagens."))}</div>
-      <div class="row-2" data-api>${field(tr("Key name", "Nome da chave"), `<input name="api_key_env" class="mono" list="key-names" value="${esc(w.raw_key ? "" : w.api_key_env || "")}" placeholder="${w.raw_key ? esc(w.api_key_env) : ""}" />`, tr("Save the value in the Keys tab.", "Salve o valor na aba Chaves."))}
-      ${field(tr("Base URL (optional)", "URL base (opcional)"), `<input name="base_url" class="mono" value="${esc(w.base_url || "")}" placeholder="${tr("provider default", "padrão do provedor")}" />`)}</div>${keyDatalist(secrets)}
+      <div data-agent>${field("App", `<select name="agent">${options([["", tr("Choose an app", "Escolha um app")], ...Object.entries(workers()).filter(([, x]) => x.type === "cli-bridge").map(([wid]) => [wid, drawingWorkers().includes(wid) ? `${wid} · ${tr("has image generator", "tem gerador de imagens")}` : wid])], w.agent || "")}</select>`, tr("Uses the app's own login without an API key. Supported: agy, Codex, Hermes, Gemini CLI, Grok CLI, Cursor, OpenCode, Qwen Code.", "Usa o login do próprio app, sem chave de API. Suportados: agy, Codex, Hermes, Gemini CLI, Grok CLI, Cursor, OpenCode e Qwen Code."))}</div>
+      <div data-api>
+        <div class="row-2">
+          ${field(tr("API Key (paste here — saved to Vault)", "Chave de API (cole aqui — salva no Cofre)"), `<input name="api_key_value" type="password" class="mono" autocomplete="new-password" placeholder="${tr("paste your API key (optional if already in Vault)", "cole sua chave de API (opcional se já estiver no Cofre)")}" />`, tr("Stored encrypted in your local Key Vault, never in sweat.yaml.", "Salva com segurança no Cofre local, nunca em texto puro no sweat.yaml."))}
+          ${field(tr("Key name in Vault", "Nome da chave no Cofre"), `<input name="api_key_env" class="mono" list="key-names" value="${esc(w.raw_key ? "" : w.api_key_env || "")}" placeholder="${w.raw_key ? esc(w.api_key_env) : "GEMINI_API_KEY"}" />`, tr("Auto-filled by provider; can reuse an existing Vault key.", "Preenchido pelo provedor; pode reaproveitar uma chave do Cofre."))}
+        </div>
+        ${field(tr("Base URL (optional)", "URL base (opcional)"), `<input name="base_url" class="mono" value="${esc(w.base_url || "")}" placeholder="${tr("provider default", "padrão do provedor")}" />`)}
+      </div>${keyDatalist(secrets)}
       <div data-workflow>${field(tr("Workflow file (API Format)", "Arquivo do workflow (API Format)"), `<input name="workflow_path" class="mono" value="${esc(w.workflow_path || "")}" placeholder="C:\\comfy\\workflow_api.json" />`, tr("Place {prompt} inside the workflow; {width}, {height}, and {seed} are optional.", "Coloque {prompt} no texto do workflow; {width}, {height} e {seed} são opcionais."))}</div>
       <div data-cli>${field(tr("Command", "Comando"), `<input name="command" class="mono" value="${esc(w.command || "")}" placeholder="python" />`)}
       ${field(tr("Arguments (one per line)", "Argumentos (um por linha)"), `<textarea name="args" data-list="1" class="mono" rows="4" placeholder="generate.py&#10;--prompt&#10;{prompt}&#10;--out&#10;{output_path}">${esc((w.args || []).join("\n"))}</textarea>`, tr("Supports {prompt} {output_path} {aspect_ratio} {width} {height} {model}.", "Aceita {prompt} {output_path} {aspect_ratio} {width} {height} {model}."))}</div>
@@ -846,7 +862,16 @@ Object.assign(actions, {
   "check-update": async () => {
     updateInfo = null;
     updateInfo = (await api("/api/update/check")).update;
+    syncUpdatePill();
     await refreshSettings();
+  },
+  "toggle-auto-update": (el) => {
+    prefs.set("autoCheckUpdates", !!el.checked);
+    toast(
+      el.checked
+        ? tr("Automatic update check enabled", "Verificação automática de atualizações ativada")
+        : tr("Automatic update check disabled", "Verificação automática de atualizações desativada")
+    );
   },
   "apply-update": async () => {
     if (updateBusy) return;
@@ -856,7 +881,11 @@ Object.assign(actions, {
       const res = await api("/api/update/apply", { body: {} });
       updateBusy = false;
       updateInfo = null;
-      toast(tr(`Updated to ${res.version}`, `Atualizado para ${res.version}`), tr("Restart Sweat Harness to use the new version.", "Feche e abra o Sweat Harness de novo para usar a nova versão."));
+      syncUpdatePill();
+      const desc = res.mode === "installer"
+        ? tr("Verified Windows installer launched. Follow it to finish updating.", "Instalador Windows verificado (SHA-256 OK) iniciado. Conclua a instalação para reabrir na nova versão.")
+        : tr("Restart Sweat Harness to use the new version.", "Feche e abra o Sweat Harness de novo para usar a nova versão.");
+      toast(tr(`Updating to ${res.version}`, `Atualizando para ${res.version}`), desc);
       await refreshSettings();
     } catch (err) {
       updateBusy = false;
@@ -885,21 +914,62 @@ export function openForge(prefill = null) {
 let updateInfo = null;
 let updateBusy = false;
 
+function syncUpdatePill() {
+  const pill = $("btn-update-pill");
+  if (!pill) return;
+  if (updateInfo && updateInfo.available) {
+    pill.hidden = false;
+    const lbl = $("update-pill-label");
+    if (lbl) lbl.textContent = `↑ ${updateInfo.latest}`;
+    pill.title = tr(`New version ${updateInfo.latest} available — click to update`, `Nova versão ${updateInfo.latest} disponível — clique para atualizar`);
+  } else {
+    pill.hidden = true;
+  }
+}
+
+export async function checkUpdatesSilently() {
+  if (prefs.get("autoCheckUpdates", true) === false) return;
+  try {
+    const res = await api("/api/update/check");
+    if (!res || !res.update) return;
+    updateInfo = res.update;
+    syncUpdatePill();
+    if (updateInfo.available && prefs.get("notifiedUpdateTag", "") !== updateInfo.latest) {
+      prefs.set("notifiedUpdateTag", updateInfo.latest);
+      toast(
+        tr(`Sweat Harness ${updateInfo.latest} available`, `Sweat Harness ${updateInfo.latest} disponível`),
+        tr("Click the ↑ pill in the top bar or Settings → System to update.", "Clique na pílula ↑ no topo ou em Configurações → Sistema para atualizar.")
+      );
+    }
+  } catch {
+    // Offline or GitHub rate-limited — stay silent on startup.
+  }
+}
+
+export function openUpdateDialog() {
+  openSettings("system");
+}
+
 function updateBlock(version) {
+  const autoOn = prefs.get("autoCheckUpdates", true) !== false;
+  const autoToggle = `<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">${check("autoCheckUpdates", tr("Check for updates automatically on startup", "Verificar atualizações automaticamente ao abrir"), autoOn, 'data-change="toggle-auto-update"')}</div>`;
   if (!updateInfo) {
-    return `<div class="item-row flat"><div class="item-main"><div><span class="strong">Sweat Harness</span> <span class="badge">v${esc(version)}</span></div><div class="muted-xs">${tr("Checks GitHub for a newer release.", "Verifica no GitHub se saiu uma versão nova.")}</div></div><div class="item-actions">${btn("check-update", tr("Check for updates", "Verificar atualizações"), {}, "btn btn-secondary sm")}</div></div>`;
+    return `<div class="item-row flat"><div class="item-main"><div><span class="strong">Sweat Harness</span> <span class="badge">v${esc(version)}</span></div><div class="muted-xs">${tr("Checks GitHub for a newer release.", "Verifica no GitHub se saiu uma versão nova.")}</div></div><div class="item-actions">${btn("check-update", tr("Check for updates", "Verificar atualizações"), {}, "btn btn-secondary sm")}</div></div>${autoToggle}`;
   }
   const i = updateInfo;
   if (i.error) {
-    return `<div class="item-row flat"><div class="item-main"><div><span class="strong">Sweat Harness</span> <span class="badge">v${esc(version)}</span></div><div class="muted-xs bad">${esc(i.error)}</div></div><div class="item-actions">${btn("check-update", tr("Try again", "Tentar de novo"), {}, "btn btn-ghost sm")}</div></div>`;
+    return `<div class="item-row flat"><div class="item-main"><div><span class="strong">Sweat Harness</span> <span class="badge">v${esc(version)}</span></div><div class="muted-xs bad">${esc(i.error)}</div></div><div class="item-actions">${btn("check-update", tr("Try again", "Tentar de novo"), {}, "btn btn-ghost sm")}</div></div>${autoToggle}`;
   }
   if (!i.available) {
-    return `<div class="item-row flat"><div class="item-main"><div><span class="strong">Sweat Harness</span> <span class="badge ok">${tr(`v${i.current} is up to date`, `v${i.current} é a mais recente`)}</span></div><div class="muted-xs">${tr("Latest published release:", "Última versão publicada:")} ${esc(i.latest)}</div></div><div class="item-actions">${btn("check-update", tr("Check again", "Verificar de novo"), {}, "btn btn-ghost sm")}</div></div>`;
+    return `<div class="item-row flat"><div class="item-main"><div><span class="strong">Sweat Harness</span> <span class="badge ok">${tr(`v${i.current} is up to date`, `v${i.current} é a mais recente`)}</span></div><div class="muted-xs">${tr("Latest published release:", "Última versão publicada:")} ${esc(i.latest)}</div></div><div class="item-actions">${btn("check-update", tr("Check again", "Verificar de novo"), {}, "btn btn-ghost sm")}</div></div>${autoToggle}`;
   }
+  const modeNote = i.mode === "installer"
+    ? tr("Desktop installer (SHA-256 verified)", "Instalador desktop (SHA-256 verificado)")
+    : tr("Portable binary + UI (SHA-256 verified)", "Binário portátil + UI (SHA-256 verificado)");
   return `<div class="item-row flat"><div class="item-main"><div><span class="strong">Sweat Harness</span> <span class="badge ok">${tr("new version", "nova versão")} ${esc(i.latest)}</span> <span class="muted-xs">(${tr("installed:", "você tem")} v${esc(i.current)})</span></div>
-      <div class="muted-xs">${tr("Asset:", "Pacote:")} <span class="mono">${esc(i.asset_name)}</span>${i.size ? ` · ${(i.size / 1048576).toFixed(1)} MB` : ""}</div>
+      <div class="muted-xs">${modeNote} · <span class="mono">${esc(i.asset_name)}</span>${i.size ? ` · ${(i.size / 1048576).toFixed(1)} MB` : ""}</div>
       ${i.notes ? `<div class="muted-xs" style="white-space:pre-wrap">${esc(i.notes.slice(0, 600))}</div>` : ""}</div>
-      <div class="item-actions"><button type="button" class="btn btn-primary sm" data-act="apply-update" ${updateBusy ? "disabled" : ""}>${updateBusy ? tr("Updating…", "Atualizando…") : tr("Update now", "Atualizar agora")}</button></div></div>`;
+      <div class="item-actions"><button type="button" class="btn btn-primary sm" data-act="apply-update" ${updateBusy ? "disabled" : ""}>${updateBusy ? tr("Updating…", "Atualizando…") : tr("Update now", "Atualizar agora")}</button></div></div>${autoToggle}`;
 }
 
 // ---- Local LLMs (Ollama, LM Studio, llama.cpp, vLLM…) ----

@@ -411,6 +411,20 @@ pub async fn run_universal_swarm(
         ignore_lane_dir(workdir);
     }
 
+    // Shared Colony Board file readable/appendable by CLI workers (Claude, Codex, OpenCode, Gemini, Agy, Hermes...)
+    let board_path = workdir
+        .join(".sweat-tmp")
+        .join("worktrees")
+        .join(&swarm_id)
+        .join("BOARD.md");
+    init_board_file(&board_path, &swarm_id, &orchestrator, goal, &subtasks);
+
+    // Precompute peer-lane summary so every CLI/API worker knows what its siblings own and avoids collisions.
+    let peer_overview: Vec<(String, String, String, Vec<String>)> = subtasks
+        .iter()
+        .map(|t| (t.id.clone(), t.title.clone(), t.worker.clone(), t.files.clone()))
+        .collect();
+
     let parallelism = options
         .max_parallel
         .unwrap_or(work_manifest.swarm.max_parallel)
@@ -420,13 +434,18 @@ pub async fn run_universal_swarm(
     for (idx, task) in subtasks.into_iter().enumerate() {
         let mut lane_ctx = ctx.clone();
         lane_ctx.lane = Some(task.id.clone());
+        lane_ctx.swarm_id = Some(swarm_id.clone());
+        lane_ctx.swarm_board_path = Some(board_path.clone());
         let manifest = work_manifest.clone();
         let root = workdir.to_path_buf();
         let swarm_id = swarm_id.clone();
+        let goal_s = goal.to_string();
+        let peers = peer_overview.clone();
+        let bpath = board_path.clone();
         let slots = slots.clone();
         handles.push(tokio::spawn(async move {
             let _slot = slots.acquire_owned().await;
-            run_lane(lane_ctx, manifest, root, swarm_id, idx + 1, task, use_worktree).await
+            run_lane(lane_ctx, manifest, root, swarm_id, goal_s, idx + 1, task, peers, bpath, use_worktree).await
         }));
     }
     let mut workers = Vec::new();
@@ -443,26 +462,34 @@ pub async fn run_universal_swarm(
     }
 
     for w in &workers {
-        let snippet: String = w.output.chars().take(240).collect();
+        // Surface any explicit <swarm-note>...</swarm-note> updates posted by CLI or API workers.
+        let (clean_out, notes) = extract_swarm_notes(&w.output);
+        for note in notes {
+            push_board(&mut board, &w.task_id, "worker", "note", note.clone());
+            append_board_file(&board_path, &w.task_id, &note);
+        }
+        let snippet: String = clean_out.chars().take(240).collect();
         let cost_note = if w.cost_usd > 0.0 {
             format!(" · ${:.4}", w.cost_usd)
         } else {
             String::new()
         };
+        let report_line = format!(
+            "{} ({} · {} · {:.1}s{}): {}",
+            w.title,
+            if w.winner_worker.is_empty() { &w.assigned_worker } else { &w.winner_worker },
+            w.status,
+            w.elapsed_ms as f64 / 1000.0,
+            cost_note,
+            snippet.replace('\n', " ")
+        );
+        append_board_file(&board_path, &w.task_id, &report_line);
         push_board(
             &mut board,
             &w.task_id,
             "worker",
             if w.status == "completed" { "report" } else { "error" },
-            format!(
-                "{} ({} · {} · {:.1}s{}): {}",
-                w.title,
-                if w.winner_worker.is_empty() { &w.assigned_worker } else { &w.winner_worker },
-                w.status,
-                w.elapsed_ms as f64 / 1000.0,
-                cost_note,
-                snippet.replace('\n', " ")
-            ),
+            report_line,
         );
         if let Some(ref rev) = w.review {
             push_board(
@@ -546,13 +573,17 @@ fn worker_pool_with(manifest: &HarnessManifest, requested: &[String]) -> Vec<Str
     manifest.workers.keys().filter(usable).cloned().collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_lane(
     ctx: RunCtx,
     mut manifest: HarnessManifest,
     root: PathBuf,
     swarm_id: String,
+    goal: String,
     index: usize,
     task: SwarmSubtask,
+    peers: Vec<(String, String, String, Vec<String>)>,
+    board_path: PathBuf,
     use_worktree: bool,
 ) -> SwarmWorkerOutcome {
     let started = Instant::now();
@@ -589,14 +620,51 @@ async fn run_lane(
         json!({ "swarm_id": swarm_id, "task_id": task.id, "title": task.title, "worker": task.worker,
                 "isolation": lane.mode, "workdir": res.workdir }),
     );
+    ctx.emit(
+        "swarm.board",
+        json!({
+            "swarm_id": swarm_id,
+            "post": SwarmBoardPost {
+                id: new_id("post"),
+                ts_ms: now_epoch_ms(),
+                author: task.id.clone(),
+                role: "worker".into(),
+                kind: "started".into(),
+                text: format!("Started {} via {} ({})", task.title, task.worker, lane.mode),
+            }
+        }),
+    );
 
     manifest.routing.default_chain.retain(|w| w != &task.worker);
     manifest.routing.default_chain.insert(0, task.worker.clone());
+    let peer_lines: Vec<String> = peers
+        .iter()
+        .filter(|(pid, _, _, _)| pid != &task.id)
+        .map(|(pid, ptitle, pworker, pfiles)| {
+            let owned = if pfiles.is_empty() {
+                "other files".to_string()
+            } else {
+                pfiles.join(", ")
+            };
+            format!("- {} ({}) [{}]: owns {}", pid, ptitle, pworker, owned)
+        })
+        .collect();
+    let peers_block = if peer_lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n<peer-lanes>\n{}\n</peer-lanes>", peer_lines.join("\n"))
+    };
     let prompt = format!(
-        "Swarm subtask [{} — {}]\nOwned files: {}\nWork only inside the current directory; other agents own the remaining files.\n\n{}",
+        "<swarm-context>\nSwarm ID: {}\nOverall Goal: {}\nYour Lane: {} — {}\nAssigned Worker: {}\nOwned Files: {}\nShared Colony Board (read-only/append): {}{}\nRules:\n- Work strictly inside your current isolated directory ({}).\n- Do NOT edit files owned by sibling lanes.\n- You may include `<swarm-note>short decision or status update</swarm-note>` in your final response to publish a clear note to the Colony Board.\n</swarm-context>\n\n{}",
+        swarm_id,
+        goal,
         task.id,
         task.title,
+        task.worker,
         if task.files.is_empty() { "(not restricted)".into() } else { task.files.join(", ") },
+        board_path.display(),
+        peers_block,
+        lane.mode,
         task.prompt
     );
     let outcome = agent_loop(&ctx, &manifest, &lane.dir, &prompt).await;
@@ -779,6 +847,116 @@ fn extract_json(raw: &str, open: char, close: char) -> Option<Value> {
     (end > start).then(|| serde_json::from_str(&raw[start..=end]).ok())?
 }
 
+/// Robust JSON array extractor for CLI orchestrators (Claude Code, Codex, OpenCode, Gemini) that
+/// often emit log prefixes (`[INFO]`, `[codex]`) or Markdown prose around the JSON plan.
+fn extract_json_array(raw: &str) -> Option<Value> {
+    // 1. Check fenced ```json ... ``` or ``` ... ``` blocks first (preferring the last valid array).
+    let mut best: Option<Value> = None;
+    let mut rest = raw;
+    while let Some(fence) = rest.find("```") {
+        let after = &rest[fence + 3..];
+        let body_start = after.find('\n').map(|i| i + 1).unwrap_or(0);
+        let body = &after[body_start..];
+        let Some(end) = body.find("```") else { break };
+        let candidate = body[..end].trim();
+        if let Ok(v) = serde_json::from_str::<Value>(candidate) {
+            if v.is_array() {
+                best = Some(v);
+            }
+        }
+        rest = &body[end + 3..];
+    }
+    if best.is_some() {
+        return best;
+    }
+
+    // 2. Scan balanced `[...]` slices respecting JSON string quotes and escapes.
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut esc = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else if b == b'"' {
+                    in_str = true;
+                } else if b == b'[' {
+                    depth += 1;
+                } else if b == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Ok(v) = serde_json::from_str::<Value>(&raw[i..=j]) {
+                            if v.as_array().is_some_and(|a| a.iter().any(|x| x.is_object())) {
+                                best = Some(v);
+                            }
+                        }
+                        i = j;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    best.or_else(|| extract_json(raw, '[', ']'))
+}
+
+/// Extracts optional `<swarm-note>...</swarm-note>` tags from a CLI/API worker reply so agents can
+/// publish crisp decisions/updates onto the Swarm Colony Board without polluting summaries.
+pub fn extract_swarm_notes(raw: &str) -> (String, Vec<String>) {
+    const OPEN: &str = "<swarm-note>";
+    const CLOSE: &str = "</swarm-note>";
+    let mut cleaned = String::new();
+    let mut notes = Vec::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find(OPEN) {
+        let body = &rest[start + OPEN.len()..];
+        let Some(end) = body.find(CLOSE) else { break };
+        cleaned.push_str(&rest[..start]);
+        let note = body[..end].trim();
+        if !note.is_empty() {
+            notes.push(note.chars().take(500).collect());
+        }
+        rest = &body[end + CLOSE.len()..];
+    }
+    cleaned.push_str(rest);
+    (cleaned.trim().to_string(), notes)
+}
+
+fn init_board_file(path: &Path, swarm_id: &str, orchestrator: &str, goal: &str, subtasks: &[SwarmSubtask]) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut md = format!(
+        "# Sweat Colony Board ({swarm_id})\n\n- **Coordinator:** `{orchestrator}`\n- **Goal:** {goal}\n\n## Planned Lanes\n"
+    );
+    for t in subtasks {
+        let files = if t.files.is_empty() { "(unrestricted)".into() } else { t.files.join(", ") };
+        md.push_str(&format!("- **{}** (`{}` · `{}`): {}\n", t.id, t.worker, files, t.title));
+    }
+    md.push_str("\n## Activity\n");
+    let _ = fs::write(path, md);
+}
+
+fn append_board_file(path: &Path, author: &str, text: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "- **[{}]** {}", author, text.replace('\n', " "));
+    }
+}
+
 async fn plan_subtasks(
     ctx: &RunCtx,
     manifest: &HarnessManifest,
@@ -794,9 +972,12 @@ async fn plan_subtasks(
         .iter()
         .map(|id| {
             let role = manifest.workers.get(id).and_then(|w| w.role.clone()).unwrap_or_default();
-            format!("- {} (role: {})", id, if role.is_empty() { "general".into() } else { role })
+            let kind = manifest.workers.get(id).map(|w| w.worker_type.as_str()).unwrap_or("worker");
+            format!("- {} (type: {}, role: {})", id, kind, if role.is_empty() { "general".into() } else { role })
         })
         .collect();
+    let env_ctx = crate::context::build_workspace_environment_context(workdir);
+    let system_prompt = format!("{}\n\n{}", resolve_profile_prompt("swarm-orchestrator"), env_ctx);
     let prompt = format!(
         "Goal: {}\n\nAvailable workers:\n{}\n\nPlan only; do not edit files. Return ONLY a JSON array of 1-5 subtasks that touch non-overlapping files: [{{\"id\":\"t1\",\"title\":\"...\",\"worker\":\"<one of the workers>\",\"files\":[\"...\"],\"prompt\":\"self-contained instructions\"}}]",
         goal,
@@ -807,7 +988,7 @@ async fn plan_subtasks(
         manifest,
         workdir,
         &ChainRequest {
-            system_prompt: &resolve_profile_prompt("swarm-orchestrator"),
+            system_prompt: &system_prompt,
             messages: &[json!({ "role": "user", "content": prompt })],
             tools: &[],
             explicit_worker: Some(orchestrator),
@@ -849,7 +1030,7 @@ fn fixed_lanes(pool: &[String], goal: &str, n: usize) -> Vec<SwarmSubtask> {
 }
 
 fn parse_subtasks(raw: &str, pool: &[String]) -> Option<Vec<SwarmSubtask>> {
-    let v = extract_json(raw, '[', ']')?;
+    let v = extract_json_array(raw)?;
     let mut out: Vec<SwarmSubtask> = Vec::new();
     for (i, item) in v.as_array()?.iter().take(8).enumerate() {
         let prompt = item["prompt"].as_str().unwrap_or("").trim();
@@ -1321,5 +1502,21 @@ mod tests {
         assert_eq!(w.worker_type, "api");
         assert_eq!(w.router.as_deref(), Some("openrouter"));
         assert_eq!(w.model.as_deref(), Some("openai/gpt-4.1"));
+    }
+
+    #[test]
+    fn cli_orchestrator_plan_with_log_brackets_and_swarm_notes_parse_cleanly() {
+        let pool = vec!["claude-sub".to_string(), "codex-sub".to_string()];
+        let noisy_cli_out = "[INFO] Inspecting workspace [2 files]\nSure! Here is the plan:\n```json\n[\n  {\"id\":\"t1\",\"title\":\"Backend\",\"worker\":\"claude-sub\",\"files\":[\"src/a.rs\"],\"prompt\":\"Build API\"},\n  {\"id\":\"t2\",\"title\":\"Tests\",\"worker\":\"codex-sub\",\"files\":[\"tests/b.rs\"],\"prompt\":\"Add tests\"}\n]\n```\nDone [ok].";
+        let tasks = parse_subtasks(noisy_cli_out, &pool).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].worker, "claude-sub");
+        assert_eq!(tasks[1].worker, "codex-sub");
+
+        let (cleaned, notes) = extract_swarm_notes(
+            "Implemented endpoint.\n<swarm-note>Added /api/search returning JSON array</swarm-note>\nAll tests pass.",
+        );
+        assert_eq!(notes, vec!["Added /api/search returning JSON array".to_string()]);
+        assert!(cleaned.contains("Implemented endpoint.") && cleaned.contains("All tests pass."));
     }
 }

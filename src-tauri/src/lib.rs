@@ -423,12 +423,14 @@ fn spawn_sidecar(app: &AppHandle, port: u16) -> Result<Child, String> {
         .arg("--workdir")
         .arg(&workdir)
         .arg("--restore-workdir")
+        .env("SWEAT_DESKTOP", "1")
         .current_dir(&workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_stdio);
 
     if let Some(ui) = ui_dir {
+        cmd.env("SWEAT_UI_DIR", &ui);
         cmd.arg("--ui-dir").arg(ui);
     }
 

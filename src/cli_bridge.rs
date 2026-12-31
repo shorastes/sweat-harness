@@ -191,6 +191,44 @@ pub const PRESETS: &[CliPreset] = &[
         note: "Preset genérico: ajuste os argumentos à sua versão e use Testar.",
     },
     CliPreset {
+        id: "cursor",
+        label: "Cursor Agent",
+        command: "cursor-agent",
+        worker_id: "cursor-sub",
+        role: "code",
+        context_window: 200_000,
+        args: &["-p", "{prompt}", "--output-format", "text"],
+        prompt_mode: "arg",
+        parser: "text",
+        model_args: &["--model", "{model}"],
+        provider_args: &[],
+        ask_args: &[],
+        turbo_args: &["--force"],
+        readonly_args: &[],
+        danger_args: &["--force"],
+        verified: false,
+        note: "Usa a sessão autenticada do Cursor Agent CLI.",
+    },
+    CliPreset {
+        id: "qwen",
+        label: "Qwen Code",
+        command: "qwen",
+        worker_id: "qwen-sub",
+        role: "code",
+        context_window: 256_000,
+        args: &["-p", "{prompt}"],
+        prompt_mode: "arg",
+        parser: "text",
+        model_args: &["-m", "{model}"],
+        provider_args: &[],
+        ask_args: &[],
+        turbo_args: &["--yolo"],
+        readonly_args: &[],
+        danger_args: &["--yolo"],
+        verified: false,
+        note: "Inclui ferramenta nativa image_gen quando configurado com rota de imagem.",
+    },
+    CliPreset {
         id: "zcode",
         label: "ZCode",
         command: "zcode",
@@ -1012,6 +1050,15 @@ pub async fn run_cli_worker(
         .stderr(Stdio::piped());
     if ctx.delegated {
         cmd.env(crate::image_bridge::DELEGATED_ENV, "1");
+    }
+    if let Some(swm) = ctx.swarm_id.as_deref() {
+        cmd.env("SWEAT_SWARM_ID", swm);
+    }
+    if let Some(lane) = ctx.lane.as_deref() {
+        cmd.env("SWEAT_SWARM_LANE", lane);
+    }
+    if let Some(board) = ctx.swarm_board_path.as_deref() {
+        cmd.env("SWEAT_SWARM_BOARD", board);
     }
     if let Some(px) = ctx.proxy_url.as_deref() {
         // Lets MCP servers started by this CLI (sweat-image) reach the Studio to ask approvals.

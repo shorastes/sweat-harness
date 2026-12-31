@@ -251,11 +251,14 @@ async fn produce(
     match provider.as_str() {
         "gemini" | "google" => via_gemini(cfg, req).await,
         "openai" | "dall-e" => via_openai(cfg, req, ratio).await,
+        "xai" | "grok" => via_xai(cfg, req).await,
+        "openrouter" => via_openrouter(cfg, req).await,
+        "stability" | "stability-ai" => via_stability(cfg, req).await,
         "fal-ai" | "fal" => via_fal(cfg, req, ratio).await,
         "automatic1111" | "sd-webui" => via_automatic1111(cfg, req, ratio).await,
         "comfyui" => via_comfyui(cfg, req, ratio, workdir).await,
         other => Err(format!(
-            "provedor de imagem '{}' não suportado (gemini, openai, fal-ai, automatic1111, comfyui, cli-bridge ou agent)",
+            "provedor de imagem '{}' não suportado (gemini, openai, xai, openrouter, stability, fal-ai, automatic1111, comfyui, cli-bridge ou agent)",
             other
         )),
     }
@@ -427,6 +430,102 @@ async fn via_openai(cfg: &ImageWorkerConfig, req: &ImageGenerateRequest, ratio: 
         Some(url) => fetch_image("OpenAI", url).await,
         None => Err("a resposta da OpenAI não contém imagem".into()),
     }
+}
+
+/// xAI Grok Imagine (`grok-2-image-1212` / `grok-imagine-image`) via OpenAI-compatible endpoint.
+async fn via_xai(cfg: &ImageWorkerConfig, req: &ImageGenerateRequest) -> Result<Vec<u8>, String> {
+    let key = secrets::require(&cfg.api_key_env)?;
+    let model = model_or(cfg, "grok-2-image-1212");
+    let body = json!({
+        "model": model,
+        "prompt": req.prompt,
+        "n": 1,
+        "response_format": "b64_json"
+    });
+    let http = build_http_client()?
+        .post(format!("{}/images/generations", base_url(cfg, "https://api.x.ai/v1")))
+        .bearer_auth(key)
+        .json(&body);
+    let v = send_json("xAI Grok", http, API_TIMEOUT).await?;
+    let item = &v["data"][0];
+    if let Some(b64) = item["b64_json"].as_str() {
+        return decode_b64("xAI Grok", b64);
+    }
+    match item["url"].as_str() {
+        Some(url) => fetch_image("xAI Grok", url).await,
+        None => Err("a resposta do xAI Grok não contém imagem".into()),
+    }
+}
+
+/// OpenRouter image-capable chat models (`google/gemini-2.5-flash-image`, `openai/gpt-5-image`, etc.).
+async fn via_openrouter(cfg: &ImageWorkerConfig, req: &ImageGenerateRequest) -> Result<Vec<u8>, String> {
+    let key = secrets::require(&cfg.api_key_env)?;
+    let model = model_or(cfg, "google/gemini-2.5-flash-image");
+    let body = json!({
+        "model": model,
+        "modalities": ["image", "text"],
+        "image_config": { "aspect_ratio": req.aspect_ratio },
+        "messages": [{ "role": "user", "content": req.prompt }]
+    });
+    let http = build_http_client()?
+        .post(format!("{}/chat/completions", base_url(cfg, "https://openrouter.ai/api/v1")))
+        .bearer_auth(key)
+        .json(&body);
+    let v = send_json("OpenRouter", http, API_TIMEOUT).await?;
+    let msg = &v["choices"][0]["message"];
+    if let Some(url) = msg["images"][0]["image_url"]["url"]
+        .as_str()
+        .or_else(|| msg["images"][0]["url"].as_str())
+    {
+        return fetch_image("OpenRouter", url).await;
+    }
+    if let Some(parts) = msg["content"].as_array() {
+        for p in parts {
+            if let Some(url) = p["image_url"]["url"].as_str().or_else(|| p["url"].as_str()) {
+                return fetch_image("OpenRouter", url).await;
+            }
+        }
+    }
+    Err("a resposta do OpenRouter não contém imagem".into())
+}
+
+/// Stability AI v2beta Stable Image (`core`, `ultra`, `sd3`).
+async fn via_stability(cfg: &ImageWorkerConfig, req: &ImageGenerateRequest) -> Result<Vec<u8>, String> {
+    let key = secrets::require(&cfg.api_key_env)?;
+    let endpoint = match model_or(cfg, "core") {
+        m if m.contains("ultra") => "ultra",
+        m if m.contains("sd3") => "sd3",
+        _ => "core",
+    };
+    let boundary = format!("----SweatBoundary{}", now_epoch_ms());
+    let mut body = Vec::new();
+    let mut push_field = |name: &str, value: &str| {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    };
+    push_field("prompt", &req.prompt);
+    push_field("aspect_ratio", &req.aspect_ratio);
+    push_field("output_format", "png");
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let http = build_http_client()?
+        .post(format!(
+            "{}/v2beta/stable-image/generate/{}",
+            base_url(cfg, "https://api.stability.ai"),
+            endpoint
+        ))
+        .bearer_auth(key)
+        .header("Accept", "application/json")
+        .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+        .body(body);
+    let v = send_json("Stability AI", http, API_TIMEOUT).await?;
+    let b64 = v["image"]
+        .as_str()
+        .ok_or("a resposta da Stability AI não contém imagem")?;
+    decode_b64("Stability AI", b64)
 }
 
 async fn via_fal(cfg: &ImageWorkerConfig, req: &ImageGenerateRequest, ratio: f64) -> Result<Vec<u8>, String> {
@@ -626,8 +725,12 @@ const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "webp"];
 /// Where a CLI keeps the pictures its own tool creates.
 fn agent_image_dirs(preset: &str) -> Vec<PathBuf> {
     match preset {
-        "agy" => real_home().map(|h| h.join(".gemini/antigravity-cli/brain")).into_iter().collect(),
-        "codex" => config_home("CODEX_HOME", ".codex").map(|d| d.join("generated_images")).into_iter().collect(),
+        "agy" => real_home()
+            .map(|h| vec![h.join(".gemini/antigravity-cli/brain"), h.join(".gemini/antigravity/brain")])
+            .unwrap_or_default(),
+        "codex" => config_home("CODEX_HOME", ".codex")
+            .map(|d| vec![d.join("generated_images"), d.join("images")])
+            .unwrap_or_default(),
         "hermes" => [
             std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("hermes")),
             real_home().map(|h| h.join(".hermes")),
@@ -636,6 +739,21 @@ fn agent_image_dirs(preset: &str) -> Vec<PathBuf> {
         .flatten()
         .map(|d| d.join("image_cache"))
         .collect(),
+        "gemini" => real_home()
+            .map(|h| vec![h.join(".gemini/nanobanana-output"), h.join(".gemini/images")])
+            .unwrap_or_default(),
+        "grok" => real_home()
+            .map(|h| vec![h.join(".grok/images"), h.join(".grok/generated_images")])
+            .unwrap_or_default(),
+        "cursor" => real_home()
+            .map(|h| vec![h.join(".cursor/images"), h.join(".cursor/generated_images")])
+            .unwrap_or_default(),
+        "opencode" => real_home()
+            .map(|h| vec![h.join(".local/share/opencode/images"), h.join(".opencode/images")])
+            .unwrap_or_default(),
+        "qwen" => real_home()
+            .map(|h| vec![h.join(".qwen/images"), h.join(".qwen/output")])
+            .unwrap_or_default(),
         _ => vec![],
     }
 }
@@ -682,6 +800,24 @@ fn mentioned_image(text: &str, since: SystemTime) -> Option<PathBuf> {
                         return Some(p);
                     }
                 }
+            }
+        }
+    }
+    None
+}
+
+/// Relative image paths mentioned in a CLI answer (e.g. `./nanobanana-output/img.png` or `out.png`).
+fn mentioned_relative_image(text: &str, workdir: &Path, since: SystemTime) -> Option<PathBuf> {
+    for tok in text.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>')) {
+        let cleaned = tok.trim_end_matches(['.', ',', ';', ':']);
+        if cleaned.is_empty() || cleaned.contains("://") {
+            continue;
+        }
+        let low = cleaned.to_ascii_lowercase();
+        if IMAGE_EXT.iter().any(|ext| low.ends_with(&format!(".{ext}"))) {
+            let candidate = workdir.join(cleaned.trim_start_matches("./").trim_start_matches(".\\"));
+            if is_new_image(&candidate, since) {
+                return Some(candidate);
             }
         }
     }
@@ -735,10 +871,13 @@ async fn via_agent(
     let since = SystemTime::now() - Duration::from_secs(2);
     ctx.attempt_started(agent, 1);
     let res = run_cli_worker(&ctx, agent, &worker, &dir, &prompt).await;
-    let found = mentioned_image(&res.output, since).or_else(|| newest_image(&dir, since, 3)).or_else(|| {
-        let preset = preset_of(&worker).map(|p| p.id).unwrap_or("");
-        agent_image_dirs(preset).iter().find_map(|d| newest_image(d, since, 3))
-    });
+    let found = mentioned_image(&res.output, since)
+        .or_else(|| mentioned_relative_image(&res.output, &dir, since))
+        .or_else(|| newest_image(&dir, since, 4))
+        .or_else(|| {
+            let preset = preset_of(&worker).map(|p| p.id).unwrap_or("");
+            agent_image_dirs(preset).iter().find_map(|d| newest_image(d, since, 3))
+        });
     let bytes = match found {
         _ if res.cancelled => Err("geração cancelada".to_string()),
         Some(p) => fs::read(&p).map_err(|e| format!("não foi possível ler {}: {}", p.display(), e)),
@@ -969,6 +1108,16 @@ fn mcp_command() -> Result<Vec<String>, String> {
     Ok(vec![exe.to_string_lossy().into(), "mcp-image".into()])
 }
 
+fn json_mcp_config_path(target: &str) -> Option<PathBuf> {
+    let home = real_home()?;
+    match target {
+        "gemini" => Some(home.join(".gemini").join("settings.json")),
+        "cursor" => Some(home.join(".cursor").join("mcp.json")),
+        "qwen" => Some(home.join(".qwen").join("settings.json")),
+        _ => None,
+    }
+}
+
 pub fn is_installed(target: &str) -> bool {
     let read = |p: Option<PathBuf>| p.and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default();
     match target {
@@ -986,6 +1135,10 @@ pub fn is_installed(target: &str) -> bool {
             };
             serde_json::from_str::<Value>(&read(file)).is_ok_and(|v| v["mcpServers"][MCP_NAME].is_object())
         }
+        "gemini" | "cursor" | "qwen" => {
+            serde_json::from_str::<Value>(&read(json_mcp_config_path(target)))
+                .is_ok_and(|v| v["mcpServers"][MCP_NAME].is_object())
+        }
         _ => serde_json::from_str::<Value>(&read(opencode_config())).is_ok_and(|v| v["mcp"][MCP_NAME].is_object()),
     }
 }
@@ -994,16 +1147,26 @@ pub fn is_installed(target: &str) -> bool {
 pub fn mcp_targets() -> Result<Value, String> {
     let cmd = mcp_command()?;
     let quoted = format!("\"{}\" mcp-image", cmd[0]);
-    let entry = json!({ "mcp": { MCP_NAME: { "type": "local", "command": cmd, "enabled": true } } });
+    let entry_opencode = json!({ "mcp": { MCP_NAME: { "type": "local", "command": cmd, "enabled": true } } });
+    let entry_standard = json!({ "mcpServers": { MCP_NAME: { "command": cmd[0], "args": [&cmd[1]] } } });
     let snippet = |id: &str| match id {
         "codex" => format!("codex mcp add {} -- {}", MCP_NAME, quoted),
         "claude" => format!("claude mcp add --scope user {} -- {}", MCP_NAME, quoted),
-        _ => serde_json::to_string_pretty(&entry).unwrap_or_default(),
+        "gemini" | "cursor" | "qwen" => serde_json::to_string_pretty(&entry_standard).unwrap_or_default(),
+        _ => serde_json::to_string_pretty(&entry_opencode).unwrap_or_default(),
     };
-    Ok(json!([("codex", "Codex"), ("claude", "Claude Code"), ("opencode", "OpenCode")]
+    let targets = [
+        ("codex", "Codex", "codex"),
+        ("claude", "Claude Code", "claude"),
+        ("opencode", "OpenCode", "opencode"),
+        ("gemini", "Gemini CLI", "gemini"),
+        ("cursor", "Cursor Agent", "cursor-agent"),
+        ("qwen", "Qwen Code", "qwen"),
+    ];
+    Ok(json!(targets
         .iter()
-        .map(|(id, label)| json!({
-            "id": id, "label": label, "available": resolve_command(id).is_some(),
+        .map(|(id, label, bin)| json!({
+            "id": id, "label": label, "available": resolve_command(bin).is_some(),
             "installed": is_installed(id), "snippet": snippet(id)
         }))
         .collect::<Vec<_>>()))
@@ -1030,6 +1193,10 @@ pub async fn mcp_configure(target: &str, install: bool) -> Result<String, String
     let cmd = mcp_command()?;
     if target == "opencode" {
         return configure_opencode(&opencode_config().ok_or("pasta do OpenCode não encontrada")?, &cmd, install);
+    }
+    if matches!(target, "gemini" | "cursor" | "qwen") {
+        let path = json_mcp_config_path(target).ok_or_else(|| format!("pasta de configuração de '{}' não encontrada", target))?;
+        return configure_json_mcp_servers(&path, &cmd, install);
     }
     if !matches!(target, "codex" | "claude") {
         return Err(format!("destino '{}' desconhecido", target));
@@ -1085,6 +1252,36 @@ fn configure_opencode(path: &Path, cmd: &[String], install: bool) -> Result<Stri
     }
     if !raw.is_empty() {
         fs::copy(path, path.with_extension("json.sweat-bak")).map_err(|e| e.to_string())?;
+    }
+    atomic_write(path, serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?.as_bytes())?;
+    Ok(format!("{} atualizado", path.display()))
+}
+
+/// Merges `mcpServers.sweat-image` into standard JSON MCP configs (Gemini CLI, Cursor, Qwen Code).
+fn configure_json_mcp_servers(path: &Path, cmd: &[String], install: bool) -> Result<String, String> {
+    let raw = fs::read_to_string(path).unwrap_or_default();
+    let mut cfg: Value = if raw.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&raw).map_err(|_| {
+            format!("{} tem comentários ou JSON inválido; adicione o trecho manualmente para não perder nada", path.display())
+        })?
+    };
+    let root = cfg.as_object_mut().ok_or("arquivo de configuração inválido")?;
+    let servers = root.entry("mcpServers").or_insert_with(|| json!({}));
+    let servers = servers.as_object_mut().ok_or("campo mcpServers inválido")?;
+    if install {
+        let exe = cmd.first().cloned().unwrap_or_default();
+        let args: Vec<String> = cmd.iter().skip(1).cloned().collect();
+        servers.insert(MCP_NAME.into(), json!({ "command": exe, "args": args }));
+    } else {
+        servers.remove(MCP_NAME);
+    }
+    if !raw.is_empty() {
+        let _ = fs::copy(path, path.with_extension("json.sweat-bak"));
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
     }
     atomic_write(path, serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?.as_bytes())?;
     Ok(format!("{} atualizado", path.display()))
@@ -1421,6 +1618,53 @@ mod tests {
         assert!(read()["mcp"][MCP_NAME].is_null() && read()["mcp"]["other"].is_object());
         fs::write(&path, "{ // nota\n}").unwrap();
         assert!(configure_opencode(&path, &[], true).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn xai_openrouter_and_stability_image_providers_work() {
+        let data_uri = format!("data:image/png;base64,{}", b64(PNG));
+        let (base, log) = mock(vec![
+            ("/images/generations", json!({"data":[{"b64_json": b64(PNG)}]}).to_string().into_bytes()),
+            ("/chat/completions", json!({"choices":[{"message":{"images":[{"image_url":{"url": data_uri}}]}}]}).to_string().into_bytes()),
+            ("/v2beta/stable-image/generate/core", json!({"image": b64(PNG)}).to_string().into_bytes()),
+        ])
+        .await;
+        for (prov, model) in [("xai", "grok-2-image-1212"), ("openrouter", "google/gemini-2.5-flash-image"), ("stability", "core")] {
+            let rec = case(api(prov, model, &base)).run("16:9").await.unwrap();
+            assert_eq!(fs::read(&rec.output_path).unwrap(), PNG, "provider {prov}");
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 3);
+        assert!(log[1].1.contains("\"modalities\":[\"image\",\"text\"]"));
+        assert!(log[2].0.contains("/v2beta/stable-image/generate/core"));
+    }
+
+    #[test]
+    fn json_mcp_servers_config_and_relative_agent_image_paths_work() {
+        let dir = std::env::temp_dir().join(new_id("sweat_mcp_std"));
+        fs::create_dir_all(dir.join("nanobanana-output")).unwrap();
+        let cfg_path = dir.join("settings.json");
+        fs::write(&cfg_path, r#"{"theme":"dark","mcpServers":{"existing":{"command":"x"}}}"#).unwrap();
+        configure_json_mcp_servers(&cfg_path, &["sweat-harness".into(), "mcp-image".into()], true).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(v["theme"], "dark");
+        assert!(v["mcpServers"]["existing"].is_object());
+        assert_eq!(v["mcpServers"][MCP_NAME]["command"], "sweat-harness");
+        configure_json_mcp_servers(&cfg_path, &[], false).unwrap();
+        let v2: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(v2["mcpServers"][MCP_NAME].is_null() && v2["mcpServers"]["existing"].is_object());
+
+        let since = SystemTime::now() - Duration::from_secs(2);
+        let rel_pic = dir.join("nanobanana-output/hero.png");
+        fs::write(&rel_pic, PNG).unwrap();
+        assert_eq!(
+            mentioned_relative_image("Generated `./nanobanana-output/hero.png` successfully.", &dir, since).as_deref(),
+            Some(rel_pic.as_path())
+        );
+        for cli in ["agy", "codex", "hermes", "gemini", "grok", "cursor", "opencode", "qwen"] {
+            assert!(!agent_image_dirs(cli).is_empty(), "missing image dir for {cli}");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 }

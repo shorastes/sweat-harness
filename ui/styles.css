@@ -1669,3 +1669,21 @@ button.gallery-card { cursor: zoom-in; text-align: left; }
   flex: 1;
   min-width: 0;
 }
+.update-title-pill {
+  border-color: rgba(225, 29, 72, 0.55) !important;
+  background: rgba(225, 29, 72, 0.14) !important;
+  color: #fecdd3 !important;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.update-title-pill:hover {
+  background: rgba(225, 29, 72, 0.25) !important;
+}
+.update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #f43f5e;
+  box-shadow: 0 0 8px rgba(244, 63, 94, 0.85);
+}

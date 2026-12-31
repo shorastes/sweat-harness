@@ -686,7 +686,7 @@ async fn execute_single_worker(
         if let Err(denied) = approve_cli_launch(ctx, manifest, worker_id, worker, workdir).await {
             return *denied;
         }
-        let protocol = if req.handoffs { crate::handoff::protocol(manifest, worker_id) } else { None };
+        let protocol = if req.handoffs { crate::handoff::protocol_with_store(manifest, Some(&ctx.store), worker_id) } else { None };
         let Some(protocol) = protocol else {
             let prompt = render_cli_prompt(req.system_prompt, messages);
             return run_cli_worker(ctx, worker_id, worker, workdir, &prompt).await;

@@ -262,6 +262,10 @@ pub struct RunCtx {
     pub proxy_url: Option<String>,
     /// Swarm lane that produced the event, so the UI does not mix lanes into the main answer.
     pub lane: Option<String>,
+    /// Active Swarm ID when running inside a Universal Swarm lane.
+    pub swarm_id: Option<String>,
+    /// Shared Colony Board markdown file (`BOARD.md`) readable/appendable by CLI workers in a Swarm.
+    pub swarm_board_path: Option<std::path::PathBuf>,
     /// This run was itself handed over by another agent, so it must not hand work over again.
     pub delegated: bool,
     /// The user asked for this image themselves (gallery or `/image` in chat): no approval card.
@@ -282,6 +286,8 @@ impl RunCtx {
             read_only: false,
             proxy_url: None,
             lane: None,
+            swarm_id: None,
+            swarm_board_path: None,
             delegated: false,
             user_asked_image: false,
         }
