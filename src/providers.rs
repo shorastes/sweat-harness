@@ -1126,7 +1126,16 @@ async fn execute_api_worker(
             ctx.delta(&st.text);
         }
 
-        let tool_calls = st.tool_calls();
+        let mut tool_calls = st.tool_calls();
+        // Fallback for local LLMs (Qwen / Hermes / Ollama / LM Studio) that emit
+        // `<tool_call>{"name":"read","arguments":{...}}</tool_call>` as plain text instead of OpenAI tool_calls.
+        if tool_calls.is_empty() && st.text.contains("<tool_call>") {
+            let (cleaned, parsed) = extract_xml_tool_calls(&st.text);
+            if !parsed.is_empty() {
+                st.text = cleaned;
+                tool_calls = parsed;
+            }
+        }
         let cost = crate::pricing::compute_cost(
             &worker.worker_type,
             &model,
@@ -1208,6 +1217,45 @@ async fn futures_join_all<F: std::future::Future<Output = LocalLlm> + Send + 'st
         }
     }
     out
+}
+
+/// Parses Qwen/Hermes-style `<tool_call>{"name":"...","arguments":{...}}</tool_call>` blocks
+/// emitted as plain text by local LLM servers that do not expose native OpenAI tool_calls.
+pub fn extract_xml_tool_calls(raw: &str) -> (String, Vec<ParsedToolCall>) {
+    const OPEN: &str = "<tool_call>";
+    const CLOSE: &str = "</tool_call>";
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find(OPEN) {
+        let body = &rest[start + OPEN.len()..];
+        let Some(end) = body.find(CLOSE) else { break };
+        text.push_str(&rest[..start]);
+        let inner = body[..end].trim().trim_start_matches("```json").trim_matches('`').trim();
+        if let Ok(v) = serde_json::from_str::<Value>(inner) {
+            if let Some(name) = v["name"].as_str().filter(|s| !s.is_empty()) {
+                let arguments = if v["arguments"].is_object() {
+                    v["arguments"].clone()
+                } else if let Some(s) = v["arguments"].as_str() {
+                    serde_json::from_str(s).unwrap_or_else(|_| json!({}))
+                } else {
+                    json!({})
+                };
+                calls.push(ParsedToolCall {
+                    id: new_id("call"),
+                    name: name.to_string(),
+                    arguments,
+                });
+            } else {
+                text.push_str(&rest[start..start + OPEN.len() + end + CLOSE.len()]);
+            }
+        } else {
+            text.push_str(&rest[start..start + OPEN.len() + end + CLOSE.len()]);
+        }
+        rest = &body[end + CLOSE.len()..];
+    }
+    text.push_str(rest);
+    (text.trim().to_string(), calls)
 }
 
 async fn probe_local_llm(client: &Client, kind: &str, label: &str, base_url: &str) -> LocalLlm {
@@ -1392,5 +1440,17 @@ mod tests {
         assert_eq!(out.len(), 3);
         assert_eq!(out[1]["content"][0]["input"]["path"], "a");
         assert_eq!(out[2]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn extracts_xml_tool_calls_from_local_llm_text() {
+        let raw = "Vou verificar o arquivo primeiro.\n<tool_call>\n{\"name\":\"read\",\"arguments\":{\"path\":\"src/main.rs\",\"start_line\":1,\"end_line\":40}}\n</tool_call>\n<tool_call>{\"name\":\"list_dir\",\"arguments\":\"{\\\"depth\\\":2}\"}</tool_call>";
+        let (cleaned, calls) = extract_xml_tool_calls(raw);
+        assert_eq!(cleaned, "Vou verificar o arquivo primeiro.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments["path"], "src/main.rs");
+        assert_eq!(calls[1].name, "list_dir");
+        assert_eq!(calls[1].arguments["depth"], 2);
     }
 }

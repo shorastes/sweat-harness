@@ -98,7 +98,7 @@ pub fn builtin_tool_schemas(enable_image_tool: bool) -> Vec<Value> {
     let mut tools = vec![
         tool_def(
             "read",
-            "Read a file from the workspace with optional line range.",
+            "Read a file from the workspace with line numbers. Defaults to the first 300 lines; pass start_line/end_line to inspect further sections.",
             json!({
                 "type": "object",
                 "properties": {
@@ -107,6 +107,17 @@ pub fn builtin_tool_schemas(enable_image_tool: bool) -> Vec<Value> {
                     "end_line": { "type": "integer" }
                 },
                 "required": ["path"]
+            }),
+        ),
+        tool_def(
+            "list_dir",
+            "List files and subdirectories inside a workspace directory (read-only, skips .git/target/node_modules).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative directory path (defaults to workspace root)" },
+                    "max_depth": { "type": "integer", "description": "Depth to traverse (1-4, default 2)" }
+                }
             }),
         ),
         tool_def(
@@ -124,6 +135,29 @@ pub fn builtin_tool_schemas(enable_image_tool: bool) -> Vec<Value> {
             }),
         ),
         tool_def(
+            "multi_edit",
+            "Apply multiple exact text replacements to a single file atomically in one call.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_string": { "type": "string" },
+                                "new_string": { "type": "string" },
+                                "replace_all": { "type": "boolean" }
+                            },
+                            "required": ["old_string", "new_string"]
+                        }
+                    }
+                },
+                "required": ["path", "edits"]
+            }),
+        ),
+        tool_def(
             "write",
             "Create or overwrite a file in the workspace.",
             json!({
@@ -133,6 +167,17 @@ pub fn builtin_tool_schemas(enable_image_tool: bool) -> Vec<Value> {
                     "content": { "type": "string" }
                 },
                 "required": ["path", "content"]
+            }),
+        ),
+        tool_def(
+            "delete_file",
+            "Delete a file inside the workspace (protected by shadow snapshots and permissions).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "required": ["path"]
             }),
         ),
         tool_def(
@@ -148,12 +193,13 @@ pub fn builtin_tool_schemas(enable_image_tool: bool) -> Vec<Value> {
         ),
         tool_def(
             "grep",
-            "Search for a substring across workspace files.",
+            "Search for text across workspace files (case-insensitive by default).",
             json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "path": { "type": "string" }
+                    "path": { "type": "string" },
+                    "case_insensitive": { "type": "boolean" }
                 },
                 "required": ["query"]
             }),
@@ -171,9 +217,47 @@ pub fn builtin_tool_schemas(enable_image_tool: bool) -> Vec<Value> {
             }),
         ),
         tool_def(
+            "git_status",
+            "Inspect current git branch and modified/untracked files (read-only).",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool_def(
             "git_diff",
             "Inspect current git diff of the workspace.",
             json!({ "type": "object", "properties": {} }),
+        ),
+        tool_def(
+            "web_fetch",
+            "Fetch a public http/https documentation page or raw file and return clean readable text.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "max_chars": { "type": "integer" }
+                },
+                "required": ["url"]
+            }),
+        ),
+        tool_def(
+            "todo_write",
+            "Record or update your structured task checklist for complex multi-step work.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": { "type": "string" },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "done"] }
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["todos"]
+            }),
         ),
         tool_def(
             "snapshot_rollback",
@@ -235,6 +319,9 @@ fn describe_call(tool: &str, args: &Value) -> String {
     match tool {
         "shell" => s("command").to_string(),
         "edit" => format!("- {}\n+ {}", s("old_string"), s("new_string")),
+        "multi_edit" => format!("{} ({} edit(s))", s("path"), args["edits"].as_array().map(|a| a.len()).unwrap_or(0)),
+        "delete_file" => format!("Delete {}", s("path")),
+        "web_fetch" => s("url").to_string(),
         "write" => s("content").to_string(),
         "generate_image" => {
             let ratio = if s("aspect_ratio").is_empty() { "1:1" } else { s("aspect_ratio") };
@@ -269,19 +356,24 @@ pub async fn dispatch_tool(
         "generate_image" => image_worker_id(manifest, args["worker"].as_str()),
         _ => None,
     };
-    let raw_resource = ["path", "command", "output_path", "tree_id", "pattern", "query"]
+    let raw_resource = ["path", "command", "url", "output_path", "tree_id", "pattern", "query"]
         .iter()
         .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
         .or(target.as_deref())
         .unwrap_or("*");
-    let is_path = matches!(tool_name, "read" | "edit" | "write")
+    let is_path = matches!(tool_name, "read" | "list_dir" | "edit" | "multi_edit" | "write" | "delete_file")
         || (matches!(tool_name, "grep" | "generate_image")
             && (args["path"].is_string() || args["output_path"].is_string()));
+    let policy_action = match tool_name {
+        "list_dir" | "git_status" => "read",
+        "multi_edit" | "delete_file" => "edit",
+        other => other,
+    };
     let (effect, resource) = if is_path {
-        evaluate_path(&policy, tool_name, workdir, raw_resource)
+        evaluate_path(&policy, policy_action, workdir, raw_resource)
     } else {
         (
-            policy.evaluate(tool_name, raw_resource),
+            policy.evaluate(policy_action, raw_resource),
             raw_resource.to_string(),
         )
     };
@@ -301,7 +393,10 @@ pub async fn dispatch_tool(
         ctx.tool_finished(call_id, false, &res.output);
         res
     };
-    let mutates = matches!(tool_name, "edit" | "write" | "shell" | "snapshot_rollback" | "generate_image" | "delegate" | "launch_swarm");
+    let mutates = matches!(
+        tool_name,
+        "edit" | "multi_edit" | "write" | "delete_file" | "shell" | "snapshot_rollback" | "generate_image" | "delegate" | "launch_swarm"
+    );
     if ctx.read_only && mutates {
         return blocked(true, format!("{} is not available: this is a read-only turn (review). Answer with text.", tool_name));
     }
@@ -311,8 +406,8 @@ pub async fn dispatch_tool(
             format!("Permission denied by policy for {} ({})", tool_name, resource),
         );
     }
-    // Delegating & launching a swarm ask per-lane/per-tool instead of double-prompting.
-    if effect == Effect::Ask && !ctx.turbo && !matches!(tool_name, "delegate" | "launch_swarm") {
+    // Read-only planning/metadata tools never prompt; delegating & swarms ask per-tool.
+    if effect == Effect::Ask && !ctx.turbo && !matches!(tool_name, "delegate" | "launch_swarm" | "todo_write" | "git_status" | "git_diff") {
         if matches!(ctx.approver, crate::run_ctx::Approver::None) {
             return blocked(
                 false,
@@ -338,27 +433,50 @@ pub async fn dispatch_tool(
             );
             fs::read_to_string(&p)
                 .map(|content| {
+                    let all_lines: Vec<&str> = content.lines().collect();
+                    let total = all_lines.len();
                     let start = args
                         .get("start_line")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(1)
                         .max(1) as usize;
-                    let end = args
-                        .get("end_line")
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as usize);
-                    content
-                        .lines()
+                    let explicit_end = args.get("end_line").and_then(|v| v.as_u64()).map(|v| v as usize);
+                    let end = explicit_end.unwrap_or_else(|| (start + 299).min(total));
+                    let mut body = all_lines
+                        .iter()
                         .enumerate()
                         .filter(|(idx, _)| {
                             let ln = idx + 1;
-                            ln >= start && end.map(|e| ln <= e).unwrap_or(true)
+                            ln >= start && ln <= end
                         })
                         .map(|(idx, line)| format!("{:4} | {}", idx + 1, line))
                         .collect::<Vec<_>>()
-                        .join("\n")
+                        .join("\n");
+                    if end < total {
+                        body.push_str(&format!(
+                            "\n... [showing lines {}-{} of {}; pass start_line/end_line to read more]",
+                            start, end, total
+                        ));
+                    }
+                    body
                 })
                 .map_err(|e| format!("read error {}: {}", p.display(), e))
+        }
+        "list_dir" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let dir = if rel.is_empty() || rel == "." {
+                workdir.to_path_buf()
+            } else {
+                resolve_workspace_path(workdir, rel)
+            };
+            let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(2).clamp(1, 4) as usize;
+            let mut lines = Vec::new();
+            list_dir_recursive(&dir, &dir, 0, max_depth, &mut lines);
+            Ok(if lines.is_empty() {
+                "(empty directory)".into()
+            } else {
+                lines.join("\n")
+            })
         }
         "edit" => {
             let p = resolve_workspace_path(
@@ -374,6 +492,53 @@ pub async fn dispatch_tool(
             edit::apply_exact_edit(&p, old_s, new_s, replace_all)
                 .map(|o| format!("Edited {} ({} replacement(s), {} bytes)", p.display(), o.replacements, o.bytes_written))
         }
+        "multi_edit" => {
+            let p = resolve_workspace_path(
+                workdir,
+                args.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+            );
+            let edits = args.get("edits").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            if edits.is_empty() {
+                Err("multi_edit requires a non-empty edits array".into())
+            } else {
+                match fs::read_to_string(&p) {
+                    Err(e) => Err(format!("read error {}: {}", p.display(), e)),
+                    Ok(original) => {
+                        let mut total_repl = 0usize;
+                        let mut last_err = None;
+                        for (idx, item) in edits.iter().enumerate() {
+                            let old_s = item["old_string"]
+                                .as_str()
+                                .or_else(|| item["old_text"].as_str())
+                                .unwrap_or("");
+                            let new_s = item["new_string"]
+                                .as_str()
+                                .or_else(|| item["new_text"].as_str())
+                                .unwrap_or("");
+                            let replace_all = item["replace_all"].as_bool().unwrap_or(false);
+                            match edit::apply_exact_edit(&p, old_s, new_s, replace_all) {
+                                Ok(o) => total_repl += o.replacements,
+                                Err(e) => {
+                                    // Roll back to original so multi_edit stays atomic on error
+                                    let _ = fs::write(&p, &original);
+                                    last_err = Some(format!("edit #{} failed (rolled back): {}", idx + 1, e));
+                                    break;
+                                }
+                            }
+                        }
+                        match last_err {
+                            Some(e) => Err(e),
+                            None => Ok(format!(
+                                "Applied {} edit(s) ({} replacement(s)) to {}",
+                                edits.len(),
+                                total_repl,
+                                p.display()
+                            )),
+                        }
+                    }
+                }
+            }
+        }
         "write" => {
             let p = resolve_workspace_path(
                 workdir,
@@ -386,6 +551,23 @@ pub async fn dispatch_tool(
             fs::write(&p, content)
                 .map(|_| format!("Wrote {} ({} bytes)", p.display(), content.len()))
                 .map_err(|e| format!("write error {}: {}", p.display(), e))
+        }
+        "delete_file" => {
+            let p = resolve_workspace_path(
+                workdir,
+                args.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+            );
+            let real = real_path(&p);
+            let root = fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+            if !real.starts_with(&root) {
+                Err("delete_file refuses paths outside the workspace".into())
+            } else if real.is_dir() {
+                Err("delete_file only deletes files, not directories".into())
+            } else {
+                fs::remove_file(&real)
+                    .map(|_| format!("Deleted {}", real.display()))
+                    .map_err(|e| format!("delete_file error {}: {}", real.display(), e))
+            }
         }
         "glob" => {
             let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("*");
@@ -403,6 +585,8 @@ pub async fn dispatch_tool(
         }
         "grep" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let ci = args.get("case_insensitive").and_then(|v| v.as_bool()).unwrap_or(true);
+            let needle = if ci { query.to_lowercase() } else { query.to_string() };
             let sub = args
                 .get("path")
                 .and_then(|v| v.as_str())
@@ -410,15 +594,21 @@ pub async fn dispatch_tool(
                 .unwrap_or_else(|| workdir.to_path_buf());
             let mut hits = Vec::new();
             walk_files(&sub, workdir, &mut |rel| {
-                if hits.len() >= 100 {
+                if hits.len() >= 120 {
                     return;
                 }
                 let full = workdir.join(rel);
                 if let Ok(content) = fs::read_to_string(&full) {
                     for (idx, line) in content.lines().enumerate() {
-                        if line.contains(query) {
-                            hits.push(format!("{}:{}: {}", rel, idx + 1, line.trim()));
-                            if hits.len() >= 100 {
+                        let matched = if ci {
+                            line.to_lowercase().contains(&needle)
+                        } else {
+                            line.contains(&needle)
+                        };
+                        if matched {
+                            let clipped: String = line.trim().chars().take(240).collect();
+                            hits.push(format!("{}:{}: {}", rel, idx + 1, clipped));
+                            if hits.len() >= 120 {
                                 break;
                             }
                         }
@@ -438,7 +628,65 @@ pub async fn dispatch_tool(
                 .await
                 .map(|o| serde_json::to_string_pretty(&o).unwrap_or(o.output))
         }
+        "git_status" => {
+            let run_git = |a: &[&str]| {
+                crate::proc::std_command("git")
+                    .current_dir(workdir)
+                    .args(["-c", "core.quotepath=false"])
+                    .args(a)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                    .unwrap_or_default()
+            };
+            let branch = run_git(&["rev-parse", "--abbrev-ref", "HEAD"]);
+            let short = run_git(&["status", "--short"]);
+            if branch.trim().is_empty() {
+                Ok("Not a git repository.".into())
+            } else {
+                Ok(format!(
+                    "Branch: {}\n{}",
+                    branch.trim(),
+                    if short.trim().is_empty() { "(working tree clean)" } else { short.trim_end() }
+                ))
+            }
+        }
         "git_diff" => Ok(capture_workspace_git_diff(workdir, 32_768)),
+        "web_fetch" => {
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(14_000).clamp(500, 40_000) as usize;
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                Err("web_fetch requires an http:// or https:// URL".into())
+            } else {
+                fetch_url_text(url, max_chars).await
+            }
+        }
+        "todo_write" => {
+            let todos = args
+                .get("todos")
+                .or_else(|| args.get("items"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let lines: Vec<String> = todos
+                .iter()
+                .map(|t| {
+                    let st = t["status"].as_str().unwrap_or("pending");
+                    let icon = match st {
+                        "done" | "completed" => "[x]",
+                        "in_progress" => "[~]",
+                        _ => "[ ]",
+                    };
+                    format!("{} {}", icon, t["content"].as_str().unwrap_or(""))
+                })
+                .collect();
+            Ok(if lines.is_empty() {
+                "Checklist cleared.".into()
+            } else {
+                lines.join("\n")
+            })
+        }
         "snapshot_rollback" => {
             let tree_id = args.get("tree_id").and_then(|v| v.as_str()).unwrap_or("");
             let paths: Vec<String> = args
@@ -538,6 +786,109 @@ fn log_tool(store: &HarnessStore, session_id: Option<&str>, res: &ToolCallResult
         tokens: (res.output.len() as u64 + 3) / 4,
         detail: detail.to_string(),
     });
+}
+
+/// True when a tool call is purely read-only and safe to execute in parallel with sibling reads.
+pub fn is_read_only_tool(name: &str) -> bool {
+    matches!(name, "read" | "list_dir" | "glob" | "grep" | "git_status" | "git_diff" | "todo_write")
+}
+
+fn list_dir_recursive(dir: &Path, root: &Path, depth: usize, max_depth: usize, out: &mut Vec<String>) {
+    if depth >= max_depth || out.len() >= 250 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if out.len() >= 250 {
+            out.push("... [truncated]".into());
+            return;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if matches!(name.as_str(), ".git" | "target" | "node_modules" | ".blood" | ".sweat-tmp" | ".venv") {
+            continue;
+        }
+        let p = entry.path();
+        let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+        if p.is_dir() {
+            out.push(format!("{}/", rel));
+            list_dir_recursive(&p, root, depth + 1, max_depth, out);
+        } else {
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            out.push(format!("{} ({} B)", rel, sz));
+        }
+    }
+}
+
+async fn fetch_url_text(url: &str, max_chars: usize) -> Result<String, String> {
+    let client = crate::providers::build_http_client()?;
+    let resp = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("web_fetch failed: {}", e.without_url()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("web_fetch HTTP {}", status.as_u16()));
+    }
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let raw = resp.text().await.map_err(|e| format!("web_fetch read error: {}", e))?;
+    let cleaned = if content_type.contains("html") {
+        strip_html_tags(&raw)
+    } else {
+        raw
+    };
+    let clipped: String = cleaned.chars().take(max_chars).collect();
+    if cleaned.chars().count() > max_chars {
+        Ok(format!("{}\n\n... [truncated to {} chars]", clipped, max_chars))
+    } else {
+        Ok(clipped)
+    }
+}
+
+fn strip_html_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len().min(32_768));
+    let mut in_tag = false;
+    let mut skip_block = false;
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !in_tag && lower[i..].starts_with("<script") {
+            skip_block = true;
+            in_tag = true;
+        } else if !in_tag && lower[i..].starts_with("<style") {
+            skip_block = true;
+            in_tag = true;
+        } else if skip_block && (lower[i..].starts_with("</script>") || lower[i..].starts_with("</style>")) {
+            skip_block = false;
+            in_tag = true;
+        }
+        let ch = html[i..].chars().next().unwrap_or(' ');
+        if ch == '<' {
+            in_tag = true;
+        } else if ch == '>' {
+            in_tag = false;
+            if !skip_block && !out.ends_with('\n') && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else if !in_tag && !skip_block {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out.lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn walk_files(dir: &Path, root: &Path, visit: &mut impl FnMut(&str)) {
@@ -642,6 +993,93 @@ mod tests {
         assert_eq!(eval("docs/a.md"), Effect::Ask);
         assert_eq!(eval("src/../../fora.rs"), Effect::Ask);
         assert_eq!(eval("src/x.env"), Effect::Deny);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn upgraded_tools_list_dir_multi_edit_delete_and_todo_work() {
+        let dir = std::env::temp_dir().join(new_id("sweat_new_tools"));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        fs::write(dir.join("sub/b.txt"), "hello").unwrap();
+        let store = crate::store::HarnessStore::open(dir.join("store")).unwrap();
+        let mut manifest = crate::config::HarnessManifest::default();
+        manifest.permissions.default = "allow".into();
+        let mut ctx = crate::run_ctx::RunCtx::detached(&store);
+        ctx.turbo = true;
+
+        // 1. list_dir
+        let list = dispatch_tool(&ctx, &manifest, &dir, "c1", "list_dir", &json!({ "depth": 2 }), &[]).await;
+        assert!(list.ok, "{}", list.output);
+        assert!(list.output.contains("a.txt") && list.output.contains("sub/b.txt"), "{}", list.output);
+
+        // 2. multi_edit atomic rollback on failed second edit
+        let fail_edit = dispatch_tool(
+            &ctx,
+            &manifest,
+            &dir,
+            "c2",
+            "multi_edit",
+            &json!({
+                "path": "a.txt",
+                "edits": [
+                    { "old_string": "alpha", "new_string": "ALPHA" },
+                    { "old_string": "DOES_NOT_EXIST", "new_string": "X" }
+                ]
+            }),
+            &[],
+        )
+        .await;
+        assert!(!fail_edit.ok);
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "alpha\nbeta\ngamma\n");
+
+        // 3. multi_edit succeeds atomically
+        let ok_edit = dispatch_tool(
+            &ctx,
+            &manifest,
+            &dir,
+            "c3",
+            "multi_edit",
+            &json!({
+                "path": "a.txt",
+                "edits": [
+                    { "old_string": "alpha", "new_string": "ALPHA" },
+                    { "old_string": "gamma", "new_string": "GAMMA" }
+                ]
+            }),
+            &[],
+        )
+        .await;
+        assert!(ok_edit.ok, "{}", ok_edit.output);
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "ALPHA\nbeta\nGAMMA\n");
+
+        // 4. delete_file refuses outside workspace, allows inside
+        let esc = dispatch_tool(&ctx, &manifest, &dir, "c4", "delete_file", &json!({ "path": "../outside.txt" }), &[]).await;
+        assert!(!esc.ok);
+        let del = dispatch_tool(&ctx, &manifest, &dir, "c5", "delete_file", &json!({ "path": "sub/b.txt" }), &[]).await;
+        assert!(del.ok, "{}", del.output);
+        assert!(!dir.join("sub/b.txt").exists());
+
+        // 5. todo_write formats checklist cleanly
+        let todo = dispatch_tool(
+            &ctx,
+            &manifest,
+            &dir,
+            "c6",
+            "todo_write",
+            &json!({ "todos": [
+                { "content": "Inspect code", "status": "done" },
+                { "content": "Patch bug", "status": "in_progress" }
+            ]}),
+            &[],
+        )
+        .await;
+        assert!(todo.ok && todo.output.contains("[x] Inspect code") && todo.output.contains("[~] Patch bug"), "{}", todo.output);
+
+        // 6. strip_html_tags handles script/style + UTF-8 PT-BR accents without panicking
+        let stripped = strip_html_tags("<html><style>body{color:red}</style><script>alert(1)</script><body><h1>Ação &amp; revisão</h1><p>Coração</p></body></html>");
+        assert!(stripped.contains("Ação") && stripped.contains("Coração") && !stripped.contains("alert(1)") && !stripped.contains("color:red"));
+        assert!(is_read_only_tool("list_dir") && is_read_only_tool("git_status") && !is_read_only_tool("multi_edit"));
         let _ = fs::remove_dir_all(dir);
     }
 }

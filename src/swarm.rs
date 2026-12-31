@@ -16,7 +16,6 @@ use crate::snapshot::capture_workspace_git_diff;
 use crate::store::{new_id, now_epoch_ms, TelemetryEntry};
 use crate::tools::{builtin_tool_schemas, dispatch_tool};
 
-const LANE_MAX_STEPS: usize = 24;
 const COPY_MAX_FILES: usize = 5_000;
 const COPY_MAX_BYTES: u64 = 200 * 1024 * 1024;
 const COPY_SKIP: &[&str] = &[".git", ".sweat-tmp", "node_modules", "target", ".venv", ".blood"];
@@ -655,11 +654,14 @@ pub async fn agent_loop(
     dir: &Path,
     prompt: &str,
 ) -> FailoverChainOutcome {
-    let system = resolve_profile_prompt("default-coder");
+    let base_sys = resolve_profile_prompt("default-coder");
+    let env_ctx = crate::context::build_workspace_environment_context(dir);
+    let system = format!("{}\n\n{}", base_sys, env_ctx);
     let tools = builtin_tool_schemas(manifest.mcp_gateway.enable_image_tool);
     let mut messages = vec![json!({ "role": "user", "content": prompt })];
     let (mut pt, mut ct, mut usd) = (0u64, 0u64, 0.0f64);
-    let mut step = 0;
+    let mut last_sig = String::new();
+    let mut repeat_count = 0usize;
     loop {
         let mut out = execute_chain_with_failover(
             ctx,
@@ -681,14 +683,13 @@ pub async fn agent_loop(
         out.prompt_tokens = pt;
         out.completion_tokens = ct;
         out.cost_usd = usd;
-        step += 1;
         if !out.succeeded || out.tool_calls.is_empty() {
             return out;
         }
-        if step >= LANE_MAX_STEPS || ctx.cancel.is_cancelled() {
+        if ctx.cancel.is_cancelled() {
             out.succeeded = false;
-            out.cancelled = ctx.cancel.is_cancelled();
-            out.last_error = format!("limite de {} passos atingido", LANE_MAX_STEPS);
+            out.cancelled = true;
+            out.last_error = "cancelado pelo usuário".into();
             return out;
         }
         messages.push(json!({
@@ -698,9 +699,25 @@ pub async fn agent_loop(
                 "function": { "name": tc.name, "arguments": tc.arguments.to_string() }
             })).collect::<Vec<_>>()
         }));
+        let mut sig_parts = Vec::with_capacity(out.tool_calls.len());
         for tc in &out.tool_calls {
+            sig_parts.push(format!("{}:{}", tc.name, tc.arguments));
             let tr = dispatch_tool(ctx, manifest, dir, &tc.id, &tc.name, &tc.arguments, &[]).await;
             messages.push(json!({ "role": "tool", "tool_call_id": tc.id, "content": tr.output }));
+        }
+        let sig = sig_parts.join("|");
+        if !sig.is_empty() && sig == last_sig {
+            repeat_count += 1;
+            if repeat_count >= 4 {
+                messages.push(json!({
+                    "role": "user",
+                    "content": "<system-update kind=\"loop-guard\">You repeated the exact same tool call multiple times. Try a different approach or summarize your work and finish.</system-update>"
+                }));
+                repeat_count = 0;
+            }
+        } else {
+            last_sig = sig;
+            repeat_count = 0;
         }
     }
 }

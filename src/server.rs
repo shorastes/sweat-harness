@@ -44,7 +44,7 @@ use crate::swarm::{discard_swarm, list_runs, merge_swarm, run_universal_swarm, s
 use crate::tools::shell::run_shell_command;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const DEFAULT_MAX_STEPS: u64 = 25;
+const DEFAULT_MAX_STEPS: u64 = 0; // 0 = unlimited (stops naturally or when user hits Stop)
 const JSON: &str = "application/json";
 
 #[derive(Clone)]

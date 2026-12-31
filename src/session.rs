@@ -4,8 +4,8 @@ use std::path::Path;
 
 use crate::config::HarnessManifest;
 use crate::context::{
-    analyze_context_usage, compact_messages, estimate_tokens, load_dynamic_context,
-    ContextUsageReport, DEFAULT_CONTEXT_WINDOW,
+    analyze_context_usage, build_workspace_environment_context, compact_messages, estimate_tokens,
+    load_dynamic_context, ContextUsageReport, DEFAULT_CONTEXT_WINDOW,
 };
 use crate::forge::resolve_profile_prompt;
 use crate::handoff;
@@ -15,7 +15,7 @@ use crate::snapshot::capture_snapshot;
 use crate::store::{
     new_id, now_epoch_ms, InboxDelivery, SessionMessage, SessionRecord, WorkerAttempt,
 };
-use crate::tools::{builtin_tool_schemas, dispatch_tool, ToolCallResult};
+use crate::tools::{builtin_tool_schemas, dispatch_tool, is_read_only_tool, ToolCallResult};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSessionOptions {
@@ -200,13 +200,14 @@ pub async fn run_session_turn(
         );
     }
 
-    // 3. System prompt (Instruction Forge) + Dynamic Context Loading
+    // 3. System prompt (Instruction Forge) + Workspace Environment + Dynamic Context Loading
     let base_system = resolve_profile_prompt(&opts.profile);
+    let env_ctx = build_workspace_environment_context(workdir);
     let injected = load_dynamic_context(manifest, &opts.prompt, 6);
     let full_system = if injected.system_appendix.is_empty() {
-        base_system
+        format!("{}\n\n{}", base_system, env_ctx)
     } else {
-        format!("{}\n{}", base_system, injected.system_appendix)
+        format!("{}\n\n{}\n{}", base_system, env_ctx, injected.system_appendix)
     };
 
     let mut tools = builtin_tool_schemas(manifest.mcp_gateway.enable_image_tool);
@@ -219,12 +220,27 @@ pub async fn run_session_turn(
     }
     let tool_schemas_chars = serde_json::to_string(&tools).map(|s| s.len()).unwrap_or(0);
 
-    let context_window = opts
+    // Local LLMs (Ollama / LM Studio / llama.cpp) commonly run with 32k context windows unless configured otherwise.
+    let resolved_worker = opts
         .worker
         .as_deref()
         .and_then(|id| manifest.workers.get(id))
+        .or_else(|| {
+            manifest
+                .routing
+                .default_chain
+                .first()
+                .and_then(|id| manifest.workers.get(id))
+        });
+    let context_window = resolved_worker
         .and_then(|w| w.context_window)
-        .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        .unwrap_or_else(|| {
+            if resolved_worker.is_some_and(|w| w.worker_type == "local") {
+                32_768
+            } else {
+                DEFAULT_CONTEXT_WINDOW
+            }
+        });
 
     let mut all_tool_results = Vec::new();
     let mut final_output = String::new();
@@ -235,7 +251,10 @@ pub async fn run_session_turn(
     let mut status = "completed".to_string();
     let mut exit_code = 0u8;
 
-    let max_steps = opts.max_steps.clamp(1, 50);
+    // max_steps == 0 means unlimited (runs until completion, approval pause, or user Stop).
+    let step_limit = if opts.max_steps == 0 { None } else { Some(opts.max_steps) };
+    let mut last_tool_sig = String::new();
+    let mut repeated_sig_count = 0usize;
     let mut extra_env = vec![("SWEAT_SESSION_ID".to_string(), session_id.clone())];
     if let Some(px) = &ctx.proxy_url {
         // Not OPENAI_BASE_URL: that would hijack the login of any CLI started from the shell tool.
@@ -245,7 +264,27 @@ pub async fn run_session_turn(
         extra_env.push(("SWEAT_PROXY_URL".into(), base));
     }
 
-    for step in 0..max_steps {
+    let mut step = 0usize;
+    loop {
+        if let Some(limit) = step_limit {
+            if step >= limit {
+                status = "max_steps".into();
+                exit_code = 1;
+                let note = format!(
+                    "Reached configured limit of {} steps. Send \"continue\" to keep going.",
+                    limit
+                );
+                session.messages.push(SessionMessage {
+                    id: new_id("msg"),
+                    role: "assistant".into(),
+                    tokens_est: estimate_tokens(&note),
+                    content: note,
+                    created_at_ms: now_epoch_ms(),
+                    ..Default::default()
+                });
+                break;
+            }
+        }
         // 4. Context X-Ray & Auto-Compaction before step
         let usage = analyze_context_usage(
             &full_system,
@@ -360,20 +399,50 @@ pub async fn run_session_turn(
             break;
         }
 
-        // Execute requested tool calls via Permission Policy
+        // Execute requested tool calls via Permission Policy.
+        // Batch of strictly read-only calls runs in parallel for much faster exploration!
         let mut paused_for_approval = false;
-        for tc in &outcome.tool_calls {
-            let tr = dispatch_tool(
-                ctx,
-                manifest,
-                workdir,
-                &tc.id,
-                &tc.name,
-                &tc.arguments,
-                &extra_env,
-            )
-            .await;
+        let all_readonly = outcome.tool_calls.len() > 1
+            && outcome.tool_calls.iter().all(|tc| is_read_only_tool(&tc.name));
+        let step_results: Vec<ToolCallResult> = if all_readonly {
+            let mut handles = Vec::with_capacity(outcome.tool_calls.len());
+            for tc in &outcome.tool_calls {
+                let ctx_c = ctx.clone();
+                let manifest_c = manifest.clone();
+                let dir_c = workdir.to_path_buf();
+                let id_c = tc.id.clone();
+                let name_c = tc.name.clone();
+                let args_c = tc.arguments.clone();
+                let env_c = extra_env.clone();
+                handles.push(tokio::spawn(async move {
+                    dispatch_tool(&ctx_c, &manifest_c, &dir_c, &id_c, &name_c, &args_c, &env_c).await
+                }));
+            }
+            let mut out_vec = Vec::with_capacity(handles.len());
+            for h in handles {
+                out_vec.push(h.await.unwrap_or_else(|e| ToolCallResult {
+                    tool: "tool".into(),
+                    ok: false,
+                    denied: false,
+                    needs_approval: false,
+                    output: format!("parallel tool panic: {}", e),
+                    elapsed_ms: 0,
+                }));
+            }
+            out_vec
+        } else {
+            let mut out_vec = Vec::with_capacity(outcome.tool_calls.len());
+            for tc in &outcome.tool_calls {
+                out_vec.push(
+                    dispatch_tool(ctx, manifest, workdir, &tc.id, &tc.name, &tc.arguments, &extra_env).await,
+                );
+            }
+            out_vec
+        };
 
+        let mut sig_parts = Vec::with_capacity(outcome.tool_calls.len());
+        for (tc, tr) in outcome.tool_calls.iter().zip(step_results.into_iter()) {
+            sig_parts.push(format!("{}:{}", tc.name, tc.arguments));
             session.messages.push(SessionMessage {
                 id: new_id("msg"),
                 role: "tool".into(),
@@ -385,13 +454,31 @@ pub async fn run_session_turn(
                 images: generated_image(&tr),
                 ..Default::default()
             });
-            session.updated_at_ms = now_epoch_ms();
-            store.save_session(&session)?;
-
             if tr.needs_approval {
                 paused_for_approval = true;
             }
             all_tool_results.push(tr);
+        }
+        session.updated_at_ms = now_epoch_ms();
+        store.save_session(&session)?;
+
+        // Gentle stuck-loop guard: if the exact same tool call repeats 5 times in a row, nudge the model.
+        let sig = sig_parts.join("|");
+        if !sig.is_empty() && sig == last_tool_sig {
+            repeated_sig_count += 1;
+            if repeated_sig_count >= 4 {
+                session.messages.push(SessionMessage {
+                    id: new_id("msg"),
+                    role: "system".into(),
+                    content: "<system-update kind=\"loop-guard\">You repeated the exact same tool call multiple times in a row. Stop repeating it, try a different approach, or report your findings clearly to the user.</system-update>".into(),
+                    created_at_ms: now_epoch_ms(),
+                    ..Default::default()
+                });
+                repeated_sig_count = 0;
+            }
+        } else {
+            last_tool_sig = sig;
+            repeated_sig_count = 0;
         }
 
         let finished = outcome.tool_calls.iter().all(|tc| tc.arguments["finish"] == true)
@@ -436,22 +523,7 @@ pub async fn run_session_turn(
             exit_code = 1;
             break;
         }
-        if step + 1 == max_steps {
-            status = "max_steps".into();
-            exit_code = 1;
-            let note = format!(
-                "Limite de {} passos atingido. Envie \"continue\" para seguir de onde parou.",
-                max_steps
-            );
-            session.messages.push(SessionMessage {
-                id: new_id("msg"),
-                role: "assistant".into(),
-                tokens_est: estimate_tokens(&note),
-                content: note,
-                created_at_ms: now_epoch_ms(),
-                ..Default::default()
-            });
-        }
+        step += 1;
     }
 
     let snapshot_after = snapshot(workdir).await;

@@ -427,7 +427,7 @@ async fn main() -> ExitCode {
                 profile: flags.profile.clone(),
                 worker: flags.worker.clone(),
                 smart_route: true,
-                max_steps: 25,
+                max_steps: 0, // unlimited until done or Ctrl+C
                 delivery: InboxDelivery::Input,
             };
             match run_session_turn(&ctx, &manifest, &flags.workdir, opts).await {

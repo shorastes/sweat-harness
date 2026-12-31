@@ -187,6 +187,92 @@ pub fn targets_harness(targets: &[String]) -> bool {
         })
 }
 
+/// Builds a compact, high-signal `<environment>` block for API-key and local LLM workers so they
+/// always know the OS/shell syntax, workspace layout, Git branch/status, and repo AGENTS.md/CLAUDE.md
+/// without wasting initial tool calls discovering basic facts.
+pub fn build_workspace_environment_context(workdir: &Path) -> String {
+    let os_line = if cfg!(windows) {
+        "OS: Windows | Shell: PowerShell 5.1 (use `;` instead of `&&`, use PowerShell cmdlets instead of POSIX flags)"
+    } else if cfg!(target_os = "macos") {
+        "OS: macOS | Shell: sh"
+    } else {
+        "OS: Linux | Shell: sh"
+    };
+
+    let mut top_entries: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(workdir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if matches!(
+                name.as_str(),
+                ".git" | "target" | "node_modules" | ".sweat-tmp" | ".venv" | ".blood"
+            ) {
+                continue;
+            }
+            let suffix = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                "/"
+            } else {
+                ""
+            };
+            top_entries.push(format!("{}{}", name, suffix));
+        }
+    }
+    top_entries.sort();
+    let total_entries = top_entries.len();
+    top_entries.truncate(40);
+
+    let git_line = crate::proc::std_command("git")
+        .current_dir(workdir)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            let branch = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let dirty = crate::proc::std_command("git")
+                .current_dir(workdir)
+                .args(["status", "--porcelain"])
+                .output()
+                .ok()
+                .filter(|s| s.status.success())
+                .map(|s| String::from_utf8_lossy(&s.stdout).lines().count())
+                .unwrap_or(0);
+            format!("Git: branch `{}` ({} modified/untracked file(s))", branch, dirty)
+        })
+        .unwrap_or_else(|| "Git: not a git repository".into());
+
+    let mut out = format!(
+        "<environment>\n{}\nWorkspace: {}\n{}\nTop-level files ({}): {}\n\nTool tips:\n- Use `list_dir`, `glob`, `grep`, `read`, `git_status`, and `git_diff` for fast read-only exploration (parallelized automatically).\n- Use `edit` or `multi_edit` for surgical edits, `write` for new files, `delete_file` to remove files, `todo_write` to track multi-step plans, and `web_fetch` to read documentation URLs.\n- Always verify code changes with build/test commands via `shell` before finishing.\n</environment>",
+        os_line,
+        workdir.display(),
+        git_line,
+        total_entries,
+        if top_entries.is_empty() {
+            "(empty)".into()
+        } else {
+            top_entries.join(", ")
+        }
+    );
+
+    // Auto-inject project-level AGENTS.md or CLAUDE.md if present in the repo root (capped safely).
+    for fname in ["AGENTS.md", "CLAUDE.md"] {
+        let p = workdir.join(fname);
+        if let Ok(raw) = fs::read_to_string(&p) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let capped: String = trimmed.chars().take(6000).collect();
+                out.push_str(&format!(
+                    "\n\n<project-instructions file=\"{}\">\n{}\n</project-instructions>",
+                    fname, capped
+                ));
+                break;
+            }
+        }
+    }
+
+    out
+}
+
 /// Dynamic Context Loading (Part 2.5):
 /// Scores Sweat Hub skills/instructions installed in `sweat.yaml` / `~/.sweat/packages/`
 /// against the active prompt keywords so only relevant items are injected (saving tokens).
@@ -535,6 +621,23 @@ mod tests {
         assert!(targets_harness(&[]));
         assert!(targets_harness(&["claude".into(), "harness".into()]));
         assert!(!targets_harness(&["claude".into(), "cursor".into()]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_environment_context_lists_files_and_loads_agents_md() {
+        let root = std::env::temp_dir().join(format!("sweat_env_ctx_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(root.join("AGENTS.md"), "# Project Rules\nAlways run cargo test.\n").unwrap();
+
+        let env_ctx = build_workspace_environment_context(&root);
+        assert!(env_ctx.contains("<environment>"), "{}", env_ctx);
+        assert!(env_ctx.contains("Cargo.toml"), "{}", env_ctx);
+        assert!(env_ctx.contains("src/"), "{}", env_ctx);
+        assert!(env_ctx.contains("<project-instructions file=\"AGENTS.md\">"), "{}", env_ctx);
+        assert!(env_ctx.contains("Always run cargo test."), "{}", env_ctx);
         let _ = fs::remove_dir_all(&root);
     }
 }
