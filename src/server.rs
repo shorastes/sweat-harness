@@ -1101,6 +1101,51 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
                 .await?;
             json!({ "ok": true })
         }
+        ("POST", "/api/hub/toggle-all") => {
+            let kind = opt_text(body, "kind").unwrap_or_else(|| "skill".into());
+            if !matches!(kind.as_str(), "skill" | "instruction" | "mcp" | "all") {
+                return Err(bad("kind deve ser skill, instruction, mcp ou all"));
+            }
+            let enabled = body["enabled"] == true;
+            let mut paths = vec![global_manifest_path()];
+            let cur_path = state.manifest_path.read().await.clone();
+            if cur_path != global_manifest_path() && cur_path.exists() {
+                paths.push(cur_path);
+            }
+            let mut updated = 0usize;
+            for path in paths {
+                state
+                    .edit(&path, |own, _| {
+                        if matches!(kind.as_str(), "skill" | "all") {
+                            for s in &mut own.skills {
+                                if s.enabled != enabled {
+                                    s.enabled = enabled;
+                                    updated += 1;
+                                }
+                            }
+                        }
+                        if matches!(kind.as_str(), "instruction" | "all") {
+                            for i in &mut own.instructions {
+                                if i.enabled != enabled {
+                                    i.enabled = enabled;
+                                    updated += 1;
+                                }
+                            }
+                        }
+                        if matches!(kind.as_str(), "mcp" | "all") {
+                            for m in &mut own.mcp_servers {
+                                if m.enabled != enabled {
+                                    m.enabled = enabled;
+                                    updated += 1;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
+            json!({ "ok": true, "kind": kind, "enabled": enabled, "updated": updated })
+        }
 
         // ---- Images ----
         ("GET", "/api/images") => json!({ "ok": true, "images": store.list_images(200) }),
@@ -2826,6 +2871,37 @@ mod tests {
             assert!(lanes.iter().all(|w| w["title"].as_str().unwrap().contains("Lane ")), "{}", v);
             // Every lane ran on the chosen worker (the same model), not the manifest pool.
             assert!(lanes.iter().all(|w| w["winner_worker"] == "same"), "{}", v);
+            let _ = fs::remove_dir_all(root);
+        });
+    }
+
+    #[test]
+    fn hub_toggle_all_enables_and_disables_all_skills_at_once() {
+        let _home = test_home();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let root = std::env::temp_dir().join(new_id("sweat_hub_bulk"));
+            fs::create_dir_all(&root).unwrap();
+            let global = crate::config::global_manifest_path();
+            fs::create_dir_all(global.parent().unwrap()).unwrap();
+            fs::write(
+                &global,
+                "version: \"0.1\"\nskills:\n  - id: alpha\n    enabled: false\n  - id: beta\n    enabled: false\ninstructions:\n  - id: rules\n    enabled: false\n",
+            )
+            .unwrap();
+            let st = state(&root);
+            let (s1, v1) = call(&st, "POST", "/api/hub/toggle-all", json!({ "kind": "skill", "enabled": true })).await;
+            assert_eq!(s1, 200, "{}", v1);
+            assert_eq!(v1["updated"], 2);
+            let (_, hub) = call(&st, "GET", "/api/hub", json!({})).await;
+            let items = hub["items"].as_array().unwrap();
+            assert!(items.iter().filter(|i| i["kind"] == "skill").all(|i| i["enabled"] == true));
+            assert!(items.iter().filter(|i| i["kind"] == "instruction").all(|i| i["enabled"] == false));
+
+            let (s2, v2) = call(&st, "POST", "/api/hub/toggle-all", json!({ "kind": "all", "enabled": false })).await;
+            assert_eq!(s2, 200, "{}", v2);
+            let (_, hub2) = call(&st, "GET", "/api/hub", json!({})).await;
+            assert!(hub2["items"].as_array().unwrap().iter().all(|i| i["enabled"] == false));
             let _ = fs::remove_dir_all(root);
         });
     }

@@ -22,7 +22,8 @@ const getSlashCommands = () => [
   { name: "/terminal", desc: tr("Open integrated Terminal", "Abrir Terminal integrado") },
   { name: "/models", desc: tr("Manage Workers and models", "Gerenciar Workers e modelos") },
   { name: "/keys", desc: tr("Open the Key Vault", "Abrir o Cofre de Chaves") },
-  { name: "/hub", desc: tr("Active skills, instructions, and MCPs", "Skills, instruções e MCPs ativos") },
+  { name: "/hub", desc: tr("Skills, instructions, and MCPs", "Skills, instruções e MCPs ativos") },
+  { name: "/help", desc: tr("Show keyboard shortcuts & slash commands", "Mostrar atalhos de teclado e comandos /") },
 ];
 
 // ---- DATA ----
@@ -368,6 +369,7 @@ function renderShell() {
     spendEl.title = `${tr("API spend (24h / Total):", "Gasto de API (24h / Total):")} ${formatUsd(spend.today_usd)} / ${formatUsd(spend.total_usd)} — ${tr("click to open Keys", "clique para abrir Chaves")}`;
   }
   $("left-workers-count").textContent = Object.values(workers()).filter((w) => w.enabled !== false).length;
+  if ($("left-hub-count")) $("left-hub-count").textContent = (st.hub && st.hub.skills) || 0;
   $("left-swarm-badge").textContent = m.swarm && m.swarm.isolation === "subdir" ? "DIR" : "WT";
   const chain = (m.routing && m.routing.default_chain) || [];
   const ready = chain.some((id) => workers()[id] && workers()[id].enabled !== false);
@@ -499,6 +501,7 @@ function renderProjects() {
 
 function renderThreads() {
   const isRunning = (s) => !!runOf(s.id);
+  const q = (($("threads-filter") && $("threads-filter").value) || "").trim().toLowerCase();
   const item = (s) => {
     const run = runOf(s.id);
     const waiting = run && run.approvals.size;
@@ -509,6 +512,7 @@ function renderThreads() {
       ${waiting ? `<span class="badge warn">${tr("approve", "aprovar")}</span>` : ""}
       ${costBadge}
       <span class="thread-time mono">${relTime(s.updated_at_ms)}</span>
+      <button class="thread-rename" data-act="rename-thread" data-id="${esc(s.id)}" title="${tr("Rename conversation", "Renomear conversa")}">✎</button>
       <button class="thread-del" data-act="delete-thread" data-id="${esc(s.id)}" data-confirm="${tr("Delete?", "Excluir?")}" title="${tr("Delete conversation", "Excluir conversa")}">✕</button>
     </div>`;
   };
@@ -547,6 +551,9 @@ function renderThreads() {
     });
   }
   for (const s of state.sessions) {
+    if (q && !(s.title || "").toLowerCase().includes(q) && !(s.workdir || "").toLowerCase().includes(q)) {
+      continue;
+    }
     const key = normDir(s.workdir) || "__other__";
     if (!groups.has(key)) {
       const parts = String(s.workdir || "").replace(/\\/g, "/").replace(/\/+$/, "").split("/");
@@ -562,19 +569,21 @@ function renderThreads() {
     groups.get(key).sessions.push(s);
   }
 
-  const ordered = [...groups.values()].sort((a, b) => {
-    if (a.current !== b.current) return a.current ? -1 : 1;
-    const at = a.sessions[0] ? a.sessions[0].updated_at_ms || 0 : 0;
-    const bt = b.sessions[0] ? b.sessions[0].updated_at_ms || 0 : 0;
-    if (at !== bt) return bt - at;
-    return a.name.localeCompare(b.name);
-  });
+  const ordered = [...groups.values()]
+    .filter((g) => !q || g.sessions.length > 0 || g.name.toLowerCase().includes(q))
+    .sort((a, b) => {
+      if (a.current !== b.current) return a.current ? -1 : 1;
+      const at = a.sessions[0] ? a.sessions[0].updated_at_ms || 0 : 0;
+      const bt = b.sessions[0] ? b.sessions[0].updated_at_ms || 0 : 0;
+      if (at !== bt) return bt - at;
+      return a.name.localeCompare(b.name);
+    });
 
   const box = $("projects-list");
   if (box) {
     box.innerHTML = ordered.length
       ? ordered.map((g) => {
-          const isCollapsed = collapsedProjects.has(g.key);
+          const isCollapsed = !q && collapsedProjects.has(g.key);
           const threadsHtml = g.sessions.length
             ? g.sessions.map(item).join("")
             : `<div class="muted-xs proj-empty">${tr("No conversations yet.", "Nenhuma conversa ainda.")}</div>`;
@@ -591,7 +600,7 @@ function renderThreads() {
             <div class="proj-threads">${threadsHtml}</div>
           </div>`;
         }).join("")
-      : `<div class="muted-xs pad"><button type="button" class="link-btn" data-act="open-workdir-modal">${tr("Open a folder", "Abrir uma pasta")}</button></div>`;
+      : `<div class="muted-xs pad">${q ? tr("No matching conversations.", "Nenhuma conversa encontrada.") : `<button type="button" class="link-btn" data-act="open-workdir-modal">${tr("Open a folder", "Abrir uma pasta")}</button>`}</div>`;
   }
 
   const cur = state.sessions.find((s) => s.id === state.activeSessionId);
@@ -687,6 +696,7 @@ function renderTimeline() {
     }
   });
   $("messages-list").innerHTML = html;
+  if ($("btn-export-chat")) $("btn-export-chat").hidden = msgs.length === 0;
   $("turn-dots").innerHTML = Array.from({ length: Math.min(turns, 18) }, (_, k) => {
     const n = turns > 18 ? turns - 17 + k : k + 1;
     return `<div class="turn-dot ${n === turns ? "active" : ""}" data-act="jump-turn" data-turn="turn-${n}" title="${tr(`Jump to message ${n}`, `Ir para a mensagem ${n}`)}"></div>`;
@@ -891,6 +901,23 @@ function renderSwarmPanel() {
     })
     .join("");
   el.innerHTML = html || `<div class="muted-xs">${tr("No Bat Swarm yet. Describe a Swarm in chat (e.g. \"create a swarm with 3 subagents...\") or click New Swarm.", "Nenhum Swarm ainda. Peça no chat (ex.: \"crie um swarm com 3 subagentes...\") ou clique em Novo Swarm.")}</div>`;
+  // Floating live Bat Swarm banner above composer when a Swarm is actively running
+  const banner = $("live-swarm-banner");
+  if (banner) {
+    if (live) {
+      const total = live.lanes.size;
+      const done = [...live.lanes.values()].filter((l) => ["completed", "merged"].includes(l.status)).length;
+      banner.hidden = false;
+      banner.innerHTML = `<div class="live-swarm-banner-inner">
+        ${batAvatarSvg({ coordinator: true, size: 26, animated: true })}
+        <span class="clip"><strong>${tr("Bat Swarm flying", "Colônia Swarm em voo")}</strong> · ${total ? `${done}/${total}` : tr("planning…", "planejando…")} · ${esc((live.prompt || "").slice(0, 60))}</span>
+        <button type="button" class="btn btn-secondary sm" data-act="open-colony" data-id="__live__">${tr("Open Colony", "Abrir Colônia")}</button>
+      </div>`;
+    } else {
+      banner.hidden = true;
+      banner.innerHTML = "";
+    }
+  }
   refreshColonyModal();
 }
 
@@ -1084,6 +1111,7 @@ async function runCommand(cmd, arg) {
     case "/models": return openSettings("workers");
     case "/keys": return openSettings("keys");
     case "/hub": return openSettings("hub");
+    case "/help": return openHelpModal();
     case "/diff": return selectPanel("review");
     case "/files": return selectPanel("files");
     case "/terminal": return selectPanel("terminal");
@@ -1135,9 +1163,61 @@ async function stopRun() {
   await api("/api/run/cancel", { raw: true, body: { run_id: run.run_id } });
 }
 
+function openHelpModal() {
+  const shortcuts = [
+    ["Ctrl + K", tr("Slash commands & quick actions", "Comandos / e ações rápidas")],
+    ["Ctrl + N", tr("New conversation", "Nova conversa")],
+    ["Ctrl + ,", tr("Open Settings", "Abrir Configurações")],
+    ["Ctrl + Shift + S", tr("Open Bat Swarm Colony", "Abrir Colônia Swarm")],
+    ["Ctrl + B", tr("Toggle left sidebar", "Alternar barra lateral esquerda")],
+    ["Ctrl + I", tr("Toggle right inspector", "Alternar inspetor direito")],
+    ["↑ (empty input)", tr("Recall previous prompt", "Recuperar último prompt")],
+    ["Esc", tr("Close modal or stop active run", "Fechar modal ou parar execução")],
+  ];
+  openModal(
+    tr("Shortcuts & Commands", "Atalhos e Comandos"),
+    `<div class="modal-card">
+      <div class="group-label">${tr("Keyboard shortcuts", "Atalhos de teclado")}</div>
+      ${shortcuts.map(([k, d]) => `<div class="kv"><span class="mono strong">${esc(k)}</span><span class="muted-xs">${esc(d)}</span></div>`).join("")}
+    </div>
+    <div class="modal-card">
+      <div class="group-label">${tr("Slash commands", "Comandos /")}</div>
+      ${getSlashCommands().map((c) => `<div class="kv"><span class="mono strong">${esc(c.name)}</span><span class="muted-xs">${esc(c.desc)}</span></div>`).join("")}
+    </div>`
+  );
+}
+
+function exportConversationMarkdown() {
+  const sess = state.session;
+  if (!sess || !sess.messages || !sess.messages.length) return;
+  const lines = [`# ${sess.title || "Conversation"}`, ""];
+  for (const m of sess.messages) {
+    if (m.role === "user") lines.push(`## User\n\n${m.content}\n`);
+    else if (m.role === "assistant" && m.content.trim()) {
+      const tag = m.worker ? ` (${m.worker}${m.cost_usd > 0 ? ` · ${formatUsd(m.cost_usd)}` : ""})` : "";
+      lines.push(`## Assistant${tag}\n\n${m.content}\n`);
+    }
+  }
+  return copyText(lines.join("\n"), tr("Conversation copied as Markdown", "Conversa copiada em Markdown"));
+}
+
 Object.assign(actions, {
   "open-settings": (el) => openSettings(el.dataset.tab),
   "open-thread": (el) => openThread(el.dataset.id),
+  "rename-thread": async (el, ev) => {
+    if (ev) ev.stopPropagation();
+    const id = el.dataset.id;
+    const cur = state.sessions.find((s) => s.id === id);
+    const next = window.prompt(tr("Rename conversation:", "Renomear conversa:"), (cur && cur.title) || "");
+    if (!next || !next.trim()) return;
+    await api("/api/sessions/rename", { body: { session_id: id, title: next.trim() } });
+    await loadSessions();
+    if (state.session && state.session.id === id) {
+      state.session.title = next.trim();
+      $("crumb-thread-title").textContent = next.trim();
+    }
+    toast(tr("Conversation renamed", "Conversa renomeada"));
+  },
   "delete-thread": async (el) => {
     await api("/api/sessions/delete", { body: { session_id: el.dataset.id } });
     if (state.activeSessionId === el.dataset.id) newThread();
@@ -1469,6 +1549,20 @@ if ($("btn-api-spend")) click("btn-api-spend", () => openSettings("keys"));
 click("btn-launch-swarm-inline", openSwarm);
 click("btn-open-forge-modal", openForge);
 click("btn-open-workers-modal", () => openSettings("workers"));
+if ($("btn-open-hub-modal")) click("btn-open-hub-modal", () => openSettings("hub"));
+if ($("btn-export-chat")) click("btn-export-chat", exportConversationMarkdown);
+if ($("btn-scroll-bottom")) {
+  click("btn-scroll-bottom", () => {
+    const box = $("timeline-scroll");
+    box.scrollTo({ top: box.scrollHeight, behavior: "smooth" });
+  });
+}
+if ($("threads-filter")) $("threads-filter").addEventListener("input", renderThreads);
+$("timeline-scroll").addEventListener("scroll", () => {
+  const box = $("timeline-scroll");
+  const far = box.scrollHeight - box.scrollTop - box.clientHeight > 180;
+  if ($("btn-scroll-bottom")) $("btn-scroll-bottom").hidden = !far;
+});
 click("btn-open-images-modal", openImages);
 click("btn-open-settings", () => openSettings());
 click("btn-close-modal", closeModal);
@@ -1528,6 +1622,16 @@ $("composer-input").addEventListener("keydown", (e) => {
       return applySlash(state.slashIndex);
     }
   }
+  if (e.key === "ArrowUp" && !$("composer-input").value.trim()) {
+    const msgs = (state.session && state.session.messages) || [];
+    const lastUser = msgs.findLast((m) => m.role === "user" && m.content);
+    if (lastUser) {
+      e.preventDefault();
+      $("composer-input").value = lastUser.content;
+      autoResize();
+      return;
+    }
+  }
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     sendComposer();
@@ -1568,9 +1672,14 @@ $("terminal-cmd").addEventListener("keydown", (e) => {
 window.addEventListener("keydown", (e) => {
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
-  if (mod && ["k", "b", "i"].includes(key)) {
+  if (mod && e.shiftKey && key === "s") {
+    e.preventDefault();
+    openColonyModal();
+  } else if (mod && ["k", "b", "i", "n", ","].includes(key)) {
     e.preventDefault();
     if (key === "k") palette();
+    else if (key === "n") newThread();
+    else if (key === ",") openSettings();
     else toggle(key === "b" ? "left-rail" : "right-rail");
   } else if (e.key === "Escape") {
     if (modalOpen()) closeModal();

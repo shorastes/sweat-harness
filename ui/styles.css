@@ -1576,3 +1576,96 @@ button.gallery-card { cursor: zoom-in; text-align: left; }
   flex: 1;
   min-width: 0;
 }
+
+/* ---- Hub Bulk Controls & UX Polish ---- */
+.hub-bulk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.hub-bulk-left,
+.hub-status-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.hub-status-filter .btn.is-active {
+  background: rgba(225, 29, 72, 0.18);
+  border-color: rgba(225, 29, 72, 0.45);
+  color: #fff;
+}
+.hub-group-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.hub-group-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+}
+.sidebar-search {
+  width: 100%;
+  margin: 2px 0 6px;
+  font-size: 12px;
+  padding: 5px 8px;
+}
+.thread-rename {
+  display: none;
+  background: transparent;
+  border: 0;
+  color: var(--muted, #a1a1aa);
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 11.5px;
+  line-height: 1;
+}
+.thread-item:hover .thread-rename {
+  display: inline-flex;
+}
+.thread-rename:hover {
+  color: var(--text, #f4f4f5);
+}
+.scroll-bottom-btn {
+  position: absolute;
+  right: 22px;
+  top: -42px;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid var(--border, #27272a);
+  background: var(--surface-2, #18181b);
+  color: var(--text, #f4f4f5);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+  z-index: 4;
+}
+.scroll-bottom-btn:hover {
+  border-color: var(--accent, #e11d48);
+}
+.live-swarm-banner {
+  margin-bottom: 8px;
+}
+.live-swarm-banner-inner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(225, 29, 72, 0.4);
+  background: linear-gradient(90deg, rgba(225, 29, 72, 0.12), rgba(24, 24, 27, 0.9));
+  font-size: 12.5px;
+}
+.live-swarm-banner-inner > span {
+  flex: 1;
+  min-width: 0;
+}

@@ -53,6 +53,7 @@ const getImageProviders = () => ({
 const DRAWING_CLIS = ["agy", "codex", "hermes"];
 
 let tab = "keys";
+let hubStatusFilter = "all";
 let presets = [];
 // Survive re-renders of their tab until the user leaves it.
 let clis = null;
@@ -359,6 +360,9 @@ const PANES = {
   async hub() {
     const { items } = await api("/api/hub");
     const kinds = [["skill", "Skills"], ["instruction", tr("Instructions", "Instruções")], ["mcp", "MCPs"]];
+    const skills = items.filter((i) => i.kind === "skill");
+    const skillsEnabled = skills.filter((i) => i.enabled).length;
+    const allEnabled = items.filter((i) => i.enabled).length;
     const targetBadge = (i) => {
       const t = Array.isArray(i.targets) ? i.targets : [];
       if (!t.length) return `<span class="badge">${tr("all agents", "todos os agentes")}</span>`;
@@ -366,14 +370,41 @@ const PANES = {
       return `<span class="badge ok">${esc(t.join(" · "))}</span>`;
     };
     return `${section("Sweat Hub", tr("Skills, instructions, and MCPs synced from Sweat Hub (~/.sweat/global.yaml and sweat.yaml). Relevant items are injected into context automatically.", "Skills, instruções e MCPs sincronizados do Sweat Hub (~/.sweat/global.yaml e sweat.yaml). Itens relevantes são injetados automaticamente no contexto."), btn("reload-config", tr("Reload from Hub", "Recarregar do Hub")))}
+      <div class="hub-bulk-bar">
+        <div class="hub-bulk-left">
+          ${skills.length ? `
+            <button type="button" class="btn btn-primary sm" data-act="hub-toggle-all" data-kind="skill" data-enabled="1" ${skillsEnabled === skills.length ? "disabled" : ""}>${tr("Enable all skills", "Ativar todas as skills")} (${skills.length})</button>
+            <button type="button" class="btn btn-ghost sm" data-act="hub-toggle-all" data-kind="skill" data-enabled="0" data-confirm="${tr("Disable all skills?", "Desativar todas?")}" ${skillsEnabled === 0 ? "disabled" : ""}>${tr("Disable all skills", "Desativar skills")}</button>
+          ` : ""}
+          ${items.length > skills.length ? `
+            <button type="button" class="btn btn-secondary sm" data-act="hub-toggle-all" data-kind="all" data-enabled="1" ${allEnabled === items.length ? "disabled" : ""}>${tr("Enable everything", "Ativar tudo")}</button>
+            <button type="button" class="btn btn-ghost sm" data-act="hub-toggle-all" data-kind="all" data-enabled="0" data-confirm="${tr("Disable everything?", "Desativar tudo?")}" ${allEnabled === 0 ? "disabled" : ""}>${tr("Disable everything", "Desativar tudo")}</button>
+          ` : ""}
+        </div>
+        <div class="hub-status-filter" role="group" aria-label="${tr("Filter by status", "Filtrar por status")}">
+          <button type="button" class="btn btn-ghost sm ${hubStatusFilter === "all" ? "is-active" : ""}" data-act="hub-status-filter" data-status="all">${tr("All", "Todos")}</button>
+          <button type="button" class="btn btn-ghost sm ${hubStatusFilter === "active" ? "is-active" : ""}" data-act="hub-status-filter" data-status="active">${tr("Active", "Ativos")}</button>
+          <button type="button" class="btn btn-ghost sm ${hubStatusFilter === "inactive" ? "is-active" : ""}" data-act="hub-status-filter" data-status="inactive">${tr("Inactive", "Inativos")}</button>
+        </div>
+      </div>
       <input class="mini-input" data-filter="hub-list" placeholder="${tr("Search by name, tag, or description…", "Buscar por nome, tag ou descrição…")}" aria-label="${tr("Search Hub", "Buscar no Hub")}" />
       <div id="hub-list">${kinds.map(([k, label]) => {
-        const list = items.filter((i) => i.kind === k);
-        const activeCount = list.filter((i) => i.enabled && i.applies_to_harness !== false).length;
-        return `<details class="hub-group" ${list.length && list.length < 60 ? "open" : ""}><summary><strong>${label}</strong> <span class="badge">${tr(`${activeCount} of ${list.length} active in Harness`, `${activeCount} de ${list.length} ativos no Harness`)}</span></summary>
+        const rawList = items.filter((i) => i.kind === k);
+        const list = rawList.filter((i) =>
+          hubStatusFilter === "active" ? i.enabled : hubStatusFilter === "inactive" ? !i.enabled : true
+        );
+        const activeCount = rawList.filter((i) => i.enabled && i.applies_to_harness !== false).length;
+        const enabledRaw = rawList.filter((i) => i.enabled).length;
+        return `<details class="hub-group" ${list.length && list.length < 60 ? "open" : ""}><summary class="hub-group-summary">
+          <span><strong>${label}</strong> <span class="badge">${tr(`${activeCount} of ${rawList.length} active in Harness`, `${activeCount} de ${rawList.length} ativos no Harness`)}</span></span>
+          ${rawList.length ? `<span class="hub-group-actions">
+            <button type="button" class="link-btn" data-act="hub-toggle-all" data-kind="${k}" data-enabled="1" ${enabledRaw === rawList.length ? "disabled" : ""}>${tr("Enable all", "Ativar todos")}</button>
+            <button type="button" class="link-btn" data-act="hub-toggle-all" data-kind="${k}" data-enabled="0" ${enabledRaw === 0 ? "disabled" : ""}>${tr("Disable all", "Desativar todos")}</button>
+          </span>` : ""}
+        </summary>
           ${list.map((i) => `<div class="item-row ${i.enabled && i.applies_to_harness !== false ? "" : "off"}" data-filterable><label class="switch"><input type="checkbox" data-change="hub-toggle" data-kind="${k}" data-id="${esc(i.id)}" ${i.enabled ? "checked" : ""} aria-label="${tr("Enable", "Ativar")} ${esc(i.id)}" /><i></i></label>
             <div class="item-main"><div><span class="mono strong">${esc(i.id)}</span> ${targetBadge(i)}${k !== "mcp" && i.has_content === false ? `<span class="badge warn">${tr("no local file", "sem arquivo local")}</span>` : ""}</div><div class="muted-xs clip" title="${esc(i.description || "")}">${esc(i.description || i.command || i.url || i.source || "")}</div></div>
-            <div class="item-actions">${btn("hub-preview", tr("View", "Ver"), { kind: k, id: i.id })}</div></div>`).join("") || empty(tr("No items yet. Install from Sweat Hub.", "Nenhum item. Instale pelo Sweat Hub."))}</details>`;
+            <div class="item-actions">${btn("hub-preview", tr("View", "Ver"), { kind: k, id: i.id })}</div></div>`).join("") || empty(rawList.length ? tr("No items match this status filter.", "Nenhum item neste filtro de status.") : tr("No items yet. Install from Sweat Hub.", "Nenhum item. Instale pelo Sweat Hub."))}</details>`;
       }).join("")}</div>`;
   },
 
@@ -780,10 +811,31 @@ Object.assign(actions, {
   "hub-toggle": async (el) => {
     try {
       await api("/api/hub/toggle", { body: { kind: el.dataset.kind, id: el.dataset.id, enabled: el.checked } });
+      await loadStatus();
     } catch (err) {
       el.checked = !el.checked;
       throw err;
     }
+  },
+  "hub-toggle-all": async (el, ev) => {
+    if (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
+    const kind = el.dataset.kind || "skill";
+    const enabled = el.dataset.enabled === "1";
+    const res = await api("/api/hub/toggle-all", { body: { kind, enabled } });
+    await loadStatus();
+    await refreshSettings();
+    const label = kind === "skill" ? tr("skills", "skills") : kind === "instruction" ? tr("instructions", "instruções") : kind === "mcp" ? "MCPs" : tr("items", "itens");
+    toast(
+      enabled ? tr(`Enabled all ${label}`, `Todas as ${label} ativadas`) : tr(`Disabled all ${label}`, `Todas as ${label} desativadas`),
+      tr(`${res.updated || 0} updated`, `${res.updated || 0} atualizado(s)`)
+    );
+  },
+  "hub-status-filter": (el) => {
+    hubStatusFilter = el.dataset.status || "all";
+    return render();
   },
   "hub-preview": async (el) => {
     const { kind, id } = el.dataset;

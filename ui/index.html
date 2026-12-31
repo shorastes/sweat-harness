@@ -40,6 +40,9 @@
           <span class="status-dot" id="sse-dot"></span>
           <span id="proxy-short">Proxy /v1</span>
         </button>
+        <button class="title-pill" id="btn-export-chat" data-i18n-title="title.export_chat" title="Copy conversation as Markdown" hidden>
+          <span data-i18n="nav.export_md">Export .md</span>
+        </button>
         <button class="title-pill" id="btn-open-folder-modal" data-i18n-title="title.open_folder" title="Open another project">
           <span data-i18n="nav.open_folder">Open Folder</span>
         </button>
@@ -75,6 +78,11 @@
               <span data-i18n="nav.agents_apis">Agents &amp; APIs</span>
               <span class="rail-meta mono" id="left-workers-count">0</span>
             </button>
+            <button class="rail-link" id="btn-open-hub-modal">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+              <span data-i18n="nav.hub_skills">Hub Skills</span>
+              <span class="rail-meta mono" id="left-hub-count">0</span>
+            </button>
             <button class="rail-link" id="btn-open-images-modal">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
               <span data-i18n="nav.images">Images</span>
@@ -97,6 +105,7 @@
                 <button type="button" class="group-add" id="btn-add-project" data-i18n-title="title.add_project" title="Open another folder as project">+</button>
               </span>
             </div>
+            <input type="search" id="threads-filter" class="mini-input sidebar-search" data-i18n-placeholder="nav.filter_chats" placeholder="Filter conversations…" autocomplete="off" />
             <div class="project-tree" id="projects-list"></div>
           </div>
           <div id="threads-idle" hidden></div>
@@ -145,6 +154,8 @@
 
         <!-- FLOATING COMPOSER (Codex / Antigravity / OpenCode Desktop style) -->
         <div class="composer-dock">
+          <button type="button" class="scroll-bottom-btn" id="btn-scroll-bottom" data-i18n-title="title.scroll_bottom" title="Jump to latest message" hidden>↓</button>
+          <div class="live-swarm-banner" id="live-swarm-banner" hidden></div>
           <!-- Slash / Mention Popover -->
           <div class="slash-popover" id="slash-popover" hidden></div>
 
