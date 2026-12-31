@@ -202,6 +202,12 @@ pub struct SwarmConfig {
     /// Have `routing.reviewer_worker` check every lane diff before it can be merged.
     #[serde(default = "default_true")]
     pub review_diffs: bool,
+    /// Optional shell command run inside each lane before `git merge` touches `main` (e.g. `cargo test --quiet`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_gate_command: Option<String>,
+    /// Starting base port assigned to Swarm worktree lanes (`PORT` / `SWEAT_LANE_PORT = base + 1 + idx`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_base_port: Option<u16>,
     /// Keys written by other Sweat tools; kept verbatim when the file is saved.
     #[serde(flatten)]
     pub extra: Extra,
@@ -223,6 +229,8 @@ impl Default for SwarmConfig {
             workers: Vec::new(),
             max_parallel: default_max_parallel(),
             review_diffs: true,
+            merge_gate_command: None,
+            lane_base_port: None,
             extra: Extra::new(),
         }
     }
@@ -314,6 +322,9 @@ impl Default for FailoverConfig {
 pub struct PermissionConfig {
     #[serde(default = "default_perm_effect")]
     pub default: String,
+    /// "off" | "workspace" | "strict" — OS-level shell sandboxing (bwrap on Linux, Seatbelt on macOS, workspace-guard on Windows).
+    #[serde(default = "default_sandbox_mode")]
+    pub sandbox_mode: String,
     #[serde(default)]
     pub rules: Vec<PermissionRuleConfig>,
 }
@@ -322,10 +333,15 @@ fn default_perm_effect() -> String {
     "ask".to_string()
 }
 
+fn default_sandbox_mode() -> String {
+    "off".to_string()
+}
+
 impl Default for PermissionConfig {
     fn default() -> Self {
         Self {
             default: default_perm_effect(),
+            sandbox_mode: default_sandbox_mode(),
             rules: Vec::new(),
         }
     }
@@ -834,6 +850,7 @@ fn default_permissions() -> PermissionConfig {
     };
     PermissionConfig {
         default: "ask".into(),
+        sandbox_mode: "off".into(),
         rules: vec![
             rule("read", "*", "allow"),
             rule("glob", "*", "allow"),

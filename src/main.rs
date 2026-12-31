@@ -1,3 +1,4 @@
+mod acp;
 mod cli_bridge;
 mod cli_detect;
 mod config;
@@ -13,6 +14,7 @@ mod proc;
 mod providers;
 mod proxy;
 mod run_ctx;
+mod sandbox;
 mod secrets;
 mod server;
 mod session;
@@ -506,6 +508,15 @@ async fn main() -> ExitCode {
                         _ => 1,
                     })
                 }
+                Err(e) => {
+                    emit_err(flags.json_out, &e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "acp" => {
+            match acp::run_acp_stdio(store, manifest, flags.workdir.clone(), flags.yes).await {
+                Ok(()) => ExitCode::from(0),
                 Err(e) => {
                     emit_err(flags.json_out, &e);
                     ExitCode::from(1)

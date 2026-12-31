@@ -41,7 +41,7 @@ use crate::store::{
     new_id, now_epoch_ms, HarnessEvent, HarnessStore, InboxDelivery, SessionMessage, SessionRecord,
     TelemetryEntry,
 };
-use crate::swarm::{discard_swarm, list_runs, merge_swarm, run_universal_swarm, save_run, SwarmSubtask};
+use crate::swarm::{discard_swarm, list_runs, merge_swarm_with_gate, run_universal_swarm, save_run, SwarmSubtask};
 use crate::tools::shell::run_shell_command;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -756,6 +756,14 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
             let files = string_list(&body["files"]);
             git_commit_changes(&workdir, &message, &files).map_err(bad)?
         }
+        ("GET", "/api/sandbox/status") => {
+            let caps = crate::sandbox::detect_sandbox_capabilities();
+            json!({
+                "ok": true,
+                "mode": manifest.permissions.sandbox_mode,
+                "capabilities": caps
+            })
+        }
         ("GET", "/api/mcp/tools") => {
             let srv = q("server");
             let query = q("q");
@@ -1105,8 +1113,13 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
             let run = tokio::task::spawn_blocking({
                 let merge = req.path.ends_with("merge");
                 let only = body.get("task_id").and_then(Value::as_str).map(str::to_string);
+                let gate = manifest.swarm.merge_gate_command.clone();
                 move || {
-                    if merge { merge_swarm(&mut run, only.as_deref()) } else { discard_swarm(&mut run) }
+                    if merge {
+                        merge_swarm_with_gate(&mut run, only.as_deref(), gate.as_deref())
+                    } else {
+                        discard_swarm(&mut run)
+                    }
                     run
                 }
             })
@@ -2185,6 +2198,12 @@ async fn config_api(state: &ServerState, req: &Request, body: &Value) -> Result<
                     if let Some(b) = body["review_diffs"].as_bool() {
                         s.review_diffs = b;
                     }
+                    if let Some(v) = body.get("merge_gate_command") {
+                        s.merge_gate_command = v.as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+                    }
+                    if let Some(v) = body.get("lane_base_port") {
+                        s.lane_base_port = v.as_u64().filter(|&p| (1024..=60000).contains(&p)).map(|p| p as u16);
+                    }
                     Ok(())
                 })
                 .await?;
@@ -2361,6 +2380,9 @@ async fn config_api(state: &ServerState, req: &Request, body: &Value) -> Result<
         // ---- Permissions & files ----
         ("POST", "/api/config/permissions") => {
             let perms: PermissionConfig = overlay(&manifest.permissions, body, &[])?;
+            if !matches!(perms.sandbox_mode.as_str(), "off" | "workspace" | "strict") {
+                return Err(bad("sandbox_mode deve ser off, workspace ou strict"));
+            }
             let effects = perms.rules.iter().map(|r| r.effect.as_str()).chain([perms.default.as_str()]);
             if effects.into_iter().any(|e| !matches!(e, "allow" | "ask" | "deny")) {
                 return Err(bad("efeito deve ser allow, ask ou deny"));

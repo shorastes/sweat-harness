@@ -83,6 +83,12 @@ pub struct SwarmWorkerOutcome {
     pub isolation_mode: String,
     pub workdir: String,
     pub branch: Option<String>,
+    #[serde(default)]
+    pub lane_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_gate_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_gate_output: Option<String>,
     pub status: String, // "completed" | "rate_limited" | "failed" | "cancelled"
     pub failover_timeline: String,
     pub output: String,
@@ -612,13 +618,15 @@ async fn run_lane(
             return res;
         }
     };
+    let lane_port = manifest.swarm.lane_base_port.unwrap_or(3100).saturating_add((index as u16) + 1);
     res.isolation_mode = lane.mode.into();
     res.workdir = lane.dir.to_string_lossy().into();
     res.branch = lane.branch.clone();
+    res.lane_port = lane_port;
     ctx.emit(
         "swarm.worker.started",
         json!({ "swarm_id": swarm_id, "task_id": task.id, "title": task.title, "worker": task.worker,
-                "isolation": lane.mode, "workdir": res.workdir }),
+                "isolation": lane.mode, "workdir": res.workdir, "lane_port": lane_port }),
     );
     ctx.emit(
         "swarm.board",
@@ -655,19 +663,29 @@ async fn run_lane(
         format!("\n<peer-lanes>\n{}\n</peer-lanes>", peer_lines.join("\n"))
     };
     let prompt = format!(
-        "<swarm-context>\nSwarm ID: {}\nOverall Goal: {}\nYour Lane: {} — {}\nAssigned Worker: {}\nOwned Files: {}\nShared Colony Board (read-only/append): {}{}\nRules:\n- Work strictly inside your current isolated directory ({}).\n- Do NOT edit files owned by sibling lanes.\n- You may include `<swarm-note>short decision or status update</swarm-note>` in your final response to publish a clear note to the Colony Board.\n</swarm-context>\n\n{}",
+        "<swarm-context>\nSwarm ID: {}\nOverall Goal: {}\nYour Lane: {} — {}\nAssigned Worker: {}\nAssigned Isolated Port: {} (env PORT={} / SWEAT_LANE_PORT={})\nOwned Files: {}\nShared Colony Board (read-only/append): {}{}\nRules:\n- Work strictly inside your current isolated directory ({}).\n- If you start a dev server or local test server, bind to port {} so sibling lanes never collide.\n- Do NOT edit files owned by sibling lanes.\n- You may include `<swarm-note>short decision or status update</swarm-note>` in your final response to publish a clear note to the Colony Board.\n</swarm-context>\n\n{}",
         swarm_id,
         goal,
         task.id,
         task.title,
         task.worker,
+        lane_port,
+        lane_port,
+        lane_port,
         if task.files.is_empty() { "(not restricted)".into() } else { task.files.join(", ") },
         board_path.display(),
         peers_block,
         lane.mode,
+        lane_port,
         task.prompt
     );
-    let outcome = agent_loop(&ctx, &manifest, &lane.dir, &prompt).await;
+    let lane_env = vec![
+        ("SWEAT_LANE_PORT".to_string(), lane_port.to_string()),
+        ("PORT".to_string(), lane_port.to_string()),
+        ("SWEAT_SWARM_ID".to_string(), swarm_id.clone()),
+        ("SWEAT_LANE_ID".to_string(), task.id.clone()),
+    ];
+    let outcome = agent_loop_with_env(&ctx, &manifest, &lane.dir, &prompt, &lane_env).await;
 
     res.status = if outcome.succeeded {
         "completed"
@@ -722,6 +740,16 @@ pub async fn agent_loop(
     dir: &Path,
     prompt: &str,
 ) -> FailoverChainOutcome {
+    agent_loop_with_env(ctx, manifest, dir, prompt, &[]).await
+}
+
+pub async fn agent_loop_with_env(
+    ctx: &RunCtx,
+    manifest: &HarnessManifest,
+    dir: &Path,
+    prompt: &str,
+    extra_env: &[(String, String)],
+) -> FailoverChainOutcome {
     let base_sys = resolve_profile_prompt("default-coder");
     let env_ctx = crate::context::build_workspace_environment_context(dir);
     let system = format!("{}\n\n{}", base_sys, env_ctx);
@@ -770,7 +798,7 @@ pub async fn agent_loop(
         let mut sig_parts = Vec::with_capacity(out.tool_calls.len());
         for tc in &out.tool_calls {
             sig_parts.push(format!("{}:{}", tc.name, tc.arguments));
-            let tr = dispatch_tool(ctx, manifest, dir, &tc.id, &tc.name, &tc.arguments, &[]).await;
+            let tr = dispatch_tool(ctx, manifest, dir, &tc.id, &tc.name, &tc.arguments, extra_env).await;
             messages.push(json!({ "role": "tool", "tool_call_id": tc.id, "content": tr.output }));
         }
         let sig = sig_parts.join("|");
@@ -1217,7 +1245,68 @@ pub fn list_runs(store_root: &Path, limit: usize) -> Vec<SwarmRunResult> {
 ///
 /// `only` merges a single lane even when the reviewer rejected it: the person has the last word.
 pub fn merge_swarm(run: &mut SwarmRunResult, only: Option<&str>) {
+    merge_swarm_with_gate(run, only, None);
+}
+
+fn is_generated_lockfile(path: &str) -> bool {
+    let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+    matches!(
+        name,
+        "Cargo.lock"
+            | "package-lock.json"
+            | "yarn.lock"
+            | "pnpm-lock.yaml"
+            | "bun.lock"
+            | "bun.lockb"
+            | "poetry.lock"
+            | "uv.lock"
+            | "Gemfile.lock"
+    )
+}
+
+fn run_merge_gate(lane: &Path, gate_cmd: &str) -> Result<String, String> {
+    let mut cmd = if cfg!(windows) {
+        let mut c = std_command("powershell");
+        let script = format!(
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; {}\nif ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}",
+            gate_cmd
+        );
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        c
+    } else {
+        let mut c = std_command("sh");
+        c.args(["-lc", gate_cmd]);
+        c
+    };
+    let out = cmd
+        .current_dir(lane)
+        .output()
+        .map_err(|e| format!("merge gate spawn error: {}", e))?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .chars()
+    .take(1_500)
+    .collect::<String>();
+    if out.status.success() {
+        Ok(combined)
+    } else {
+        Err(if combined.is_empty() {
+            format!("merge gate exited with {:?}", out.status.code())
+        } else {
+            combined
+        })
+    }
+}
+
+/// Merges completed lanes after running an optional fail-closed Merge Gate command inside each lane
+/// and auto-handling trivial generated lockfile conflicts (`Cargo.lock`, `package-lock.json`, etc.).
+pub fn merge_swarm_with_gate(run: &mut SwarmRunResult, only: Option<&str>, gate_cmd: Option<&str>) {
     let root = PathBuf::from(&run.root);
+    let gate = gate_cmd.map(str::trim).filter(|s| !s.is_empty());
     let mut merged = Vec::new();
     let mut notes = Vec::new();
     for w in &mut run.workers {
@@ -1233,13 +1322,30 @@ pub fn merge_swarm(run: &mut SwarmRunResult, only: Option<&str>) {
             continue;
         }
         let lane = PathBuf::from(&w.workdir);
+        if let Some(cmd_str) = gate {
+            match run_merge_gate(&lane, cmd_str) {
+                Ok(out) => {
+                    w.merge_gate_passed = Some(true);
+                    w.merge_gate_output = Some(out);
+                }
+                Err(err) => {
+                    w.merge_gate_passed = Some(false);
+                    w.merge_gate_output = Some(err.clone());
+                    notes.push(format!("{}: Merge Gate falhou ({})", w.task_id, err.lines().next().unwrap_or("")));
+                    continue;
+                }
+            }
+        }
         let result = match &w.branch {
             Some(branch) => merge_branch(&root, &lane, branch, w),
             None => merge_copy(&root, &lane, &w.baseline),
         };
         match result {
-            Ok(()) => {
+            Ok(note) => {
                 merged.push(w.task_id.clone());
+                if let Some(extra) = note {
+                    notes.push(format!("{}: {}", w.task_id, extra));
+                }
                 remove_lane(&root, w);
                 w.status = "merged".into();
             }
@@ -1251,11 +1357,11 @@ pub fn merge_swarm(run: &mut SwarmRunResult, only: Option<&str>) {
         "{} lane(s) mesclada(s){}{}",
         merged.len(),
         if merged.is_empty() { String::new() } else { format!(": {}", merged.join(", ")) },
-        if notes.is_empty() { String::new() } else { format!(". Pendentes: {}", notes.join("; ")) }
+        if notes.is_empty() { String::new() } else { format!(". Notas: {}", notes.join("; ")) }
     );
 }
 
-fn merge_branch(root: &Path, lane: &Path, branch: &str, w: &SwarmWorkerOutcome) -> Result<(), String> {
+fn merge_branch(root: &Path, lane: &Path, branch: &str, w: &SwarmWorkerOutcome) -> Result<Option<String>, String> {
     git(lane, &["add", "-A"])?;
     if !git(lane, &["status", "--porcelain"])?.trim().is_empty() {
         let msg = format!("swarm({}): {}", w.task_id, w.title);
@@ -1265,13 +1371,47 @@ fn merge_branch(root: &Path, lane: &Path, branch: &str, w: &SwarmWorkerOutcome) 
             git(lane, &[&identity[..], &["commit", "-q", "-m", &msg]].concat())
         })?;
     }
-    git(root, &["merge", "--no-ff", "--no-edit", branch]).map(|_| ()).map_err(|e| {
-        let _ = git(root, &["merge", "--abort"]);
-        format!("conflito, branch {} preservada ({})", branch, e.lines().next().unwrap_or(""))
-    })
+    match git(root, &["merge", "--no-ff", "--no-edit", branch]) {
+        Ok(_) => Ok(None),
+        Err(e) => {
+            // Check whether every conflicted file is a generated lockfile; if so, keep main's copy
+            // and finish the merge cleanly instead of blocking the entire lane.
+            let conflicted: Vec<String> = git(root, &["diff", "--name-only", "--diff-filter=U"])
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !conflicted.is_empty() && conflicted.iter().all(|f| is_generated_lockfile(f)) {
+                let mut ok = true;
+                for lf in &conflicted {
+                    if git(root, &["checkout", "--ours", "--", lf]).is_err()
+                        || git(root, &["add", "--", lf]).is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let identity = ["-c", "user.name=Sweat Swarm", "-c", "user.email=swarm@localhost"];
+                    let committed = git(root, &["commit", "--no-edit"]).or_else(|_| {
+                        git(root, &[&identity[..], &["commit", "--no-edit"]].concat())
+                    });
+                    if committed.is_ok() {
+                        return Ok(Some(format!(
+                            "lockfile(s) mantidos de main ({}); rode o gerenciador de pacotes para regenerar",
+                            conflicted.join(", ")
+                        )));
+                    }
+                }
+            }
+            let _ = git(root, &["merge", "--abort"]);
+            Err(format!("conflito, branch {} preservada ({})", branch, e.lines().next().unwrap_or("")))
+        }
+    }
 }
 
-fn merge_copy(root: &Path, lane: &Path, baseline: &BTreeMap<String, String>) -> Result<(), String> {
+fn merge_copy(root: &Path, lane: &Path, baseline: &BTreeMap<String, String>) -> Result<Option<String>, String> {
     let changes = copy_changes(lane, baseline);
     let conflicts: Vec<&String> = changes
         .iter()
@@ -1286,7 +1426,7 @@ fn merge_copy(root: &Path, lane: &Path, baseline: &BTreeMap<String, String>) -> 
             Err(_) => fs::remove_file(root.join(rel)).map_err(|e| format!("{}: {}", rel, e))?,
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn remove_lane(root: &Path, w: &SwarmWorkerOutcome) {
@@ -1518,5 +1658,28 @@ mod tests {
         );
         assert_eq!(notes, vec!["Added /api/search returning JSON array".to_string()]);
         assert!(cleaned.contains("Implemented endpoint.") && cleaned.contains("All tests pass."));
+    }
+
+    #[test]
+    fn merge_gate_blocks_failing_lane_and_allows_passing_lane() {
+        let root = setup(true);
+        let mut run = run_with(&root, true, &[("a.txt", "changed-by-lane\n")]);
+        let fail_cmd = if cfg!(windows) { "Write-Error 'tests failed'; exit 1" } else { "echo tests failed >&2; exit 1" };
+        merge_swarm_with_gate(&mut run, None, Some(fail_cmd));
+        assert!(!run.merged);
+        assert_eq!(run.workers[0].status, "completed");
+        assert_eq!(run.workers[0].merge_gate_passed, Some(false));
+        assert!(run.merge_summary.contains("Merge Gate"));
+
+        let pass_cmd = if cfg!(windows) { "Write-Output 'ok'; exit 0" } else { "echo ok; exit 0" };
+        merge_swarm_with_gate(&mut run, None, Some(pass_cmd));
+        assert!(run.merged);
+        assert_eq!(run.workers[0].status, "merged");
+        assert_eq!(run.workers[0].merge_gate_passed, Some(true));
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap().trim(), "changed-by-lane");
+        assert!(is_generated_lockfile("Cargo.lock"));
+        assert!(is_generated_lockfile("web/package-lock.json"));
+        assert!(!is_generated_lockfile("src/main.rs"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

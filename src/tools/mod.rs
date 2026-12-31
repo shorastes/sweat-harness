@@ -683,9 +683,17 @@ pub async fn dispatch_tool(
         "shell" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
             let timeout = args.get("timeout_ms").and_then(|v| v.as_u64());
-            shell::run_shell_command(store, cmd, workdir, timeout, extra_env, &ctx.cancel)
-                .await
-                .map(|o| serde_json::to_string_pretty(&o).unwrap_or(o.output))
+            shell::run_shell_command_with_sandbox(
+                store,
+                cmd,
+                workdir,
+                timeout,
+                extra_env,
+                &manifest.permissions.sandbox_mode,
+                &ctx.cancel,
+            )
+            .await
+            .map(|o| serde_json::to_string_pretty(&o).unwrap_or(o.output))
         }
         "git_status" => {
             let run_git = |a: &[&str]| {
@@ -1140,6 +1148,7 @@ mod tests {
         let policy = Policy::from_config(
             &PermissionConfig {
                 default: "ask".into(),
+                sandbox_mode: "off".into(),
                 rules: vec![rule("src/*", "allow"), rule("*.env", "deny")],
             },
             &[],

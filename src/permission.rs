@@ -232,6 +232,7 @@ mod tests {
     fn fallback_never_overrides_deny() {
         let cfg = PermissionConfig {
             default: "ask".into(),
+            sandbox_mode: "off".into(),
             rules: vec![PermissionRuleConfig {
                 action: "shell".into(),
                 resource: "rm -rf *".into(),
@@ -262,6 +263,7 @@ mod tests {
     fn explicit_actions_ignore_blanket_allow() {
         let cfg = PermissionConfig {
             default: "allow".into(),
+            sandbox_mode: "off".into(),
             rules: vec![],
         };
         let policy = Policy::from_config(&cfg, &[]);
@@ -273,6 +275,7 @@ mod tests {
     fn windows_path_case_insensitivity() {
         let cfg = PermissionConfig {
             default: "ask".into(),
+            sandbox_mode: "off".into(),
             rules: vec![PermissionRuleConfig {
                 action: "edit".into(),
                 resource: "C:/Repo/.SWEAT/*".into(),
@@ -287,6 +290,7 @@ mod tests {
     fn lattice_precedence_deny_over_ask_over_allow() {
         let cfg = PermissionConfig {
             default: "ask".into(),
+            sandbox_mode: "off".into(),
             rules: vec![
                 PermissionRuleConfig {
                     action: "edit".into(),
@@ -315,6 +319,7 @@ mod tests {
     fn override_layer_takes_precedence_over_base() {
         let cfg = PermissionConfig {
             default: "ask".into(),
+            sandbox_mode: "off".into(),
             rules: vec![PermissionRuleConfig {
                 action: "edit".into(),
                 resource: "src/*".into(),

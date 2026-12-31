@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use crate::proc::{kill_tree, tokio_command};
+use crate::proc::kill_tree;
 use crate::run_ctx::CancelToken;
 use crate::store::{new_id, HarnessStore};
 
@@ -118,23 +118,23 @@ pub async fn run_shell_command(
     extra_env: &[(String, String)],
     cancel: &CancelToken,
 ) -> Result<ShellOutput, String> {
+    run_shell_command_with_sandbox(store, command, workdir, timeout_ms, extra_env, "off", cancel).await
+}
+
+/// Executes a shell command optionally wrapped in the OS sandbox (`"off" | "workspace" | "strict"`).
+pub async fn run_shell_command_with_sandbox(
+    store: &HarnessStore,
+    command: &str,
+    workdir: &Path,
+    timeout_ms: Option<u64>,
+    extra_env: &[(String, String)],
+    sandbox_mode: &str,
+    cancel: &CancelToken,
+) -> Result<ShellOutput, String> {
     let limit = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS);
     let started = Instant::now();
 
-    let mut cmd = if cfg!(windows) {
-        let mut c = tokio_command("powershell");
-        // Without this, Windows PowerShell writes pipes in the OEM code page and mangles accents.
-        let script = format!(
-            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; {}\nif ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}",
-            command
-        );
-        c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-        c
-    } else {
-        let mut c = tokio_command("sh");
-        c.args(["-lc", command]);
-        c
-    };
+    let mut cmd = crate::sandbox::build_shell_command(sandbox_mode, command, workdir);
 
     cmd.current_dir(workdir)
         .stdin(Stdio::null())

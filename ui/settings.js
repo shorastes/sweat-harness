@@ -328,6 +328,10 @@ const PANES = {
         <label class="inline-field">${tr("Max concurrent lanes", "Execuções simultâneas")} <input name="max_parallel" type="number" min="1" max="64" value="${s.max_parallel || 4}" /></label>
         <div class="muted-xs">${tr("Running more than 3 or 4 at once can slow down your machine and burn many tokens.", "Acima de 3 ou 4 ao mesmo tempo pode causar travamentos e consumir muitos tokens.")}</div>
         ${check("review_diffs", tr("Diff reviewer must approve each lane before merging", "O revisor de diff precisa aprovar cada lane antes da mesclagem"), s.review_diffs !== false)}
+        <div class="row-2">
+          ${field(tr("Merge Gate command (optional)", "Comando de Merge Gate (opcional)"), `<input name="merge_gate_command" class="mono" value="${esc(s.merge_gate_command || "")}" placeholder="cargo test --quiet" />`, tr("Runs inside each lane before git merge; failing lanes stay off main.", "Roda em cada lane antes do git merge; lanes que falham ficam fora da main."))}
+          ${field(tr("Lane base port (PORT / SWEAT_LANE_PORT)", "Porta base das lanes (PORT / SWEAT_LANE_PORT)"), `<input name="lane_base_port" type="number" min="1024" max="60000" value="${s.lane_base_port || 3100}" />`, tr("Each lane receives base + lane index so parallel dev servers never collide.", "Cada lane recebe base + índice para servidores locais não colidirem."))}
+        </div>
       </form>`;
   },
 
@@ -356,15 +360,27 @@ const PANES = {
   },
 
   async permissions() {
-    const p = manifest().permissions || { default: "ask", rules: [] };
-    const { approvals } = await api("/api/approvals");
+    const p = manifest().permissions || { default: "ask", sandbox_mode: "off", rules: [] };
+    const [{ approvals }, sb] = await Promise.all([
+      api("/api/approvals"),
+      api("/api/sandbox/status").catch(() => ({ mode: p.sandbox_mode || "off", capabilities: { backend: "workspace-guard", detail: "" } })),
+    ]);
+    const caps = sb.capabilities || {};
     const effects = [["allow", tr("allow", "permitir")], ["ask", tr("ask", "perguntar")], ["deny", tr("deny", "bloquear")]];
-    return `${section(tr("Permissions", "Permissões"), tr('The last matching rule wins. In Turbo mode, "ask" becomes "allow"; "deny" always applies.', 'A última regra que combina vence. No modo Turbo, “perguntar” vira “permitir”; “bloquear” sempre vale.'))}
+    const sbModes = [
+      ["off", tr("Off (Hardline Safety Floor + Secret Scrubbing)", "Desligado (Piso de Segurança + Limpeza de Segredos)")],
+      ["workspace", tr("Workspace (OS read-only host + writable project)", "Workspace (SO somente leitura + escrita só no projeto)")],
+      ["strict", tr("Strict (Workspace + block network where OS supports)", "Estrito (Workspace + bloqueia rede onde o SO suporta)")],
+    ];
+    return `${section(tr("Permissions & OS Sandbox", "Permissões & Sandbox do SO"), tr('The last matching rule wins. In Turbo mode, "ask" becomes "allow"; "deny" and the Hardline Safety Floor always apply.', 'A última regra que combina vence. No modo Turbo, “perguntar” vira “permitir”; “bloquear” e o Piso de Segurança sempre valem.'))}
       <form class="modal-card" data-form="permissions">
-        ${field(tr("When no rule matches", "Quando nenhuma regra combina"), `<select name="default">${options(effects, p.default)}</select>`)}
+        <div class="row-2">
+          ${field(tr("When no rule matches", "Quando nenhuma regra combina"), `<select name="default">${options(effects, p.default)}</select>`)}
+          ${field(tr("OS Shell Sandbox", "Sandbox de Shell do SO"), `<select name="sandbox_mode">${options(sbModes, p.sandbox_mode || "off")}</select>`, `${esc(caps.backend || "workspace-guard")}: ${esc(caps.detail || "")}`)}
+        </div>
         <div id="perm-rules">${p.rules.map(ruleRow).join("")}</div>
         <div class="btn-row">${btn("rule-add", tr("+ Rule", "+ Regra"))}<button class="btn btn-primary sm" type="submit">${tr("Save rules", "Salvar regras")}</button></div>
-        <span class="field-hint">${tr("Actions: read, edit, write, shell, grep, glob, cli_worker (resource = worker id), generate_image, external_directory. Use * as wildcard.", "Ações: read, edit, write, shell, grep, glob, cli_worker (recurso = id do worker), generate_image, external_directory. Use * como curinga.")}</span>
+        <span class="field-hint">${tr("Actions: read, edit, write, shell, grep, glob, mcp, cli_worker (resource = worker id), generate_image, external_directory. Use * as wildcard.", "Ações: read, edit, write, shell, grep, glob, mcp, cli_worker (recurso = id do worker), generate_image, external_directory. Use * como curinga.")}</span>
       </form>
       ${section(tr('Approved with "Allow always"', 'Aprovadas com “Permitir sempre”'), "")}
       ${approvals.map((a) => `<div class="item-row"><div class="item-main mono clip"><span class="badge ${a.effect === "allow" ? "ok" : "bad"}">${a.effect === "allow" ? tr("allow", "permitir") : tr("deny", "bloquear")}</span> ${esc(a.action)} · ${esc(a.resource)}</div><div class="item-actions">${btn("approval-remove", tr("Remove", "Remover"), { action: a.action, resource: a.resource })}</div></div>`).join("") || empty(tr("None yet.", "Nenhuma ainda."))}`;
@@ -708,13 +724,29 @@ const FORMS = {
     const rules = [...form.querySelectorAll(".rule-row")].map((row) =>
       Object.fromEntries([...row.querySelectorAll("[data-k]")].map((el) => [el.dataset.k, el.value.trim()]))
     );
-    await commit("/api/config/permissions", { default: form.elements.default.value, rules }, tr("Permissions saved", "Permissões salvas"));
+    await commit(
+      "/api/config/permissions",
+      {
+        default: form.elements.default.value,
+        sandbox_mode: (form.elements.sandbox_mode && form.elements.sandbox_mode.value) || "off",
+        rules,
+      },
+      tr("Permissions saved", "Permissões salvas")
+    );
   },
   "swarm-config": async (form) => {
     const f = readForm(form);
     const pool = Object.keys(workers()).filter((id) => f[`pool:${id}`]);
     await api("/api/config/swarm", {
-      body: { orchestrator: f.orchestrator, isolation: f.isolation, max_parallel: f.max_parallel, review_diffs: f.review_diffs, workers: pool },
+      body: {
+        orchestrator: f.orchestrator,
+        isolation: f.isolation,
+        max_parallel: f.max_parallel,
+        review_diffs: f.review_diffs,
+        merge_gate_command: f.merge_gate_command || "",
+        lane_base_port: Number(f.lane_base_port) || 3100,
+        workers: pool,
+      },
     });
     await loadStatus();
   },
