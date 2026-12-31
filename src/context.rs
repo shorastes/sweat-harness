@@ -481,6 +481,93 @@ fn score_relevance(
     score
 }
 
+/// Tool outputs larger than this are offloaded to `~/.sweat/harness/tool-outputs/<session>/`
+/// so giant logs or file dumps never cause context rot.
+pub const TOOL_OFFLOAD_BYTES: usize = 8_192;
+
+/// Offloads bulky tool outputs to a session scratch file and returns a head+tail preview
+/// pointing to the full output on disk (so the agent can call `read` with `start_line`/`end_line`).
+pub fn offload_large_tool_output(
+    store_root: &Path,
+    session_id: &str,
+    call_id: &str,
+    tool_name: &str,
+    output: &str,
+) -> String {
+    if output.len() <= TOOL_OFFLOAD_BYTES {
+        return output.to_string();
+    }
+    let safe = |raw: &str, fallback: &str| -> String {
+        let cleaned: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .take(64)
+            .collect();
+        if cleaned.is_empty() { fallback.to_string() } else { cleaned }
+    };
+    let dir = store_root.join("tool-outputs").join(safe(session_id, "session"));
+    let file = dir.join(format!("{}_{}.txt", safe(tool_name, "tool"), safe(call_id, "out")));
+    let saved = fs::create_dir_all(&dir)
+        .and_then(|_| fs::write(&file, output.as_bytes()))
+        .is_ok();
+    let lines = output.lines().count();
+    let head: String = output.chars().take(1_800).collect();
+    let tail: String = output
+        .chars()
+        .rev()
+        .take(1_200)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let notice = if saved {
+        format!(
+            "... [output offloaded: {} lines, {} bytes from '{}' -> {} — use `read` with start_line/end_line if you need the full output] ...",
+            lines,
+            output.len(),
+            tool_name,
+            file.display()
+        )
+    } else {
+        format!(
+            "... [output truncated: {} lines, {} bytes from '{}'] ...",
+            lines,
+            output.len(),
+            tool_name
+        )
+    };
+    format!("{}\n\n{}\n\n{}", head.trim_end(), notice, tail.trim_start())
+}
+
+/// Fast Stage-2.5 Tool-Result Clearing (Claude Code / OpenDev ACC style):
+/// Replaces bulky older `"tool"` outputs beyond the recent tail with compact tombstones while
+/// preserving `tool_call_id` and all assistant/user messages intact (no API alternation breakage).
+pub fn prune_old_tool_results(messages: &[SessionMessage], keep_recent: usize) -> (Vec<SessionMessage>, usize) {
+    if messages.len() <= keep_recent {
+        return (messages.to_vec(), 0);
+    }
+    let cutoff = messages.len().saturating_sub(keep_recent);
+    let mut out = Vec::with_capacity(messages.len());
+    let mut pruned = 0usize;
+    for (idx, m) in messages.iter().enumerate() {
+        if idx < cutoff && m.role == "tool" && m.content.len() > 600 {
+            let mut copy = m.clone();
+            let tname = copy.tool_name.as_deref().unwrap_or("tool");
+            let orig_len = copy.content.len();
+            copy.content = format!(
+                "[cleared earlier '{}' output ({} chars) to keep context sharp; re-run tool if needed]",
+                tname, orig_len
+            );
+            copy.tokens_est = estimate_tokens(&copy.content);
+            out.push(copy);
+            pruned += 1;
+        } else {
+            out.push(m.clone());
+        }
+    }
+    (out, pruned)
+}
+
 /// Progressive Transcript Compaction (clean-room OpenCode-inspired degradation):
 /// Level 0: whole; Level 1: clip tool outputs; Level 2: drop tool outputs; Level 3: user-only clipped.
 pub fn compact_messages(messages: &[SessionMessage], target_tokens: u64) -> Vec<SessionMessage> {
@@ -639,5 +726,31 @@ mod tests {
         assert!(env_ctx.contains("<project-instructions file=\"AGENTS.md\">"), "{}", env_ctx);
         assert!(env_ctx.contains("Always run cargo test."), "{}", env_ctx);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offloads_large_tool_outputs_and_prunes_old_tool_results() {
+        let root = std::env::temp_dir().join(format!("sweat_offload_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let big = (0..400).map(|i| format!("log line {:04}: payload payload payload", i)).collect::<Vec<_>>().join("\n");
+        assert!(big.len() > TOOL_OFFLOAD_BYTES);
+        let preview = offload_large_tool_output(&root, "sess_1", "call_9", "shell", &big);
+        assert!(preview.len() < big.len());
+        assert!(preview.contains("output offloaded"));
+        let saved = root.join("tool-outputs").join("sess_1").join("shell_call_9.txt");
+        assert_eq!(fs::read_to_string(&saved).unwrap(), big);
+        let _ = fs::remove_dir_all(&root);
+
+        let msgs = vec![
+            SessionMessage { id: "1".into(), role: "user".into(), content: "hi".into(), ..Default::default() },
+            SessionMessage { id: "2".into(), role: "tool".into(), tool_name: Some("grep".into()), tool_call_id: Some("c1".into()), content: "a".repeat(2000), ..Default::default() },
+            SessionMessage { id: "3".into(), role: "assistant".into(), content: "ok".into(), ..Default::default() },
+            SessionMessage { id: "4".into(), role: "tool".into(), tool_name: Some("read".into()), tool_call_id: Some("c2".into()), content: "b".repeat(2000), ..Default::default() },
+        ];
+        let (pruned, count) = prune_old_tool_results(&msgs, 2);
+        assert_eq!(count, 1);
+        assert!(pruned[1].content.contains("cleared earlier 'grep' output"));
+        assert_eq!(pruned[1].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(pruned[3].content.len(), 2000);
     }
 }

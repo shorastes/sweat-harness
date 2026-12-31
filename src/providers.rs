@@ -57,6 +57,9 @@ pub struct WorkerCallResult {
     pub tool_calls: Vec<ParsedToolCall>,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_saved_usd: f64,
     pub cost_usd: f64,
     pub elapsed_ms: u64,
 }
@@ -76,6 +79,9 @@ pub struct FailoverChainOutcome {
     pub git_diff: String,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_saved_usd: f64,
     pub cost_usd: f64,
     pub last_error: String,
 }
@@ -463,6 +469,9 @@ pub async fn execute_chain_with_failover(
         git_diff: String::new(),
         prompt_tokens: 0,
         completion_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cache_saved_usd: 0.0,
         cost_usd: 0.0,
         last_error: String::new(),
     };
@@ -557,11 +566,16 @@ pub async fn execute_chain_with_failover(
             elapsed_ms: res.elapsed_ms,
             prompt_tokens: res.prompt_tokens,
             completion_tokens: res.completion_tokens,
+            cache_read_tokens: res.cache_read_tokens,
+            cache_write_tokens: res.cache_write_tokens,
             cost_usd: res.cost_usd,
         });
         out.timeline = format_timeline(&out.attempts);
         out.prompt_tokens += res.prompt_tokens;
         out.completion_tokens += res.completion_tokens;
+        out.cache_read_tokens += res.cache_read_tokens;
+        out.cache_write_tokens += res.cache_write_tokens;
+        out.cache_saved_usd += res.cache_saved_usd;
         out.cost_usd += res.cost_usd;
 
         if res.succeeded {
@@ -629,6 +643,33 @@ impl WorkerCallResult {
     }
 }
 
+fn message_text_for_cli(m: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match &m["content"] {
+        Value::String(s) => {
+            if !s.trim().is_empty() {
+                parts.push(s.clone());
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(t) = item["text"].as_str() {
+                    if !t.trim().is_empty() {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(imgs) = m["_sweat_images"].as_array() {
+        for img in imgs.iter().filter_map(|v| v.as_str()) {
+            parts.push(format!("[Attached image file: {}]", img));
+        }
+    }
+    parts.join("\n")
+}
+
 /// Flattens the conversation for a CLI, which starts every run without memory.
 fn render_cli_prompt(system_prompt: &str, messages: &[Value]) -> String {
     let last_user = messages.iter().rposition(|m| m["role"] == "user");
@@ -636,7 +677,8 @@ fn render_cli_prompt(system_prompt: &str, messages: &[Value]) -> String {
     let mut used = 0usize;
     let earlier = &messages[..last_user.unwrap_or(0)];
     for m in earlier.iter().rev() {
-        let text = m["content"].as_str().unwrap_or("").trim();
+        let text = message_text_for_cli(m);
+        let text = text.trim();
         if text.is_empty() {
             continue;
         }
@@ -660,9 +702,10 @@ fn render_cli_prompt(system_prompt: &str, messages: &[Value]) -> String {
         ));
     }
     if let Some(i) = last_user {
-        out.push_str(messages[i]["content"].as_str().unwrap_or(""));
+        out.push_str(&message_text_for_cli(&messages[i]));
         for m in &messages[i + 1..] {
-            if let Some(t) = m["content"].as_str().filter(|t| !t.trim().is_empty()) {
+            let t = message_text_for_cli(m);
+            if !t.trim().is_empty() {
                 out.push_str(&format!("\n\n[{}]\n{}", m["role"].as_str().unwrap_or("tool"), t));
             }
         }
@@ -777,6 +820,8 @@ struct StreamState {
     tools: std::collections::BTreeMap<u64, (String, String, String)>,
     prompt_tokens: u64,
     completion_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
     provider_cost_usd: Option<f64>,
     error: Option<String>,
     finished: bool,
@@ -791,6 +836,15 @@ impl StreamState {
         if let Some(n) = v["usage"]["prompt_tokens"].as_u64() {
             self.prompt_tokens = n;
             self.completion_tokens = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+            if let Some(cached) = v["usage"]["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .or_else(|| v["usage"]["cache_read_input_tokens"].as_u64())
+            {
+                self.cache_read_tokens = cached;
+            }
+            if let Some(cw) = v["usage"]["cache_creation_input_tokens"].as_u64() {
+                self.cache_write_tokens = cw;
+            }
         }
         if let Some(c) = v["usage"]["cost"].as_f64().or_else(|| v["usage"]["total_cost"].as_f64()) {
             self.provider_cost_usd = Some(c);
@@ -828,10 +882,12 @@ impl StreamState {
         match v["type"].as_str().unwrap_or("") {
             "message_start" => {
                 let u = &v["message"]["usage"];
-                self.prompt_tokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
-                    .iter()
-                    .filter_map(|k| u[*k].as_u64())
-                    .sum();
+                let raw_in = u["input_tokens"].as_u64().unwrap_or(0);
+                let cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                let cache_write = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                self.cache_read_tokens = cache_read;
+                self.cache_write_tokens = cache_write;
+                self.prompt_tokens = raw_in + cache_read + cache_write;
             }
             "content_block_start" if v["content_block"]["type"] == "tool_use" => {
                 self.tools.insert(
@@ -888,8 +944,67 @@ fn api_error_text(v: &Value) -> String {
         .collect()
 }
 
+/// Strips internal `_sweat_*` metadata fields before sending messages over the OpenAI wire format.
+fn strip_internal_wire_fields(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut copy = m.clone();
+            if let Some(obj) = copy.as_object_mut() {
+                obj.remove("_sweat_images");
+            }
+            copy
+        })
+        .collect()
+}
+
+/// Converts OpenAI-style multimodal content blocks (text + data-URI image_url) into Anthropic blocks.
+fn openai_content_to_anthropic_blocks(content: &Value) -> Vec<Value> {
+    match content {
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                vec![]
+            } else {
+                vec![json!({ "type": "text", "text": s })]
+            }
+        }
+        Value::Array(arr) => {
+            let mut blocks = Vec::new();
+            for item in arr {
+                match item["type"].as_str().unwrap_or("") {
+                    "text" => {
+                        if let Some(t) = item["text"].as_str().filter(|t| !t.trim().is_empty()) {
+                            blocks.push(json!({ "type": "text", "text": t }));
+                        }
+                    }
+                    "image_url" => {
+                        if let Some(url) = item["image_url"]["url"].as_str() {
+                            if let Some(rest) = url.strip_prefix("data:") {
+                                if let Some((mime_part, b64)) = rest.split_once(";base64,") {
+                                    blocks.push(json!({
+                                        "type": "image",
+                                        "source": {
+                                            "type": "base64",
+                                            "media_type": mime_part,
+                                            "data": b64
+                                        }
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            blocks
+        }
+        _ => vec![],
+    }
+}
+
 /// OpenAI-format transcript -> Anthropic Messages (tool results become user content blocks and
 /// consecutive same-role messages are merged, as the API requires alternation).
+/// Adds an ephemeral `cache_control` breakpoint on the latest user turn to maximize prompt cache hits.
 fn to_anthropic_messages(messages: &[Value]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for m in messages {
@@ -913,8 +1028,7 @@ fn to_anthropic_messages(messages: &[Value]) -> Vec<Value> {
                 "user",
                 vec![json!({ "type": "tool_result", "tool_use_id": m["tool_call_id"], "content": text })],
             ),
-            _ if text.trim().is_empty() => ("user", vec![]),
-            _ => ("user", vec![json!({ "type": "text", "text": text })]),
+            _ => ("user", openai_content_to_anthropic_blocks(&m["content"])),
         };
         if blocks.is_empty() {
             continue;
@@ -928,15 +1042,26 @@ fn to_anthropic_messages(messages: &[Value]) -> Vec<Value> {
             _ => out.push(json!({ "role": role, "content": blocks })),
         }
     }
+    // Place an ephemeral cache breakpoint on the latest user message's last block (Anthropic caches
+    // the entire prefix: tools -> system -> messages up to this breakpoint).
+    if let Some(last_user) = out.iter_mut().rev().find(|m| m["role"] == "user") {
+        if let Some(last_block) = last_user["content"].as_array_mut().and_then(|a| a.last_mut()) {
+            if let Some(obj) = last_block.as_object_mut() {
+                obj.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+            }
+        }
+    }
     out
 }
 
 fn build_api_body(
     anthropic: bool,
+    base_url: &str,
     model: &str,
     req: &ChainRequest<'_>,
     messages: &[Value],
     usage_option: bool,
+    cache_key: Option<&str>,
 ) -> Value {
     if anthropic {
         let mut body = json!({
@@ -944,10 +1069,14 @@ fn build_api_body(
             "messages": to_anthropic_messages(messages),
         });
         if !req.system_prompt.trim().is_empty() {
-            body["system"] = json!(req.system_prompt);
+            body["system"] = json!([{
+                "type": "text",
+                "text": req.system_prompt,
+                "cache_control": { "type": "ephemeral" }
+            }]);
         }
         if !req.tools.is_empty() {
-            body["tools"] = req
+            let mut tools_arr: Vec<Value> = req
                 .tools
                 .iter()
                 .map(|t| {
@@ -958,17 +1087,38 @@ fn build_api_body(
                     })
                 })
                 .collect();
+            if let Some(last) = tools_arr.last_mut().and_then(|v| v.as_object_mut()) {
+                last.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+            }
+            body["tools"] = Value::Array(tools_arr);
         }
         return body;
     }
     let mut full = Vec::new();
     if !req.system_prompt.trim().is_empty() {
-        full.push(json!({ "role": "system", "content": req.system_prompt }));
+        // OpenRouter passes Anthropic cache_control through on structured system content blocks for Claude models.
+        if base_url.contains("openrouter.ai") && model.to_ascii_lowercase().contains("claude") {
+            full.push(json!({
+                "role": "system",
+                "content": [{
+                    "type": "text",
+                    "text": req.system_prompt,
+                    "cache_control": { "type": "ephemeral" }
+                }]
+            }));
+        } else {
+            full.push(json!({ "role": "system", "content": req.system_prompt }));
+        }
     }
-    full.extend_from_slice(messages);
+    full.extend(strip_internal_wire_fields(messages));
     let mut body = json!({ "model": model, "messages": full, "stream": true });
     if usage_option {
         body["stream_options"] = json!({ "include_usage": true });
+    }
+    if base_url.contains("api.openai.com") {
+        if let Some(k) = cache_key.filter(|k| !k.trim().is_empty()) {
+            body["prompt_cache_key"] = json!(format!("sweat:{}", k));
+        }
     }
     if !req.tools.is_empty() {
         body["tools"] = json!(req.tools);
@@ -1034,8 +1184,17 @@ async fn execute_api_worker(
     };
 
     let mut usage_option = true;
+    let mut send_cache_key = true;
     loop {
-        let body = build_api_body(anthropic, &model, req, messages, usage_option);
+        let body = build_api_body(
+            anthropic,
+            &base_url,
+            &model,
+            req,
+            messages,
+            usage_option,
+            if send_cache_key { ctx.session_id.as_deref() } else { None },
+        );
         let mut http = client.post(&url).json(&body);
         if anthropic {
             http = http.header("anthropic-version", "2023-06-01");
@@ -1057,9 +1216,13 @@ async fn execute_api_worker(
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let raw = resp.text().await.unwrap_or_default();
-            // Some OpenAI-compatible servers reject the optional usage flag.
+            // Some OpenAI-compatible servers reject optional stream/cache flags.
             if status == 400 && usage_option && !anthropic && raw.contains("stream_options") {
                 usage_option = false;
+                continue;
+            }
+            if status == 400 && send_cache_key && !anthropic && raw.contains("prompt_cache_key") {
+                send_cache_key = false;
                 continue;
             }
             let detail = serde_json::from_str::<Value>(&raw)
@@ -1118,7 +1281,12 @@ async fn execute_api_worker(
                         );
                     }
                 }
-                st.prompt_tokens = v["usage"]["input_tokens"].as_u64().unwrap_or(0);
+                let raw_in = v["usage"]["input_tokens"].as_u64().unwrap_or(0);
+                let cr = v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                let cw = v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                st.cache_read_tokens = cr;
+                st.cache_write_tokens = cw;
+                st.prompt_tokens = raw_in + cr + cw;
                 st.completion_tokens = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
             } else if let Some(t) = st.openai(&v) {
                 st.text = t;
@@ -1136,10 +1304,12 @@ async fn execute_api_worker(
                 tool_calls = parsed;
             }
         }
-        let cost = crate::pricing::compute_cost(
+        let cost = crate::pricing::compute_cost_with_cache(
             &worker.worker_type,
             &model,
             st.prompt_tokens,
+            st.cache_read_tokens,
+            st.cache_write_tokens,
             st.completion_tokens,
             st.provider_cost_usd,
         );
@@ -1147,6 +1317,9 @@ async fn execute_api_worker(
             http_status: status,
             prompt_tokens: st.prompt_tokens,
             completion_tokens: st.completion_tokens,
+            cache_read_tokens: st.cache_read_tokens,
+            cache_write_tokens: st.cache_write_tokens,
+            cache_saved_usd: cost.saved_usd,
             cost_usd: cost.usd,
             elapsed_ms: started.elapsed().as_millis() as u64,
             ..Default::default()
@@ -1452,5 +1625,53 @@ mod tests {
         assert_eq!(calls[0].arguments["path"], "src/main.rs");
         assert_eq!(calls[1].name, "list_dir");
         assert_eq!(calls[1].arguments["depth"], 2);
+    }
+
+    #[test]
+    fn prompt_caching_and_multimodal_images_are_wired_for_anthropic_and_openai() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": { "name": "read", "description": "Read a file", "parameters": {"type": "object"} }
+        })];
+        let msgs = vec![json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "Inspect this screenshot" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+            ],
+            "_sweat_images": ["shot.png"]
+        })];
+        let req = ChainRequest {
+            system_prompt: "You are helpful.",
+            messages: &msgs,
+            tools: &tools,
+            explicit_worker: None,
+            smart_route: false,
+            handoffs: false,
+        };
+
+        let anth = build_api_body(true, "https://api.anthropic.com", "claude-sonnet-4-6", &req, &msgs, true, Some("sess_1"));
+        assert_eq!(anth["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(anth["tools"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(anth["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(anth["messages"][0]["content"][1]["source"]["media_type"], "image/png");
+        assert_eq!(anth["messages"][0]["content"][1]["cache_control"]["type"], "ephemeral");
+
+        let oai = build_api_body(false, "https://api.openai.com/v1", "gpt-5", &req, &msgs, true, Some("sess_1"));
+        assert_eq!(oai["prompt_cache_key"], "sweat:sess_1");
+        assert!(oai["messages"][1].get("_sweat_images").is_none());
+
+        let cli = render_cli_prompt("SYS", &msgs);
+        assert!(cli.contains("Inspect this screenshot"));
+        assert!(cli.contains("[Attached image file: shot.png]"));
+
+        let mut st = StreamState::default();
+        st.openai(&json!({"usage": {"prompt_tokens": 1000, "completion_tokens": 200, "prompt_tokens_details": {"cached_tokens": 800}}, "choices": []}));
+        assert_eq!(st.cache_read_tokens, 800);
+        let mut st_a = StreamState::default();
+        st_a.anthropic(&json!({"type": "message_start", "message": {"usage": {"input_tokens": 100, "cache_read_input_tokens": 900, "cache_creation_input_tokens": 50}}}));
+        assert_eq!(st_a.prompt_tokens, 1050);
+        assert_eq!(st_a.cache_read_tokens, 900);
+        assert_eq!(st_a.cache_write_tokens, 50);
     }
 }

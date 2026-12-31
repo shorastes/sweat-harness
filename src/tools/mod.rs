@@ -398,7 +398,7 @@ pub async fn dispatch_tool(
         "edit" | "multi_edit" | "write" | "delete_file" | "shell" | "snapshot_rollback" | "generate_image" | "delegate" | "launch_swarm"
     );
     if ctx.read_only && mutates {
-        return blocked(true, format!("{} is not available: this is a read-only turn (review). Answer with text.", tool_name));
+        return blocked(true, format!("{} is not available: this is a read-only turn (plan/review). Answer with text.", tool_name));
     }
     if effect == Effect::Deny {
         return blocked(

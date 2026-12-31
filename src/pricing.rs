@@ -14,6 +14,8 @@ pub struct ModelPrice {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CostEstimate {
     pub usd: f64,
+    /// Estimated USD saved on this call thanks to prompt caching (compared to full uncached input).
+    pub saved_usd: f64,
     #[allow(dead_code)]
     pub estimated: bool,
     #[allow(dead_code)]
@@ -108,7 +110,7 @@ pub fn lookup_price(model: &str) -> Option<ModelPrice> {
     None
 }
 
-/// Compute USD spend for a single worker call.
+/// Compute USD spend for a single worker call (without cache breakdown).
 /// Returns `$0.00` for `cli-bridge` (subscription) and `local` (Ollama/LM Studio) workers.
 pub fn compute_cost(
     worker_type: &str,
@@ -117,16 +119,57 @@ pub fn compute_cost(
     completion_tokens: u64,
     provider_reported_usd: Option<f64>,
 ) -> CostEstimate {
+    compute_cost_with_cache(
+        worker_type,
+        model,
+        prompt_tokens,
+        0,
+        0,
+        completion_tokens,
+        provider_reported_usd,
+    )
+}
+
+/// Compute USD spend and estimated cache savings for a single worker call.
+/// `prompt_tokens` is total input tokens (including cached reads and cache writes).
+pub fn compute_cost_with_cache(
+    worker_type: &str,
+    model: &str,
+    prompt_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    completion_tokens: u64,
+    provider_reported_usd: Option<f64>,
+) -> CostEstimate {
     if worker_type == "cli-bridge" || worker_type == "local" {
         return CostEstimate {
             usd: 0.0,
+            saved_usd: 0.0,
             estimated: false,
             known_model: true,
         };
     }
+    let price = lookup_price(model);
+    let m = normalize_model(model);
+    // Anthropic & Gemini charge ~0.10x for cache reads and ~1.25x for 5m cache creation writes;
+    // OpenAI charges ~0.25x–0.50x for cached prompt tokens (0x write surcharge).
+    let (read_mult, write_mult) = if m.starts_with("gpt-") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
+        (0.25, 1.0)
+    } else {
+        (0.10, 1.25)
+    };
+    let saved_usd = price
+        .map(|p| {
+            let saved_read = (cache_read_tokens as f64 / 1_000_000.0) * p.input_per_mtok * (1.0 - read_mult);
+            let write_extra = (cache_write_tokens as f64 / 1_000_000.0) * p.input_per_mtok * (write_mult - 1.0);
+            (saved_read - write_extra).max(0.0)
+        })
+        .unwrap_or(0.0);
+
     if let Some(exact) = provider_reported_usd.filter(|v| v.is_finite() && *v >= 0.0) {
         return CostEstimate {
             usd: exact,
+            saved_usd,
             estimated: false,
             known_model: true,
         };
@@ -134,18 +177,24 @@ pub fn compute_cost(
     if prompt_tokens == 0 && completion_tokens == 0 {
         return CostEstimate::default();
     }
-    match lookup_price(model) {
+    match price {
         Some(p) => {
-            let usd = (prompt_tokens as f64 / 1_000_000.0) * p.input_per_mtok
+            let cached_total = cache_read_tokens.saturating_add(cache_write_tokens);
+            let uncached_input = prompt_tokens.saturating_sub(cached_total);
+            let usd = (uncached_input as f64 / 1_000_000.0) * p.input_per_mtok
+                + (cache_read_tokens as f64 / 1_000_000.0) * p.input_per_mtok * read_mult
+                + (cache_write_tokens as f64 / 1_000_000.0) * p.input_per_mtok * write_mult
                 + (completion_tokens as f64 / 1_000_000.0) * p.output_per_mtok;
             CostEstimate {
                 usd,
+                saved_usd,
                 estimated: true,
                 known_model: true,
             }
         }
         None => CostEstimate {
             usd: 0.0,
+            saved_usd: 0.0,
             estimated: true,
             known_model: false,
         },
@@ -171,5 +220,11 @@ mod tests {
 
         let local = compute_cost("local", "qwen2.5-coder:14b", 50_000, 5_000, None);
         assert_eq!(local.usd, 0.0);
+
+        // Prompt caching discount: 100k total input where 90k are cache reads on Claude Sonnet ($3/M input)
+        // Uncached: 10k * $3/M = $0.03; Cache read: 90k * $0.30/M = $0.027 -> total input = $0.057, saved = $0.243
+        let cached = compute_cost_with_cache("api", "claude-sonnet-4-6", 100_000, 90_000, 0, 0, None);
+        assert!((cached.usd - 0.057).abs() < 1e-6, "got {}", cached.usd);
+        assert!((cached.saved_usd - 0.243).abs() < 1e-6, "got {}", cached.saved_usd);
     }
 }

@@ -1,5 +1,6 @@
 //! Local HTTP server: Studio UI, configuration API, live events and the `/v1` model proxy.
 
+use base64::Engine as _;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -594,6 +595,8 @@ async fn start_chat(state: &ServerState, body: &Value) -> Result<Started, Failur
     let mut prompt = text(body, "prompt").to_string();
     let mut worker = opt_text(body, "worker");
     let review = body["mode"] == "review";
+    let plan_mode = body["mode"] == "plan";
+    let images = string_list(&body["images"]);
     if review {
         let diff = capture_workspace_git_diff(&workdir, 120_000);
         if diff.trim().is_empty() {
@@ -606,7 +609,10 @@ async fn start_chat(state: &ServerState, body: &Value) -> Result<Started, Failur
             diff
         );
     }
-    if prompt.is_empty() {
+    if prompt.trim().is_empty() && !images.is_empty() {
+        prompt = "Analyze the attached image(s).".into();
+    }
+    if prompt.trim().is_empty() {
         return Err(bad("o prompt não pode ser vazio"));
     }
     let session = opt_text(body, "session_id").unwrap_or_else(|| new_id("sess"));
@@ -621,7 +627,7 @@ async fn start_chat(state: &ServerState, body: &Value) -> Result<Started, Failur
         let _ = state.store.save_session(&init_rec);
     }
     let mut ctx = state.start("chat", body, Some(session.clone()), &prompt)?;
-    ctx.read_only = review;
+    ctx.read_only = review || plan_mode;
     let opts = RunSessionOptions {
         session_id: Some(session),
         prompt,
@@ -633,6 +639,8 @@ async fn start_chat(state: &ServerState, body: &Value) -> Result<Started, Failur
             "steer" => InboxDelivery::Steer,
             _ => InboxDelivery::Input,
         },
+        plan_mode,
+        images,
     };
     let job = {
         let ctx = ctx.clone();
@@ -660,7 +668,10 @@ fn new_session(workdir: &Path, title: &str, profile: &str) -> SessionRecord {
         snapshots: vec![],
         total_prompt_tokens: 0,
         total_completion_tokens: 0,
+        total_cache_read_tokens: 0,
+        total_cache_saved_usd: 0.0,
         total_cost_usd: 0.0,
+        pinned: false,
     }
 }
 
@@ -677,7 +688,7 @@ async fn route(state: &ServerState, req: &Request, body: &Value) -> Result<Reply
             };
             return Ok(Reply { status, content_type: content_type.into(), body: body.into_bytes() });
         }
-        ("GET", "/api/image-file") => return image_file(state, req),
+        ("GET", "/api/image-file") => return image_file(state, req).await,
         ("GET", p) if !p.starts_with("/api/") && !p.starts_with("/v1/") => return serve_static(&state.ui_dir, p),
         _ => {}
     }
@@ -826,7 +837,11 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
                     "id": s.id, "title": s.title, "workdir": s.workdir, "profile": s.profile, "status": s.status,
                     "created_at_ms": s.created_at_ms, "updated_at_ms": s.updated_at_ms, "message_count": s.messages.len(),
                     "tokens": s.total_prompt_tokens + s.total_completion_tokens,
-                    "cost_usd": s.total_cost_usd
+                    "cache_read_tokens": s.total_cache_read_tokens,
+                    "cache_saved_usd": s.total_cache_saved_usd,
+                    "cost_usd": s.total_cost_usd,
+                    "pinned": s.pinned,
+                    "needs_attention": matches!(s.status.as_str(), "awaiting_approval" | "budget_paused" | "failed" | "rate_limited")
                 }))
                 .collect();
             json!({ "ok": true, "sessions": list })
@@ -841,7 +856,7 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
             store.save_session(&rec).map_err(bad)?;
             json!({ "ok": true, "session": rec })
         }
-        ("POST", "/api/sessions/rename" | "/api/sessions/compact" | "/api/sessions/delete") => {
+        ("POST", "/api/sessions/rename" | "/api/sessions/compact" | "/api/sessions/delete" | "/api/sessions/pin") => {
             let id = required(body, "session_id")?;
             // Holding the session's run slot keeps a turn from overwriting this change.
             let (slot, _) = state.manager.start("edit", None, Some(id.clone()), "").map_err(|e| (409, e))?;
@@ -849,6 +864,21 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
             state.manager.finish(&slot);
             res?
         }
+        ("POST", "/api/sessions/rewind") => {
+            let id = required(body, "session_id")?;
+            let msg_id = required(body, "message_id")?;
+            let restore_files = body["restore_files"].as_bool().unwrap_or(true);
+            let (slot, _) = state.manager.start("edit", None, Some(id.clone()), "").map_err(|e| (409, e))?;
+            let res = rewind_session(store, &workdir, &id, &msg_id, restore_files);
+            state.manager.finish(&slot);
+            res?
+        }
+        ("POST", "/api/sessions/fork") => {
+            let id = required(body, "session_id")?;
+            let msg_id = opt_text(body, "message_id");
+            fork_session(store, &id, msg_id.as_deref())?
+        }
+        ("POST", "/api/attachments/upload") => upload_attachment(store, &workdir, body)?,
 
         // ---- Runs ----
         ("POST", "/api/run") => respond(body, start_chat(state, body).await?).await?,
@@ -1222,8 +1252,12 @@ async fn status(state: &ServerState, manifest: &HarnessManifest, workdir: &Path)
     let swarms_all = list_runs(state.store.root(), 100);
     let mut total_usd = 0.0f64;
     let mut today_usd = 0.0f64;
+    let mut total_cache_read_tokens = 0u64;
+    let mut total_cache_saved_usd = 0.0f64;
     for s in &sessions_all {
         total_usd += s.total_cost_usd;
+        total_cache_read_tokens += s.total_cache_read_tokens;
+        total_cache_saved_usd += s.total_cache_saved_usd;
         if now.saturating_sub(s.updated_at_ms) < day_ms {
             today_usd += s.total_cost_usd;
         }
@@ -1253,7 +1287,10 @@ async fn status(state: &ServerState, manifest: &HarnessManifest, workdir: &Path)
         },
         "api_spend": {
             "total_usd": total_usd,
-            "today_usd": today_usd
+            "today_usd": today_usd,
+            "cache_read_tokens": total_cache_read_tokens,
+            "cache_saved_usd": total_cache_saved_usd,
+            "max_session_usd": manifest.routing.max_session_usd
         },
         "runs": state.manager.list(),
         "needs_setup": needs_setup(manifest),
@@ -1271,12 +1308,131 @@ fn edit_session(store: &HarnessStore, path: &str, id: &str, body: &Value) -> Out
     let before = sess.messages.len();
     if path.ends_with("rename") {
         sess.title = required(body, "title")?.chars().take(120).collect();
+    } else if path.ends_with("pin") {
+        sess.pinned = body["pinned"].as_bool().unwrap_or(!sess.pinned);
     } else {
         sess.messages = compact_messages(&sess.messages, DEFAULT_CONTEXT_WINDOW / 4);
         sess.updated_at_ms = now_epoch_ms();
     }
     store.save_session(&sess).map_err(bad)?;
     Ok(json!({ "ok": true, "before": before, "after": sess.messages.len(), "session": sess }))
+}
+
+/// Rewinds a conversation to right before `message_id`, optionally restoring its Shadow-Git
+/// workspace snapshot so both chat history and files return to that exact checkpoint.
+fn rewind_session(
+    store: &HarnessStore,
+    workdir: &Path,
+    id: &str,
+    msg_id: &str,
+    restore_files: bool,
+) -> Outcome {
+    let mut sess = store.load_session(id).map_err(|e| (404, e))?;
+    let pos = sess
+        .messages
+        .iter()
+        .position(|m| m.id == msg_id)
+        .ok_or_else(|| (404, format!("mensagem '{}' não encontrada", msg_id)))?;
+    let target = sess.messages[pos].clone();
+    let mut restored_files: Vec<String> = Vec::new();
+    if restore_files {
+        if let Some(ref tree_id) = target.snapshot {
+            let target_dir = if sess.workdir.trim().is_empty() {
+                workdir.to_path_buf()
+            } else {
+                let p = PathBuf::from(&sess.workdir);
+                if p.exists() { p } else { workdir.to_path_buf() }
+            };
+            restored_files = rollback_snapshot(&target_dir, tree_id, &[]).map_err(bad)?;
+        }
+    }
+    sess.messages.truncate(pos);
+    sess.status = "idle".into();
+    sess.updated_at_ms = now_epoch_ms();
+    store.save_session(&sess).map_err(bad)?;
+    Ok(json!({
+        "ok": true,
+        "prompt": if target.role == "user" { target.content } else { String::new() },
+        "images": if target.role == "user" { target.images } else { vec![] },
+        "restored_files": restored_files,
+        "session": sess
+    }))
+}
+
+/// Forks an existing session (up to `message_id` inclusive, or full session if None) into a fresh
+/// independent conversation, leaving the original untouched.
+fn fork_session(store: &HarnessStore, id: &str, msg_id: Option<&str>) -> Outcome {
+    let orig = store.load_session(id).map_err(|e| (404, e))?;
+    let end = match msg_id {
+        Some(mid) => {
+            let pos = orig
+                .messages
+                .iter()
+                .position(|m| m.id == mid)
+                .ok_or_else(|| (404, format!("mensagem '{}' não encontrada", mid)))?;
+            pos + 1
+        }
+        None => orig.messages.len(),
+    };
+    let mut forked = orig.clone();
+    forked.id = new_id("sess");
+    forked.title = format!("⑂ {}", orig.title.trim_start_matches("⑂ ")).chars().take(120).collect();
+    forked.messages = orig.messages[..end].to_vec();
+    forked.inbox.clear();
+    forked.status = "idle".into();
+    forked.pinned = false;
+    let now = now_epoch_ms();
+    forked.created_at_ms = now;
+    forked.updated_at_ms = now;
+    store.save_session(&forked).map_err(bad)?;
+    Ok(json!({ "ok": true, "session": forked }))
+}
+
+/// Saves a pasted or dropped screenshot/image into `<workdir>/.sweat-attachments/` (or fallback
+/// `~/.sweat/harness/attachments/`) so both Vision API workers and CLI workers can inspect it.
+fn upload_attachment(store: &HarnessStore, workdir: &Path, body: &Value) -> Outcome {
+    let raw_b64 = required(body, "data_base64")?;
+    let b64_body = raw_b64
+        .split_once(";base64,")
+        .map(|(_, data)| data)
+        .unwrap_or(&raw_b64)
+        .trim();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64_body)
+        .map_err(|e| bad(format!("base64 inválido: {}", e)))?;
+    if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
+        return Err(bad("imagem deve ter entre 1 byte e 10 MB"));
+    }
+    let (ext, mime) = sniff_image(&bytes)
+        .ok_or_else(|| bad("arquivo não é uma imagem PNG, JPEG, WebP ou GIF válida"))?;
+    let base_name = opt_text(body, "filename").unwrap_or_else(|| format!("paste.{}", ext));
+    let safe_stem: String = Path::new(&base_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(40)
+        .collect();
+    let safe_stem = if safe_stem.is_empty() { "image".to_string() } else { safe_stem };
+    let file_name = format!("{}_{}.{}", new_id("att"), safe_stem, ext);
+    let primary_dir = workdir.join(".sweat-attachments");
+    let target_dir = if fs::create_dir_all(&primary_dir).is_ok() {
+        primary_dir
+    } else {
+        let fallback = store.root().join("attachments");
+        fs::create_dir_all(&fallback).map_err(bad)?;
+        fallback
+    };
+    let dest = target_dir.join(&file_name);
+    atomic_write(&dest, &bytes).map_err(bad)?;
+    Ok(json!({
+        "ok": true,
+        "path": dest.to_string_lossy(),
+        "name": file_name,
+        "bytes": bytes.len(),
+        "mime": mime
+    }))
 }
 
 async fn activate_cli(state: &ServerState, cli_id: &str) -> Outcome {
@@ -1939,6 +2095,9 @@ async fn config_api(state: &ServerState, req: &Request, body: &Value) -> Result<
                     if let Some(n) = body["max_retries"].as_u64() {
                         r.failover.max_retries = n.min(10) as u32;
                     }
+                    if let Some(v) = body.get("max_session_usd") {
+                        r.max_session_usd = v.as_f64().filter(|x| x.is_finite() && *x > 0.0);
+                    }
                     Ok(())
                 })
                 .await?;
@@ -2350,11 +2509,24 @@ fn read_safe_workspace_file(workdir: &Path, rel: &str) -> Result<String, String>
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
-fn image_file(state: &ServerState, req: &Request) -> Result<Reply, Failure> {
+async fn image_file(state: &ServerState, req: &Request) -> Result<Reply, Failure> {
     let path = req.query.get("path").cloned().unwrap_or_default();
-    // Only files the harness itself generated can be read through this endpoint.
-    let known = state.store.list_images(usize::MAX).iter().any(|i| i.output_path == path);
-    let bytes = if known { fs::read(&path).ok() } else { None };
+    // Only files generated by the harness OR uploaded into known attachment folders can be read.
+    let known_generated = state.store.list_images(usize::MAX).iter().any(|i| i.output_path == path);
+    let known_attachment = if known_generated || path.trim().is_empty() {
+        false
+    } else if let Ok(canon) = fs::canonicalize(&path) {
+        let store_att = fs::canonicalize(state.store.root().join("attachments")).ok();
+        let wd_att = {
+            let wd = state.workdir.read().await;
+            fs::canonicalize(wd.join(".sweat-attachments")).ok()
+        };
+        store_att.as_ref().is_some_and(|dir| canon.starts_with(dir))
+            || wd_att.as_ref().is_some_and(|dir| canon.starts_with(dir))
+    } else {
+        false
+    };
+    let bytes = if known_generated || known_attachment { fs::read(&path).ok() } else { None };
     bytes
         .and_then(|b| sniff_image(&b).map(|(_, mime)| Reply { status: 200, content_type: mime.into(), body: b }))
         .ok_or((404, "imagem não encontrada".into()))
@@ -3074,6 +3246,60 @@ mod tests {
             assert!(m.routing.configured);
             assert!(m.workers["codex-sub"].enabled);
             assert_eq!(m.routing.default_chain, ["codex-sub"]);
+            let _ = fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn session_pin_fork_rewind_budget_and_image_attachment_apis_work() {
+        let _home = test_home();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(new_id("sweat_srv_p0"));
+            fs::create_dir_all(&dir).unwrap();
+            let st = state(&dir);
+
+            // 1. Seed a 4-message session
+            let mut sess = new_session(&dir, "Refactor auth", "default-coder");
+            sess.messages = vec![
+                SessionMessage { id: "m1".into(), role: "user".into(), content: "Step 1".into(), created_at_ms: 1, ..Default::default() },
+                SessionMessage { id: "m2".into(), role: "assistant".into(), content: "Done 1".into(), created_at_ms: 2, ..Default::default() },
+                SessionMessage { id: "m3".into(), role: "user".into(), content: "Step 2".into(), created_at_ms: 3, ..Default::default() },
+                SessionMessage { id: "m4".into(), role: "assistant".into(), content: "Done 2".into(), created_at_ms: 4, ..Default::default() },
+            ];
+            st.store.save_session(&sess).unwrap();
+
+            // 2. Pin session
+            let (s, v) = call(&st, "POST", "/api/sessions/pin", json!({ "session_id": sess.id, "pinned": true })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(v["session"]["pinned"], true);
+
+            // 3. Fork at m2
+            let (s, v) = call(&st, "POST", "/api/sessions/fork", json!({ "session_id": sess.id, "message_id": "m2" })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(v["session"]["messages"].as_array().unwrap().len(), 2);
+            assert!(v["session"]["title"].as_str().unwrap().contains("Refactor auth"));
+            assert_ne!(v["session"]["id"], sess.id);
+
+            // 4. Rewind original to m3 (removes m3 & m4, returns Step 2 prompt)
+            let (s, v) = call(&st, "POST", "/api/sessions/rewind", json!({ "session_id": sess.id, "message_id": "m3", "restore_files": false })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(v["prompt"], "Step 2");
+            assert_eq!(v["session"]["messages"].as_array().unwrap().len(), 2);
+
+            // 5. Budget guardrail config (`max_session_usd`)
+            let (s, v) = call(&st, "POST", "/api/config/routing", json!({ "max_session_usd": 3.5 })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(st.manifest.read().await.routing.max_session_usd, Some(3.5));
+
+            // 6. Multimodal image upload (valid minimal 1x1 PNG) + safe image serving
+            let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+            let (s, v) = call(&st, "POST", "/api/attachments/upload", json!({ "filename": "screen.png", "data_base64": tiny_png_b64 })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(v["mime"], "image/png");
+            let att_path = v["path"].as_str().unwrap();
+            assert!(Path::new(att_path).exists());
+
             let _ = fs::remove_dir_all(dir);
         });
     }

@@ -9,6 +9,8 @@ import { openSetup } from "/setup.js";
 
 const getSlashCommands = () => [
   { name: "/new", desc: tr("Start a fresh conversation", "Iniciar uma nova conversa limpa") },
+  { name: "/plan", desc: tr("Switch to read-only Plan Mode (or plan a prompt)", "Entrar no Modo Plano somente leitura (ou planejar um prompt)"), args: true },
+  { name: "/fork", desc: tr("Branch current conversation into a new session", "Ramificar conversa atual em uma nova sessão") },
   { name: "/swarm", desc: tr("Run task in parallel via Universal Swarm", "Executar tarefa em paralelo via Universal Swarm"), args: true },
   { name: "/review", desc: tr("Review current diff with the reviewer worker (optional focus)", "Revisar o diff atual com o worker revisor (foco opcional)") },
   { name: "/image", desc: tr("Generate image in chat and save to workspace", "Gerar imagem no chat e salvar no workspace"), args: true },
@@ -297,6 +299,95 @@ function onRunEvent(kind, ev) {
   if (run.session_id && run.session_id === state.activeSessionId) scheduleLive();
 }
 
+const unreadDone = new Set();
+state.pendingImages = state.pendingImages || [];
+
+function alertsEnabled() {
+  return prefs.get("alerts", "1") !== "0";
+}
+
+function renderAlertBtn() {
+  const btn = $("btn-toggle-alerts");
+  if (!btn) return;
+  const on = alertsEnabled();
+  btn.classList.toggle("alerts-on", on);
+  btn.title = on
+    ? tr("Desktop notifications & sound alerts (on)", "Notificações e alertas sonoros (ativos)")
+    : tr("Desktop notifications & sound alerts (muted)", "Notificações e alertas sonoros (silenciados)");
+}
+
+function playChime(kind = "done") {
+  if (!alertsEnabled()) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const tones = kind === "ask" ? [523.25, 659.25] : kind === "error" ? [440, 311.13] : [587.33, 880];
+    tones.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      const t = ctx.currentTime + i * 0.11;
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(0.045, t + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.19);
+    });
+    setTimeout(() => ctx.close().catch(() => {}), 500);
+  } catch {}
+}
+
+function notifyUser(title, body, kind = "done") {
+  if (!alertsEnabled()) return;
+  playChime(kind);
+  if (document.hidden && "Notification" in window && Notification.permission === "granted") {
+    try { new Notification(title, { body: String(body || "").slice(0, 140), silent: true }); } catch {}
+  }
+}
+
+function renderAttachments() {
+  const box = $("composer-attachments");
+  if (!box) return;
+  const list = state.pendingImages || [];
+  box.hidden = list.length === 0;
+  box.innerHTML = list
+    .map((img, i) => `<div class="att-chip" title="${esc(img.path)}">
+      <img src="${esc(imageUrl(img.path))}" alt="${esc(img.name)}" />
+      <span class="mono att-chip-name">${esc(img.name)}</span>
+      <button type="button" class="att-chip-rm" data-act="remove-attachment" data-idx="${i}" title="${tr("Remove image", "Remover imagem")}">✕</button>
+    </div>`)
+    .join("");
+}
+
+async function uploadImageFile(file) {
+  if (!file || !file.type || !file.type.startsWith("image/")) return;
+  if (file.size > 10 * 1024 * 1024) {
+    toast(tr("Image too large", "Imagem muito grande"), tr("Max 10 MB per attachment.", "Máximo 10 MB por anexo."), false);
+    return;
+  }
+  const dataUrl = await new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || ""));
+    r.onerror = () => reject(new Error("read error"));
+    r.readAsDataURL(file);
+  });
+  const res = await api("/api/attachments/upload", {
+    body: { filename: file.name || "screenshot.png", data_base64: dataUrl },
+  });
+  state.pendingImages.push({ path: res.path, name: res.name });
+  renderAttachments();
+}
+
+function syncComposerModeVisual() {
+  const mode = ($("composer-mode") && $("composer-mode").value) || "ask";
+  const box = $("composer-box");
+  if (box) box.classList.toggle("is-plan-mode", mode === "plan");
+}
+
 async function onRunCompleted(ev) {
   const p = ev.payload;
   const run = state.runs.get(p.run_id);
@@ -304,9 +395,13 @@ async function onRunCompleted(ev) {
   if (p.kind === "swarm") {
     if (p.ok) toast(tr("Universal Swarm completed", "Universal Swarm concluído"), p.result.merge_summary, p.result.status === "completed");
     else toast(tr("Swarm failed", "Falha no Swarm"), p.error, false);
+    notifyUser(tr("Sweat Bat Swarm", "Sweat Bat Swarm"), p.ok ? tr("Swarm finished", "Swarm concluído") : (p.error || tr("Swarm failed", "Falha no Swarm")), p.ok ? "done" : "error");
     loadSwarms();
   }
   const sid = ev.session_id;
+  if (sid && sid !== state.activeSessionId) {
+    unreadDone.add(sid);
+  }
   if (sid && sid === state.activeSessionId) {
     if (p.result) state.latestContext = p.result.context_usage;
     await loadSession().catch(() => {});
@@ -317,10 +412,20 @@ async function onRunCompleted(ev) {
     }
   }
   if (p.kind === "chat") {
-    if (p.error) toast(tr("Run error", "Erro na execução"), p.error, false);
-    else if (p.result.status === "rate_limited") toast(tr("Quota limit reached across chain", "Limite de cota em toda a cadeia"), p.result.failover_timeline, false);
-    else if (!p.ok && !["cancelled", "denied"].includes(p.result.status)) {
+    if (p.error) {
+      toast(tr("Run error", "Erro na execução"), p.error, false);
+      notifyUser(tr("Sweat Harness — Error", "Sweat Harness — Erro"), p.error, "error");
+    } else if (p.result.status === "rate_limited") {
+      toast(tr("Quota limit reached across chain", "Limite de cota em toda a cadeia"), p.result.failover_timeline, false);
+      notifyUser(tr("Sweat Harness — Quota limit", "Sweat Harness — Limite de cota"), p.result.failover_timeline, "error");
+    } else if (p.result.status === "budget_paused") {
+      toast(tr("Session budget guardrail reached", "Teto de orçamento da sessão atingido"), "", false);
+      notifyUser(tr("Sweat Harness — Budget guardrail", "Sweat Harness — Orçamento atingido"), tr("Review budget in Settings or approve to continue.", "Revise o teto nas configurações ou aprove para continuar."), "ask");
+    } else if (!p.ok && !["cancelled", "denied"].includes(p.result.status)) {
       toast(tr("Run finished with an issue", "A execução terminou com problema"), p.result.failover_timeline, false);
+      notifyUser(tr("Sweat Harness — Attention", "Sweat Harness — Atenção"), p.result.failover_timeline, "error");
+    } else if (p.ok && (document.hidden || sid !== state.activeSessionId)) {
+      notifyUser(tr("Sweat Harness — Done", "Sweat Harness — Concluído"), (run && run.prompt) || tr("Turn completed", "Turno concluído"), "done");
     }
   }
   renderRunState();
@@ -359,14 +464,18 @@ function renderShell() {
   $("proxy-short").textContent = `Proxy ${st.bind_url.replace("http://", "")}/v1`;
   const spendEl = $("btn-api-spend");
   if (spendEl) {
-    const spend = st.api_spend || { total_usd: 0, today_usd: 0 };
+    const spend = st.api_spend || { total_usd: 0, today_usd: 0, cache_read_tokens: 0, cache_saved_usd: 0 };
     const hasApiWorker = Object.values(workers()).some((w) => w.enabled !== false && w.type === "api");
     const showSpend = spend.total_usd > 0 || hasApiWorker;
     spendEl.hidden = !showSpend;
     if ($("api-spend-short")) {
-      $("api-spend-short").textContent = `${formatUsd(spend.total_usd)} API`;
+      const savedTag = spend.cache_saved_usd >= 0.01 ? ` · -${formatUsd(spend.cache_saved_usd)} cache` : "";
+      $("api-spend-short").textContent = `${formatUsd(spend.total_usd)} API${savedTag}`;
     }
-    spendEl.title = `${tr("API spend (24h / Total):", "Gasto de API (24h / Total):")} ${formatUsd(spend.today_usd)} / ${formatUsd(spend.total_usd)} — ${tr("click to open Keys", "clique para abrir Chaves")}`;
+    const cacheNote = spend.cache_read_tokens > 0
+      ? ` · ${tr("Prompt cache saved:", "Cache economizou:")} ${formatUsd(spend.cache_saved_usd)} (${spend.cache_read_tokens} tok)`
+      : "";
+    spendEl.title = `${tr("API spend (24h / Total):", "Gasto de API (24h / Total):")} ${formatUsd(spend.today_usd)} / ${formatUsd(spend.total_usd)}${cacheNote} — ${tr("click to open Keys", "clique para abrir Chaves")}`;
   }
   $("left-workers-count").textContent = Object.values(workers()).filter((w) => w.enabled !== false).length;
   if ($("left-hub-count")) $("left-hub-count").textContent = (st.hub && st.hub.skills) || 0;
@@ -435,6 +544,7 @@ function renderComposerSelects() {
     if (state.status) modeEl.dataset.ready = "1";
   }
   autoSizePill(modeEl);
+  syncComposerModeVisual();
 
   // Models found on the user's keys + local LLMs, so a model can be picked right in the chat.
   const mdl = $("composer-model");
@@ -505,13 +615,15 @@ function renderThreads() {
   const item = (s) => {
     const run = runOf(s.id);
     const waiting = run && run.approvals.size;
+    const attn = !run && (s.needs_attention || unreadDone.has(s.id));
     const costBadge = s.cost_usd > 0 ? `<span class="cost-pill mono" title="${tr("Estimated API cost", "Custo estimado de API")}">${formatUsd(s.cost_usd)}</span>` : "";
-    return `<div class="thread-item ${s.id === state.activeSessionId ? "active" : ""}" data-act="open-thread" data-id="${esc(s.id)}" title="${esc(s.workdir || "")}">
-      ${run ? `<span class="thread-running-dot"></span>` : ""}
+    return `<div class="thread-item ${s.id === state.activeSessionId ? "active" : ""} ${s.pinned ? "is-pinned" : ""}" data-act="open-thread" data-id="${esc(s.id)}" title="${esc(s.workdir || "")}">
+      ${run ? `<span class="thread-running-dot"></span>` : attn ? `<span class="thread-attn-dot" title="${tr("Needs your attention", "Precisa da sua atenção")}"></span>` : ""}
       <span class="thread-title">${esc(s.title || tr("New conversation", "Nova conversa"))}</span>
       ${waiting ? `<span class="badge warn">${tr("approve", "aprovar")}</span>` : ""}
       ${costBadge}
       <span class="thread-time mono">${relTime(s.updated_at_ms)}</span>
+      <button class="thread-pin ${s.pinned ? "pinned" : ""}" data-act="pin-thread" data-id="${esc(s.id)}" data-pinned="${s.pinned ? "1" : "0"}" title="${s.pinned ? tr("Unpin conversation", "Desafixar conversa") : tr("Pin conversation", "Fixar conversa")}">★</button>
       <button class="thread-rename" data-act="rename-thread" data-id="${esc(s.id)}" title="${tr("Rename conversation", "Renomear conversa")}">✎</button>
       <button class="thread-del" data-act="delete-thread" data-id="${esc(s.id)}" data-confirm="${tr("Delete?", "Excluir?")}" title="${tr("Delete conversation", "Excluir conversa")}">✕</button>
     </div>`;
@@ -569,6 +681,12 @@ function renderThreads() {
     groups.get(key).sessions.push(s);
   }
 
+  for (const g of groups.values()) {
+    g.sessions.sort((a, b) => {
+      if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
+      return (b.updated_at_ms || 0) - (a.updated_at_ms || 0);
+    });
+  }
   const ordered = [...groups.values()]
     .filter((g) => !q || g.sessions.length > 0 || g.name.toLowerCase().includes(q))
     .sort((a, b) => {
@@ -648,14 +766,22 @@ function callDetail(msgs, i) {
   return a.to ? `${a.to}: ${a.task}` : a.path || a.command || a.prompt || a.query || a.pattern || "";
 }
 
-function userBubble(text, snapshot, extra = "") {
+function userBubble(text, snapshot, extra = "", msgId = "", images = [], mode = "") {
   const long = text.length > 1600;
   const body = long
     ? `<details class="long-prompt"><summary>${esc(text.slice(0, 500))}…</summary>${esc(text.slice(500))}</details>`
     : esc(text);
-  return `<div class="msg-user-pill">${body}</div>${
-    snapshot ? `<button class="msg-act-btn danger undo-turn" data-act="rollback" data-tree="${esc(snapshot)}" data-confirm="${tr("Restore files?", "Restaurar os arquivos?")}" title="${tr("Restore workspace files to before this message", "Volta os arquivos do projeto para antes desta mensagem")}">↶ ${tr("Undo", "Desfazer")}</button>` : ""
-  }${extra}`;
+  const modeTag = mode === "plan" ? `<span class="badge plan-badge mono">PLAN</span> ` : "";
+  const imgs = images && images.length ? `<div class="user-images">${imagesHtml(images)}</div>` : "";
+  const turnActions = msgId
+    ? `<span class="user-turn-actions">
+        <button class="msg-act-btn danger" data-act="rewind-msg" data-msg-id="${esc(msgId)}" data-has-snap="${snapshot ? "1" : "0"}" data-confirm="${snapshot ? tr("Rewind chat & restore files to before this message?", "Voltar conversa e arquivos para antes desta mensagem?") : tr("Rewind chat to before this message?", "Voltar conversa para antes desta mensagem?")}" title="${tr("Rewind conversation (and files if snapshotted) to before this message", "Voltar conversa e arquivos para antes desta mensagem")}">↺ ${tr("Rewind", "Voltar")}</button>
+        <button class="msg-act-btn" data-act="fork-msg" data-msg-id="${esc(msgId)}" title="${tr("Fork conversation from this point", "Ramificar conversa a partir deste ponto")}">⑂ ${tr("Fork", "Fork")}</button>
+      </span>`
+    : snapshot
+      ? `<button class="msg-act-btn danger undo-turn" data-act="rollback" data-tree="${esc(snapshot)}" data-confirm="${tr("Restore files?", "Restaurar os arquivos?")}" title="${tr("Restore workspace files to before this message", "Volta os arquivos do projeto para antes desta mensagem")}">↶ ${tr("Undo", "Desfazer")}</button>`
+      : "";
+  return `<div class="msg-user-pill">${modeTag}${body}${imgs}</div>${turnActions}${extra}`;
 }
 
 function renderTimeline() {
@@ -668,21 +794,30 @@ function renderTimeline() {
   msgs.forEach((m, i) => {
     if (m.role === "user") {
       turns++;
-      html += `<div class="msg-user-wrap" id="turn-${turns}">${userBubble(m.content, m.snapshot)}</div>`;
+      html += `<div class="msg-user-wrap" id="turn-${turns}">${userBubble(m.content, m.snapshot, "", m.id, m.images || [], m.mode || "")}</div>`;
     } else if (m.role === "assistant") {
       const isLast = i === msgs.length - 1;
       const attempts = isLast ? sess.attempts || [] : [];
       const trace = (state.traces.get(m.id) || []).map(segmentHtml).join("");
+      const planCta = m.mode === "plan" && isLast && !activeRun()
+        ? `<div class="plan-card-cta">
+            <span class="badge plan-badge mono">PLAN MODE</span>
+            <span class="muted-xs">${tr("Read-only plan ready for review.", "Plano somente leitura pronto para revisão.")}</span>
+            <button type="button" class="btn btn-primary sm" data-act="approve-plan">${tr("Approve & Execute Plan", "Aprovar e Executar Plano")}</button>
+          </div>`
+        : "";
       html += `<div class="msg-assistant">
         ${trace}
         ${m.content.trim() ? `<div class="md-body">${renderMarkdown(m.content)}</div>` : ""}
         ${imagesHtml(m.images)}
+        ${planCta}
         ${attempts.length ? `<details class="turn-trace"><summary>▸ <span class="mono">${esc(sess.failover_timeline)}</span></summary>
           <div class="turn-trace-body">${attempts
-            .map((a) => `<div class="mono">[${esc(a.status)}] ${esc(a.worker_id)} (${esc(a.model)}) · ${(a.elapsed_ms / 1000).toFixed(1)}s · ${a.prompt_tokens + a.completion_tokens} tok${a.error_message ? ` — ${esc(a.error_message)}` : ""}</div>`)
+            .map((a) => `<div class="mono">[${esc(a.status)}] ${esc(a.worker_id)} (${esc(a.model)}) · ${(a.elapsed_ms / 1000).toFixed(1)}s · ${a.prompt_tokens + a.completion_tokens} tok${a.cache_read_tokens > 0 ? ` (${a.cache_read_tokens} cached)` : ""}${a.error_message ? ` — ${esc(a.error_message)}` : ""}</div>`)
             .join("")}</div></details>` : ""}
         ${m.content.trim() ? `<div class="msg-actions">
           <button class="msg-act-btn" data-act="copy-message" data-idx="${i}">${tr("Copy", "Copiar")}</button>
+          ${m.id ? `<button class="msg-act-btn" data-act="fork-msg" data-msg-id="${esc(m.id)}" title="${tr("Fork conversation from this reply", "Ramificar conversa a partir desta resposta")}">⑂ ${tr("Fork", "Fork")}</button>` : ""}
           ${m.worker ? `<span class="mono">${esc(m.worker)}</span>` : ""}
           ${m.cost_usd > 0 ? `<span class="cost-pill mono" title="${tr("Estimated API cost for this reply", "Custo estimado de API desta resposta")}">${formatUsd(m.cost_usd)}</span>` : ""}
           ${m.worker === "swarm" ? `<button class="msg-act-btn" data-act="open-colony">${tr("Open Bat Swarm", "Abrir Colônia Swarm")}</button>` : ""}
@@ -748,6 +883,7 @@ const getActionLabel = (action) => ({
   todo_write: tr("Update checklist", "Atualizar checklist"),
   launch_swarm: tr("Launch Bat Swarm", "Iniciar Colônia Swarm"),
   generate_image: tr("Generate image", "Gerar imagem"),
+  budget_limit: tr("Session budget limit", "Teto de orçamento da sessão"),
   external_directory: tr("Access outside project", "Acessar fora do projeto"),
 })[action] || action;
 
@@ -775,6 +911,7 @@ function renderApprovals() {
         <button class="btn btn-primary" data-act="approve" data-decision="once">${tr("Allow once", "Permitir 1x")}</button>
       </div>`;
     box.appendChild(el);
+    notifyUser(tr("Sweat Harness — Approval needed", "Sweat Harness — Aprovação necessária"), `${getActionLabel(a.action)}: ${a.resource}`, "ask");
     $("timeline-scroll").scrollTop = $("timeline-scroll").scrollHeight;
   }
   scheduleLive();
@@ -795,14 +932,21 @@ function renderOverview() {
   const ctx = state.latestContext;
   const total = sess ? (sess.total_prompt_tokens || 0) + (sess.total_completion_tokens || 0) : 0;
   const sessCost = sess ? Number(sess.total_cost_usd || 0) : 0;
+  const cacheRead = sess ? Number(sess.total_cache_read_tokens || 0) : 0;
+  const cacheSaved = sess ? Number(sess.total_cache_saved_usd || 0) : 0;
+  const promptTotal = sess ? Number(sess.total_prompt_tokens || 0) : 0;
+  const cacheHitPct = promptTotal > 0 ? Math.min(100, Math.round((cacheRead / promptTotal) * 100)) : 0;
   $("insp-tokens-badge").textContent = total > 9999 ? `${Math.round(total / 1000)}k` : total;
   const costRow = sessCost > 0
     ? `<div class="ctx-bucket-row mono"><span><i class="dot" style="background:#4ade80"></i>${tr("API Spend (this chat)", "Gasto de API (esta conversa)")}</span><span class="cost-pill">${formatUsd(sessCost)}</span></div>`
     : "";
+  const cacheRow = cacheRead > 0
+    ? `<div class="ctx-bucket-row mono"><span><i class="dot" style="background:#34d399"></i>${tr("Prompt Cache Hits", "Acertos de Cache")}</span><span class="cache-pill">${cacheHitPct}%${cacheSaved >= 0.001 ? ` · -${formatUsd(cacheSaved)}` : ""}</span></div>`
+    : "";
   if (!ctx) {
     $("xray-pct").textContent = sessCost > 0 ? formatUsd(sessCost) : "";
     $("xray-bar").innerHTML = "";
-    $("xray-buckets").innerHTML = `${costRow}<div class="muted-xs">${tr("Send a message to measure tokens by category.", "Envie uma mensagem para medir tokens por categoria.")}</div>`;
+    $("xray-buckets").innerHTML = `${costRow}${cacheRow}<div class="muted-xs">${tr("Send a message to measure tokens by category.", "Envie uma mensagem para medir tokens por categoria.")}</div>`;
     return;
   }
   const colors = ["#7AB7FF", "#5EEAD4", "#C4A5FF", "#FBBF24", "#F0445E"];
@@ -814,7 +958,7 @@ function renderOverview() {
   $("xray-buckets").innerHTML =
     ctx.buckets
       .map((b, i) => `<div class="ctx-bucket-row mono"><span><i class="dot" style="background:${colors[i % 5]}"></i>${esc(b.label)}</span><span>${b.tokens}</span></div>`)
-      .join("") + costRow;
+      .join("") + costRow + cacheRow;
 }
 
 function renderDiffPanel() {
@@ -1009,12 +1153,16 @@ async function startChat(job, sessionId) {
 }
 
 function chatJob(prompt, extra = {}) {
+  const modeVal = ($("composer-mode") && $("composer-mode").value) || "ask";
+  const images = (state.pendingImages || []).map((i) => i.path);
   return {
     prompt,
     typed: prompt,
     profile: $("composer-profile").value || "default-coder",
     worker: $("composer-worker").value || "",
-    auto_approve: $("composer-mode").value === "turbo",
+    auto_approve: modeVal === "turbo",
+    mode: modeVal === "plan" ? "plan" : undefined,
+    images,
     ...extra,
   };
 }
@@ -1114,6 +1262,25 @@ async function rollback(tree) {
 async function runCommand(cmd, arg) {
   switch (cmd) {
     case "/new": return newThread();
+    case "/plan": {
+      if ($("composer-mode")) {
+        $("composer-mode").value = "plan";
+        prefs.set("mode", "plan");
+        autoSizePill($("composer-mode"));
+        syncComposerModeVisual();
+      }
+      if (arg) return submitChat(chatJob(arg, { mode: "plan" }));
+      toast(tr("Plan Mode enabled (read-only)", "Modo Plano ativado (somente leitura)"));
+      return;
+    }
+    case "/fork": {
+      if (!state.session) return toast(tr("No active conversation", "Nenhuma conversa ativa"), "", false);
+      const { session } = await api("/api/sessions/fork", { body: { session_id: state.session.id } });
+      await loadSessions();
+      await openThread(session.id);
+      toast(tr("Conversation forked", "Conversa ramificada"), session.title);
+      return;
+    }
     case "/harness": return openForge();
     case "/models": return openSettings("workers");
     case "/keys": return openSettings("keys");
@@ -1145,7 +1312,8 @@ async function runCommand(cmd, arg) {
 async function sendComposer() {
   const input = $("composer-input");
   const raw = input.value.trim();
-  if (!raw) return;
+  const hasImages = (state.pendingImages || []).length > 0;
+  if (!raw && !hasImages) return;
   hideSlash();
   const cmd = raw.match(/^(\/[a-z]+)(?:\s+([\s\S]*))?$/i);
   input.value = "";
@@ -1160,7 +1328,10 @@ async function sendComposer() {
     return;
   }
   const picked = await resolvePickedModel();
-  submitChat(chatJob(raw, picked ? { worker: picked } : {}));
+  const job = chatJob(raw || tr("Analyze the attached image(s).", "Analise a(s) imagem(ns) anexada(s)."), picked ? { worker: picked } : {});
+  state.pendingImages = [];
+  renderAttachments();
+  submitChat(job);
 }
 
 async function stopRun() {
@@ -1210,7 +1381,64 @@ function exportConversationMarkdown() {
 
 Object.assign(actions, {
   "open-settings": (el) => openSettings(el.dataset.tab),
-  "open-thread": (el) => openThread(el.dataset.id),
+  "open-thread": (el) => {
+    unreadDone.delete(el.dataset.id);
+    return openThread(el.dataset.id);
+  },
+  "pin-thread": async (el, ev) => {
+    if (ev) ev.stopPropagation();
+    const id = el.dataset.id;
+    const pinned = el.dataset.pinned !== "1";
+    await api("/api/sessions/pin", { body: { session_id: id, pinned } });
+    await loadSessions();
+  },
+  "rewind-msg": async (el) => {
+    if (!state.session) return;
+    const msgId = el.dataset.msgId;
+    const restoreFiles = el.dataset.hasSnap === "1";
+    const res = await api("/api/sessions/rewind", {
+      body: { session_id: state.session.id, message_id: msgId, restore_files: restoreFiles },
+    });
+    if (res.prompt) {
+      $("composer-input").value = res.prompt;
+      autoResize();
+      $("composer-input").focus();
+    }
+    if (res.images && res.images.length) {
+      state.pendingImages = res.images.map((p) => ({ path: p, name: p.split(/[\\/]/).pop() || "image" }));
+      renderAttachments();
+    }
+    await Promise.allSettled([loadSession(), loadSessions(), loadFilesAndDiff()]);
+    toast(
+      tr("Conversation rewound", "Conversa restaurada"),
+      restoreFiles && res.restored_files && res.restored_files.length
+        ? tr(`${res.restored_files.length} file(s) restored`, `${res.restored_files.length} arquivo(s) restaurado(s)`)
+        : tr("Edit and resend your prompt.", "Edite e reenvie seu prompt.")
+    );
+  },
+  "fork-msg": async (el) => {
+    if (!state.session) return;
+    const { session } = await api("/api/sessions/fork", {
+      body: { session_id: state.session.id, message_id: el.dataset.msgId || undefined },
+    });
+    await loadSessions();
+    await openThread(session.id);
+    toast(tr("Conversation forked", "Conversa ramificada"), session.title);
+  },
+  "approve-plan": () => {
+    if ($("composer-mode")) {
+      $("composer-mode").value = "ask";
+      prefs.set("mode", "ask");
+      autoSizePill($("composer-mode"));
+      syncComposerModeVisual();
+    }
+    submitChat(chatJob(tr("Approved. Execute the plan above step by step.", "Aprovado. Execute o plano acima passo a passo."), { mode: undefined, auto_approve: false }));
+  },
+  "remove-attachment": (el) => {
+    const idx = Number(el.dataset.idx);
+    state.pendingImages.splice(idx, 1);
+    renderAttachments();
+  },
   "rename-thread": async (el, ev) => {
     if (ev) ev.stopPropagation();
     const id = el.dataset.id;
@@ -1606,7 +1834,59 @@ $("composer-worker").addEventListener("change", (e) => { prefs.set("worker", e.t
 $("composer-profile").addEventListener("change", (e) => { prefs.set("profile", e.target.value); autoSizePill(e.target); });
 $("composer-model").addEventListener("change", (e) => { prefs.set("model", e.target.value); autoSizePill(e.target); });
 $("composer-mode").value = prefs.get("mode", "ask");
-$("composer-mode").addEventListener("change", (e) => { prefs.set("mode", e.target.value); autoSizePill(e.target); });
+syncComposerModeVisual();
+$("composer-mode").addEventListener("change", (e) => {
+  prefs.set("mode", e.target.value);
+  autoSizePill(e.target);
+  syncComposerModeVisual();
+});
+renderAlertBtn();
+click("btn-toggle-alerts", async () => {
+  const next = !alertsEnabled();
+  prefs.set("alerts", next ? "1" : "0");
+  renderAlertBtn();
+  if (next && "Notification" in window && Notification.permission === "default") {
+    try { await Notification.requestPermission(); } catch {}
+  }
+  toast(next ? tr("Alerts enabled", "Alertas ativados") : tr("Alerts muted", "Alertas silenciados"));
+});
+click("btn-attach-image", () => $("composer-file-input") && $("composer-file-input").click());
+if ($("composer-file-input")) {
+  $("composer-file-input").addEventListener("change", async (e) => {
+    for (const f of [...(e.target.files || [])]) {
+      await uploadImageFile(f).catch((err) => toast(tr("Attachment error", "Erro ao anexar"), err.message, false));
+    }
+    e.target.value = "";
+  });
+}
+$("composer-input").addEventListener("paste", async (e) => {
+  const items = [...((e.clipboardData && e.clipboardData.items) || [])];
+  const imgs = items.filter((it) => it.kind === "file" && it.type.startsWith("image/"));
+  if (!imgs.length) return;
+  e.preventDefault();
+  for (const it of imgs) {
+    const f = it.getAsFile();
+    if (f) await uploadImageFile(f).catch((err) => toast(tr("Paste image failed", "Falha ao colar imagem"), err.message, false));
+  }
+});
+if ($("composer-box")) {
+  $("composer-box").addEventListener("dragover", (e) => {
+    if ([...(e.dataTransfer.types || [])].includes("Files")) {
+      e.preventDefault();
+      $("composer-box").classList.add("drag-over");
+    }
+  });
+  $("composer-box").addEventListener("dragleave", () => $("composer-box").classList.remove("drag-over"));
+  $("composer-box").addEventListener("drop", async (e) => {
+    $("composer-box").classList.remove("drag-over");
+    const files = [...((e.dataTransfer && e.dataTransfer.files) || [])].filter((f) => f.type.startsWith("image/"));
+    if (!files.length) return;
+    e.preventDefault();
+    for (const f of files) {
+      await uploadImageFile(f).catch((err) => toast(tr("Drop image failed", "Falha ao soltar imagem"), err.message, false));
+    }
+  });
+}
 document.querySelectorAll(".quick-chip").forEach((el) => (el.dataset.act = "quick"));
 document.querySelectorAll(".insp-row").forEach((r) => r.addEventListener("click", () => selectPanel(r.dataset.panel)));
 

@@ -313,6 +313,7 @@ const PANES = {
         ${apiModels.length ? `<div class="group-label">${tr("API key model (uses router key)", "Modelo via API key (pago, usa a chave do router)")}</div><div class="mini-list">${apiModels.slice(0, 24).map(([v, label]) => `<button class="file-row mono" data-act="add-model-to-chain" data-pick="${encodeURIComponent(v)}" title="${tr("Create worker and add to failover", "Criar worker e adicionar ao failover")}">+ ${esc(label)}</button>`).join("")}</div>` : ""}
         ${check("include_git_diff", tr("Attach current git diff when handing off to the next worker", "Enviar o git diff atual ao próximo worker"), f.include_git_diff !== false, 'data-change="routing-flag"')}
         <label class="inline-field">${tr("Extra retries per API worker", "Tentativas extras por worker de API")} <input type="number" min="0" max="10" value="${f.max_retries ?? 1}" data-change="routing-retries" /></label>
+        <label class="inline-field">${tr("Session API budget guardrail (USD, 0 = unlimited)", "Teto de gasto por sessão (USD, 0 = ilimitado)")} <input type="number" min="0" max="500" step="0.25" value="${r.max_session_usd ?? 0}" data-change="routing-budget" /></label>
       </div>`;
   },
 
@@ -798,6 +799,10 @@ Object.assign(actions, {
   "chain-add": (el) => el.value && setRouting({ default_chain: [...chainNow(), el.value] }),
   "routing-flag": (el) => setRouting({ [el.name]: el.checked }),
   "routing-retries": (el) => setRouting({ max_retries: Number(el.value) || 0 }),
+  "routing-budget": (el) => {
+    const v = Number(el.value);
+    return setRouting({ max_session_usd: Number.isFinite(v) && v > 0 ? v : null });
+  },
   "routing-role": (el) => setRouting({ [el.dataset.role]: el.value || null }),
   "edit-image": (el) => editImage(el.dataset.id),
   "toggle-image": (el) => commit("/api/config/image-worker", { id: el.dataset.id, enabled: el.checked }),

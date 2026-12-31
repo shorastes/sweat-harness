@@ -73,6 +73,9 @@ pub struct SessionMessage {
     /// Workspace snapshot taken before a user message was processed; "undo" goes back to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
+    /// Optional message mode tag (e.g. "plan" for read-only architectural plans).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     #[serde(default)]
     pub tokens_est: u64,
     #[serde(default)]
@@ -95,6 +98,10 @@ pub struct WorkerAttempt {
     pub elapsed_ms: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     #[serde(default)]
     pub cost_usd: f64,
 }
@@ -123,7 +130,13 @@ pub struct SessionRecord {
     #[serde(default)]
     pub total_completion_tokens: u64,
     #[serde(default)]
+    pub total_cache_read_tokens: u64,
+    #[serde(default)]
+    pub total_cache_saved_usd: f64,
+    #[serde(default)]
     pub total_cost_usd: f64,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +204,8 @@ impl HarnessStore {
             .map_err(|e| format!("failed to create snapshots dir: {}", e))?;
         fs::create_dir_all(root.join("tool-outputs"))
             .map_err(|e| format!("failed to create tool-outputs dir: {}", e))?;
+        fs::create_dir_all(root.join("attachments"))
+            .map_err(|e| format!("failed to create attachments dir: {}", e))?;
         let (events_tx, _) = broadcast::channel(8192);
         Ok(Self {
             root,
@@ -511,7 +526,10 @@ mod tests {
             snapshots: vec![],
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
+            total_cache_read_tokens: 0,
+            total_cache_saved_usd: 0.0,
             total_cost_usd: 0.0,
+            pinned: false,
         };
         store.save_session(&sess).unwrap();
 

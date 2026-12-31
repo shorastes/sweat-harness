@@ -429,6 +429,8 @@ async fn main() -> ExitCode {
                 smart_route: true,
                 max_steps: 0, // unlimited until done or Ctrl+C
                 delivery: InboxDelivery::Input,
+                plan_mode: false,
+                images: vec![],
             };
             match run_session_turn(&ctx, &manifest, &flags.workdir, opts).await {
                 Ok(res) => {

@@ -254,9 +254,12 @@ pub struct RoutingConfig {
     /// Instruction profile every new conversation starts with (chosen in the Setup).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_profile: Option<String>,
-    /// "ask" | "turbo": the composer mode the app opens with.
+    /// "plan" | "ask" | "turbo": the composer mode the app opens with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_mode: Option<String>,
+    /// Optional per-session USD spend guardrail for API-key workers (None or <= 0 = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_session_usd: Option<f64>,
     /// Keys written by other Sweat tools; kept verbatim when the file is saved.
     #[serde(flatten)]
     pub extra: Extra,
@@ -276,6 +279,7 @@ impl Default for RoutingConfig {
             configured: false,
             default_profile: None,
             default_mode: None,
+            max_session_usd: None,
             extra: Extra::new(),
         }
     }

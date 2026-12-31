@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -5,12 +6,13 @@ use std::path::Path;
 use crate::config::HarnessManifest;
 use crate::context::{
     analyze_context_usage, build_workspace_environment_context, compact_messages, estimate_tokens,
-    load_dynamic_context, ContextUsageReport, DEFAULT_CONTEXT_WINDOW,
+    load_dynamic_context, offload_large_tool_output, prune_old_tool_results, ContextUsageReport,
+    DEFAULT_CONTEXT_WINDOW,
 };
 use crate::forge::resolve_profile_prompt;
 use crate::handoff;
 use crate::providers::{execute_chain_with_failover, ChainRequest};
-use crate::run_ctx::RunCtx;
+use crate::run_ctx::{Approver, Decision, RunCtx};
 use crate::snapshot::capture_snapshot;
 use crate::store::{
     new_id, now_epoch_ms, InboxDelivery, SessionMessage, SessionRecord, WorkerAttempt,
@@ -26,6 +28,10 @@ pub struct RunSessionOptions {
     pub smart_route: bool,
     pub max_steps: usize,
     pub delivery: InboxDelivery,
+    #[serde(default)]
+    pub plan_mode: bool,
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +59,46 @@ fn generated_image(tr: &ToolCallResult) -> Vec<String> {
         .ok()
         .and_then(|v| v["output_path"].as_str().map(|s| vec![s.to_string()]))
         .unwrap_or_default()
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+fn encode_user_message_wire(m: &SessionMessage) -> Value {
+    if m.images.is_empty() {
+        return json!({ "role": "user", "content": m.content });
+    }
+    const MAX_VISION_BYTES: usize = 8 * 1024 * 1024;
+    let mut parts = vec![json!({ "type": "text", "text": m.content })];
+    for p in &m.images {
+        if let Ok(bytes) = std::fs::read(p) {
+            if bytes.len() <= MAX_VISION_BYTES {
+                if let Some(mime) = detect_image_mime(&bytes) {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": format!("data:{};base64,{}", mime, b64) }
+                    }));
+                }
+            }
+        }
+    }
+    if parts.len() == 1 {
+        json!({ "role": "user", "content": m.content, "_sweat_images": m.images })
+    } else {
+        json!({ "role": "user", "content": parts, "_sweat_images": m.images })
+    }
 }
 
 /// Transcript in OpenAI wire format. Tool results are only valid right after the assistant message
@@ -104,6 +150,7 @@ fn to_wire(messages: &[SessionMessage]) -> Vec<Value> {
             }
             // A system message after the first position is rejected by several providers.
             "system" => out.push(json!({ "role": "user", "content": m.content })),
+            "user" => out.push(encode_user_message_wire(m)),
             _ => out.push(json!({ "role": m.role, "content": m.content })),
         }
     }
@@ -142,6 +189,9 @@ pub async fn run_session_turn(
         .unwrap_or_else(|| new_id("sess"));
     let mut ctx = ctx.clone();
     ctx.session_id = Some(session_id.clone());
+    if opts.plan_mode {
+        ctx.read_only = true;
+    }
     let ctx = &ctx;
     let mut session = store.load_session(&session_id).unwrap_or_else(|_| SessionRecord {
         id: session_id.clone(),
@@ -158,7 +208,10 @@ pub async fn run_session_turn(
         snapshots: vec![],
         total_prompt_tokens: 0,
         total_completion_tokens: 0,
+        total_cache_read_tokens: 0,
+        total_cache_saved_usd: 0.0,
         total_cost_usd: 0.0,
+        pinned: false,
     });
     session.status = "running".into();
     if session.messages.is_empty() && matches!(session.title.as_str(), "" | "Nova conversa" | "New conversation") {
@@ -178,6 +231,8 @@ pub async fn run_session_turn(
         id: new_id("msg"),
         role: "user".into(),
         content: opts.prompt.clone(),
+        images: opts.images.clone(),
+        mode: if opts.plan_mode { Some("plan".into()) } else { None },
         tokens_est: estimate_tokens(&opts.prompt),
         created_at_ms: now_epoch_ms(),
         ..Default::default()
@@ -204,11 +259,16 @@ pub async fn run_session_turn(
     let base_system = resolve_profile_prompt(&opts.profile);
     let env_ctx = build_workspace_environment_context(workdir);
     let injected = load_dynamic_context(manifest, &opts.prompt, 6);
-    let full_system = if injected.system_appendix.is_empty() {
+    let mut full_system = if injected.system_appendix.is_empty() {
         format!("{}\n\n{}", base_system, env_ctx)
     } else {
         format!("{}\n\n{}\n{}", base_system, env_ctx, injected.system_appendix)
     };
+    if opts.plan_mode {
+        full_system.push_str(
+            "\n\n<plan-mode>\nYou are currently in PLAN MODE (strictly read-only).\n- Explore the workspace freely with read/list_dir/glob/grep/git_status/git_diff.\n- Do NOT edit files, write files, delete files, or run mutating shell commands.\n- Produce a clear, structured implementation plan with numbered steps, exact files to modify, key risks, and verification commands.\n- The user will review your plan and click 'Approve & Execute' to switch into execution mode.\n</plan-mode>",
+        );
+    }
 
     let mut tools = builtin_tool_schemas(manifest.mcp_gateway.enable_image_tool);
     // Read-only turns (reviews, plans) must not start agents that edit.
@@ -265,7 +325,40 @@ pub async fn run_session_turn(
     }
 
     let mut step = 0usize;
+    let mut budget_override = false;
     loop {
+        if let Some(cap) = manifest.routing.max_session_usd.filter(|v| v.is_finite() && *v > 0.0) {
+            if session.total_cost_usd >= cap && !budget_override {
+                let msg = format!(
+                    "Esta sessão já gastou ${:.4} em API, atingindo o teto configurado de ${:.2}. Permitir continuar?",
+                    session.total_cost_usd, cap
+                );
+                let allowed = if matches!(ctx.approver, Approver::None) {
+                    false
+                } else {
+                    ctx.ask("budget_limit", &format!("${:.2}", cap), &msg).await != Decision::Deny
+                };
+                if allowed {
+                    budget_override = true;
+                } else {
+                    status = "budget_paused".into();
+                    exit_code = 1;
+                    final_output = format!(
+                        "**Orçamento de sessão atingido (${:.4} / ${:.2}).** Aumente `max_session_usd` nas configurações ou aprove para continuar.",
+                        session.total_cost_usd, cap
+                    );
+                    session.messages.push(SessionMessage {
+                        id: new_id("msg"),
+                        role: "assistant".into(),
+                        content: final_output.clone(),
+                        tokens_est: estimate_tokens(&final_output),
+                        created_at_ms: now_epoch_ms(),
+                        ..Default::default()
+                    });
+                    break;
+                }
+            }
+        }
         if let Some(limit) = step_limit {
             if step >= limit {
                 status = "max_steps".into();
@@ -285,14 +378,32 @@ pub async fn run_session_turn(
                 break;
             }
         }
-        // 4. Context X-Ray & Auto-Compaction before step
-        let usage = analyze_context_usage(
+        // 4. Context X-Ray, Stage-2.5 Tool-Result Pruning & Auto-Compaction before step
+        let mut usage = analyze_context_usage(
             &full_system,
             &injected,
             tool_schemas_chars,
             &session.messages,
             context_window,
         );
+        if usage.utilization_pct >= 72.0 {
+            let (pruned_msgs, pruned_count) = prune_old_tool_results(&session.messages, 8);
+            if pruned_count > 0 {
+                session.messages = pruned_msgs;
+                store.emit(
+                    "session.pruned",
+                    Some(session_id.clone()),
+                    json!({ "step": step + 1, "pruned_tools": pruned_count }),
+                );
+                usage = analyze_context_usage(
+                    &full_system,
+                    &injected,
+                    tool_schemas_chars,
+                    &session.messages,
+                    context_window,
+                );
+            }
+        }
         if usage.needs_compaction {
             let target = context_window.saturating_sub(usage.reserve_tokens);
             session.messages = compact_messages(&session.messages, target);
@@ -330,6 +441,8 @@ pub async fn run_session_turn(
         timeline = outcome.timeline.clone();
         session.total_prompt_tokens += outcome.prompt_tokens;
         session.total_completion_tokens += outcome.completion_tokens;
+        session.total_cache_read_tokens += outcome.cache_read_tokens;
+        session.total_cache_saved_usd += outcome.cache_saved_usd;
         session.total_cost_usd += outcome.cost_usd;
 
         if !outcome.succeeded {
@@ -380,6 +493,11 @@ pub async fn run_session_turn(
             id: new_id("msg"),
             role: "assistant".into(),
             content: outcome.output.clone(),
+            mode: if opts.plan_mode && outcome.tool_calls.is_empty() {
+                Some("plan".into())
+            } else {
+                None
+            },
             tokens_est: estimate_tokens(&outcome.output),
             cost_usd: outcome.cost_usd,
             created_at_ms: now_epoch_ms(),
@@ -443,13 +561,20 @@ pub async fn run_session_turn(
         let mut sig_parts = Vec::with_capacity(outcome.tool_calls.len());
         for (tc, tr) in outcome.tool_calls.iter().zip(step_results.into_iter()) {
             sig_parts.push(format!("{}:{}", tc.name, tc.arguments));
+            let stored_output = offload_large_tool_output(
+                store.root(),
+                &session_id,
+                &tc.id,
+                &tc.name,
+                &tr.output,
+            );
             session.messages.push(SessionMessage {
                 id: new_id("msg"),
                 role: "tool".into(),
-                content: tr.output.clone(),
+                content: stored_output.clone(),
                 tool_name: Some(tc.name.clone()),
                 tool_call_id: Some(tc.id.clone()),
-                tokens_est: estimate_tokens(&tr.output),
+                tokens_est: estimate_tokens(&stored_output),
                 created_at_ms: now_epoch_ms(),
                 images: generated_image(&tr),
                 ..Default::default()
