@@ -20,7 +20,7 @@ use crate::cli_detect::{detect_all, known_ids, worker_for};
 use crate::config::{
     default_image_workers, edit_manifest, ensure_ollama_router, expand_tilde, global_manifest_path,
     load_manifest, manifest_defines, replace_worker_refs, resolve_manifest_path, scrub_backup,
-    HarnessManifest, ImageWorkerConfig, PermissionConfig, RouterConfig, WorkerConfig,
+    HarnessManifest, HookConfig, ImageWorkerConfig, PermissionConfig, RouterConfig, WorkerConfig,
 };
 use crate::context::{compact_messages, estimate_tokens, DEFAULT_CONTEXT_WINDOW};
 use crate::forge::{
@@ -746,6 +746,66 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
                 "ok": true, "branch": git(&["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
                 "changed": changed, "diff": capture_workspace_git_diff(&workdir, 256 * 1024)
             })
+        }
+        ("POST", "/api/git/revert-file") => {
+            let rel = required(body, "path")?;
+            git_revert_single_file(&workdir, &rel).map_err(bad)?
+        }
+        ("POST", "/api/git/commit") => {
+            let message = required(body, "message")?;
+            let files = string_list(&body["files"]);
+            git_commit_changes(&workdir, &message, &files).map_err(bad)?
+        }
+        ("GET", "/api/mcp/tools") => {
+            let srv = q("server");
+            let query = q("q");
+            let servers: Vec<Value> = crate::mcp_client::active_mcp_servers(&manifest)
+                .into_iter()
+                .map(|s| json!({
+                    "id": s.id,
+                    "transport": if s.url.as_deref().is_some_and(|u| !u.trim().is_empty()) { "http" } else { "stdio" },
+                    "description": s.description
+                }))
+                .collect();
+            let (tools, warnings) = crate::mcp_client::list_active_mcp_tools(
+                &manifest,
+                &workdir,
+                if srv.is_empty() { None } else { Some(srv.as_str()) },
+                if query.is_empty() { None } else { Some(query.as_str()) },
+            )
+            .await;
+            json!({ "ok": true, "servers": servers, "tools": tools, "warnings": warnings })
+        }
+        ("POST", "/api/hooks/test") => {
+            let hook = if let Some(id) = opt_text(body, "id") {
+                manifest
+                    .hooks
+                    .iter()
+                    .find(|h| h.id == id)
+                    .cloned()
+                    .ok_or_else(|| (404, format!("hook '{}' não encontrado", id)))?
+            } else {
+                HookConfig {
+                    id: opt_text(body, "name").unwrap_or_else(|| "test-hook".into()),
+                    event: opt_text(body, "event").unwrap_or_else(|| "PostEdit".into()),
+                    matcher: opt_text(body, "matcher").unwrap_or_else(|| "*".into()),
+                    command: required(body, "command")?,
+                    enabled: true,
+                    timeout_ms: body["timeout_ms"].as_u64(),
+                }
+            };
+            let cancel = crate::run_ctx::CancelToken::new();
+            let exec = crate::hooks::run_single_hook(
+                &hook,
+                &hook.event,
+                "test",
+                "",
+                &workdir,
+                &json!({ "test": true }),
+                &cancel,
+            )
+            .await;
+            json!({ "ok": exec.exit_code == Some(0), "execution": exec })
         }
         ("POST", "/api/shell") => {
             let cmd = required(body, "command")?;
@@ -2131,6 +2191,54 @@ async fn config_api(state: &ServerState, req: &Request, body: &Value) -> Result<
             json!({ "ok": true })
         }
 
+        // ---- Lifecycle Hooks ----
+        ("GET", "/api/config/hooks") => json!({
+            "ok": true,
+            "hooks": manifest.hooks,
+            "presets": crate::hooks::hook_presets()
+        }),
+        ("POST", "/api/config/hook") => {
+            let id = required(body, "id")?;
+            valid_id(&id)?;
+            let event = required(body, "event")?;
+            if !matches!(event.as_str(), "PreToolUse" | "PostToolUse" | "PostEdit" | "Stop") {
+                return Err(bad("event deve ser PreToolUse, PostToolUse, PostEdit ou Stop"));
+            }
+            let command = required(body, "command")?;
+            let matcher = opt_text(body, "matcher").unwrap_or_else(|| "*".into());
+            let enabled = body["enabled"].as_bool().unwrap_or(true);
+            let timeout_ms = body["timeout_ms"].as_u64().filter(|&n| n >= 1_000);
+            let hook = HookConfig { id: id.clone(), event, matcher, command, enabled, timeout_ms };
+            let path = state.owner_of(|m| m.hooks.iter().any(|h| h.id == id)).await;
+            state
+                .edit(&path, |own, _| {
+                    if let Some(slot) = own.hooks.iter_mut().find(|h| h.id == id) {
+                        *slot = hook;
+                    } else {
+                        own.hooks.push(hook);
+                    }
+                    Ok(())
+                })
+                .await?;
+            json!({ "ok": true, "id": id })
+        }
+        ("DELETE", "/api/config/hook") => {
+            let id = q("id");
+            let path = state.owner_of(|m| m.hooks.iter().any(|h| h.id == id)).await;
+            state
+                .edit(&path, |own, _| {
+                    let before = own.hooks.len();
+                    own.hooks.retain(|h| h.id != id);
+                    if own.hooks.len() == before {
+                        Err("hook não encontrado".into())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await?;
+            json!({ "ok": true })
+        }
+
         // ---- Image providers ----
         ("POST", "/api/config/image-worker") => {
             let id = required(body, "id")?;
@@ -2490,6 +2598,101 @@ fn collect_files_rec(dir: &Path, root: &Path, limit: usize, out: &mut Vec<Value>
             }
         }
     }
+}
+
+fn git_revert_single_file(workdir: &Path, rel: &str) -> Result<Value, String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() || trimmed.contains("..") || Path::new(trimmed).is_absolute() {
+        return Err("caminho inválido para reversão".into());
+    }
+    let full = workdir.join(trimmed);
+    let root = fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    if let Ok(canon) = fs::canonicalize(&full) {
+        if !canon.starts_with(&root) {
+            return Err("recusado: caminho fora do projeto".into());
+        }
+    }
+    // Check if the file is tracked in git; if untracked (`??`), remove it cleanly.
+    let tracked = std_command("git")
+        .current_dir(workdir)
+        .args(["ls-files", "--error-unmatch", "--", trimmed])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if tracked {
+        let out = std_command("git")
+            .current_dir(workdir)
+            .args(["checkout", "HEAD", "--", trimmed])
+            .output()
+            .map_err(|e| format!("git checkout falhou: {}", e))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() { "git checkout falhou".into() } else { err });
+        }
+        Ok(json!({ "ok": true, "path": trimmed, "action": "reverted" }))
+    } else if full.is_file() {
+        fs::remove_file(&full).map_err(|e| format!("falha ao remover arquivo não rastreado: {}", e))?;
+        Ok(json!({ "ok": true, "path": trimmed, "action": "deleted_untracked" }))
+    } else {
+        Err(format!("arquivo '{}' não encontrado no git nem no disco", trimmed))
+    }
+}
+
+fn git_commit_changes(workdir: &Path, message: &str, files: &[String]) -> Result<Value, String> {
+    let msg = message.trim();
+    if msg.is_empty() {
+        return Err("informe uma mensagem de commit".into());
+    }
+    if files.is_empty() {
+        let add = std_command("git")
+            .current_dir(workdir)
+            .args(["add", "-A"])
+            .output()
+            .map_err(|e| format!("git add falhou: {}", e))?;
+        if !add.status.success() {
+            return Err(String::from_utf8_lossy(&add.stderr).trim().to_string());
+        }
+    } else {
+        let mut cmd = std_command("git");
+        cmd.current_dir(workdir).args(["add", "--"]);
+        for f in files {
+            if f.contains("..") || Path::new(f).is_absolute() {
+                return Err(format!("caminho inválido: {}", f));
+            }
+            cmd.arg(f);
+        }
+        let add = cmd.output().map_err(|e| format!("git add falhou: {}", e))?;
+        if !add.status.success() {
+            return Err(String::from_utf8_lossy(&add.stderr).trim().to_string());
+        }
+    }
+    let commit = std_command("git")
+        .current_dir(workdir)
+        .args(["commit", "-m", msg])
+        .output()
+        .map_err(|e| format!("git commit falhou: {}", e))?;
+    if !commit.status.success() {
+        let err = format!(
+            "{} {}",
+            String::from_utf8_lossy(&commit.stdout).trim(),
+            String::from_utf8_lossy(&commit.stderr).trim()
+        )
+        .trim()
+        .to_string();
+        return Err(if err.is_empty() { "nada para commitar".into() } else { err });
+    }
+    let sha = std_command("git")
+        .current_dir(workdir)
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    Ok(json!({
+        "ok": true,
+        "commit": sha,
+        "summary": String::from_utf8_lossy(&commit.stdout).trim()
+    }))
 }
 
 fn read_safe_workspace_file(workdir: &Path, rel: &str) -> Result<String, String> {
@@ -3299,6 +3502,66 @@ mod tests {
             assert_eq!(v["mime"], "image/png");
             let att_path = v["path"].as_str().unwrap();
             assert!(Path::new(att_path).exists());
+
+            let _ = fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn hooks_crud_test_and_git_revert_commit_apis_work() {
+        let _home = test_home();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(new_id("sweat_srv_p1"));
+            fs::create_dir_all(&dir).unwrap();
+            // Initialize a mini git repo for revert/commit verification
+            let git_ok = |args: &[&str]| {
+                std_command("git").current_dir(&dir).args(args).output().unwrap().status.success()
+            };
+            assert!(git_ok(&["init"]));
+            assert!(git_ok(&["config", "user.email", "test@sweat.dev"]));
+            assert!(git_ok(&["config", "user.name", "Sweat Test"]));
+            fs::write(dir.join("hello.txt"), "v1\n").unwrap();
+            assert!(git_ok(&["add", "-A"]));
+            assert!(git_ok(&["commit", "-m", "init"]));
+
+            let st = state(&dir);
+
+            // 1. Save, list, test, and delete a lifecycle hook
+            let hook_cmd = if cfg!(windows) { "Write-Output 'hook-ok'" } else { "echo hook-ok" };
+            let (s, v) = call(&st, "POST", "/api/config/hook", json!({
+                "id": "demo-check",
+                "event": "PostEdit",
+                "matcher": "*.txt",
+                "command": hook_cmd,
+                "enabled": true
+            })).await;
+            assert_eq!(s, 200, "{}", v);
+
+            let (s, v) = call(&st, "GET", "/api/config/hooks", Value::Null).await;
+            assert_eq!(s, 200);
+            assert_eq!(v["hooks"].as_array().unwrap().len(), 1);
+            assert!(!v["presets"].as_array().unwrap().is_empty());
+
+            let (s, v) = call(&st, "POST", "/api/hooks/test", json!({ "id": "demo-check" })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(v["ok"], true);
+            assert!(v["execution"]["output"].as_str().unwrap().contains("hook-ok"));
+
+            let (s, v) = call(&st, "DELETE", "/api/config/hook?id=demo-check", Value::Null).await;
+            assert_eq!(s, 200, "{}", v);
+
+            // 2. Revert single modified file
+            fs::write(dir.join("hello.txt"), "dirty\n").unwrap();
+            let (s, v) = call(&st, "POST", "/api/git/revert-file", json!({ "path": "hello.txt" })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(fs::read_to_string(dir.join("hello.txt")).unwrap().trim(), "v1");
+
+            // 3. Commit new change
+            fs::write(dir.join("hello.txt"), "v2\n").unwrap();
+            let (s, v) = call(&st, "POST", "/api/git/commit", json!({ "message": "update hello" })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert!(!v["commit"].as_str().unwrap().is_empty());
 
             let _ = fs::remove_dir_all(dir);
         });

@@ -37,6 +37,10 @@ pub struct HarnessManifest {
     #[serde(default)]
     pub image_workers: ImageWorkersSection,
 
+    /// Lifecycle hooks (`PreToolUse`, `PostToolUse`, `PostEdit`, `Stop`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<HookConfig>,
+
     /// Interop with Sweat Hub items in the same sweat.yaml
     #[serde(default)]
     pub skills: Vec<HubItemRef>,
@@ -426,6 +430,25 @@ fn default_image_output_dir() -> String {
     "./assets/images".to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookConfig {
+    pub id: String,
+    /// "PreToolUse" | "PostToolUse" | "PostEdit" | "Stop"
+    pub event: String,
+    /// Wildcard matcher against tool name or file path (e.g. "*", "shell", "*.rs", "*.ts*").
+    #[serde(default = "default_hook_matcher")]
+    pub matcher: String,
+    pub command: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+fn default_hook_matcher() -> String {
+    "*".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HubItemRef {
     pub id: String,
@@ -616,6 +639,10 @@ fn merge_global(m: &mut HarnessManifest, global: HarnessManifest) {
     inherit(&mut m.skills, global.skills, |s| s.id.clone());
     inherit(&mut m.instructions, global.instructions, |s| s.id.clone());
     inherit(&mut m.mcp_servers, global.mcp_servers, |s| s.id.clone());
+    inherit(&mut m.hooks, global.hooks, |h| h.id.clone());
+    if m.routing.max_session_usd.is_none() {
+        m.routing.max_session_usd = global.routing.max_session_usd;
+    }
     if m.image_workers.default.is_none() {
         m.image_workers.default = global.image_workers.default;
     }

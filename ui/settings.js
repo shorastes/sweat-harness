@@ -17,6 +17,7 @@ const getTabs = () => [
   ["swarm", "Swarm"],
   ["images", tr("Images", "Imagens")],
   ["permissions", tr("Permissions", "Permissões")],
+  ["hooks", "Hooks"],
   ["hub", "Sweat Hub"],
   ["system", tr("System", "Sistema")],
 ];
@@ -416,8 +417,63 @@ const PANES = {
         </summary>
           ${list.map((i) => `<div class="item-row ${i.enabled && i.applies_to_harness !== false ? "" : "off"}" data-filterable><label class="switch"><input type="checkbox" data-change="hub-toggle" data-kind="${k}" data-id="${esc(i.id)}" ${i.enabled ? "checked" : ""} aria-label="${tr("Enable", "Ativar")} ${esc(i.id)}" /><i></i></label>
             <div class="item-main"><div><span class="mono strong">${esc(i.id)}</span> ${targetBadge(i)}${k !== "mcp" && i.has_content === false ? `<span class="badge warn">${tr("no local file", "sem arquivo local")}</span>` : ""}</div><div class="muted-xs clip" title="${esc(i.description || "")}">${esc(i.description || i.command || i.url || i.source || "")}</div></div>
-            <div class="item-actions">${btn("hub-preview", tr("View", "Ver"), { kind: k, id: i.id })}</div></div>`).join("") || empty(rawList.length ? tr("No items match this status filter.", "Nenhum item neste filtro de status.") : tr("No items yet. Install from Sweat Hub.", "Nenhum item. Instale pelo Sweat Hub."))}</details>`;
+            <div class="item-actions">${k === "mcp" ? btn("hub-mcp-tools", tr("Tools", "Tools"), { id: i.id }) : ""}${btn("hub-preview", tr("View", "Ver"), { kind: k, id: i.id })}</div></div>`).join("") || empty(rawList.length ? tr("No items match this status filter.", "Nenhum item neste filtro de status.") : tr("No items yet. Install from Sweat Hub.", "Nenhum item. Instale pelo Sweat Hub."))}</details>`;
       }).join("")}</div>`;
+  },
+
+  async hooks() {
+    const { hooks, presets } = await api("/api/config/hooks");
+    const list = hooks || [];
+    const presetList = presets || [];
+    return `${section(
+      tr("Lifecycle Hooks", "Lifecycle Hooks"),
+      tr(
+        "Run shell commands automatically on PreToolUse, PostEdit, PostToolUse, or Stop. Exit 0 is silent; exit 2 blocks PreToolUse or sends feedback back to the agent so it self-corrects.",
+        "Execute comandos automaticamente em PreToolUse, PostEdit, PostToolUse ou Stop. Código 0 é silencioso; código 2 bloqueia PreToolUse ou injeta erro de volta para a IA se autocorrigir."
+      )
+    )}
+      <div class="modal-card">
+        <div class="group-label">${tr("Configured hooks", "Hooks configurados")} (${list.length})</div>
+        ${list.map((h) => `<div class="item-row ${h.enabled ? "" : "off"}">
+          <label class="switch"><input type="checkbox" data-change="hook-toggle" data-id="${esc(h.id)}" ${h.enabled ? "checked" : ""} aria-label="${tr("Enable hook", "Ativar hook")}" /><i></i></label>
+          <div class="item-main">
+            <div><span class="mono strong">${esc(h.id)}</span> <span class="badge">${esc(h.event)}</span> <span class="badge mono">${esc(h.matcher || "*")}</span></div>
+            <div class="muted-xs mono clip" title="${esc(h.command)}">${esc(h.command)}</div>
+            ${testResults.get(`hook:${h.id}`) ? `<div class="muted-xs ${testResults.get(`hook:${h.id}`).ok ? "good" : "bad"}">${esc(testResults.get(`hook:${h.id}`).summary)}</div>` : ""}
+          </div>
+          <div class="item-actions">
+            ${btn("hook-test", tr("Test", "Testar"), { id: h.id })}
+            ${btn("hook-delete", tr("Remove", "Remover"), { id: h.id, confirm: tr("Remove?", "Remover?") })}
+          </div>
+        </div>`).join("") || empty(tr("No hooks configured yet. Add a preset below or create your own.", "Nenhum hook configurado ainda. Adicione um preset abaixo ou crie o seu."))}
+      </div>
+      <div class="modal-card">
+        <div class="group-label">${tr("1-Click Presets", "Presets em 1 Clique")}</div>
+        ${presetList.map((p) => {
+          const exists = list.some((h) => h.id === p.id);
+          return `<div class="item-row">
+            <div class="item-main">
+              <div><span class="mono strong">${esc(p.id)}</span> <span class="badge">${esc(p.event)}</span> <span class="badge mono">${esc(p.matcher)}</span></div>
+              <div class="muted-xs">${esc(p.description || "")}</div>
+              <div class="muted-xs mono clip">${esc(p.command)}</div>
+            </div>
+            <div class="item-actions">${exists ? `<span class="badge ok">${tr("added", "adicionado")}</span>` : btn("hook-add-preset", tr("Add", "Adicionar"), { id: p.id, event: p.event, matcher: p.matcher, command: p.command })}</div>
+          </div>`;
+        }).join("")}
+      </div>
+      <form class="modal-card" data-form="hook-add">
+        <div class="group-label">${tr("Add Custom Hook", "Adicionar Hook Personalizado")}</div>
+        <div class="row-2">
+          ${field("ID", `<input name="id" class="mono" required placeholder="lint-on-edit" />`)}
+          ${field(tr("Event", "Evento"), `<select name="event">${options([["PostEdit", "PostEdit (after file edit)"], ["PreToolUse", "PreToolUse (before tool, exit 2 blocks)"], ["PostToolUse", "PostToolUse (after any tool)"], ["Stop", "Stop (before finishing turn)"]], "PostEdit")}</select>`)}
+        </div>
+        <div class="row-2">
+          ${field(tr("Matcher (tool or file glob)", "Matcher (tool ou glob de arquivo)"), `<input name="matcher" class="mono" value="*" placeholder="*.rs, *.ts*, shell, *" />`)}
+          ${field(tr("Timeout (ms)", "Timeout (ms)"), `<input name="timeout_ms" type="number" min="1000" max="180000" value="30000" />`)}
+        </div>
+        ${field(tr("Shell command", "Comando shell"), `<input name="command" class="mono" required placeholder="cargo check --quiet" />`)}
+        <div class="btn-row"><button type="submit" class="btn btn-primary sm">${tr("Save Hook", "Salvar Hook")}</button></div>
+      </form>`;
   },
 
   async system() {
@@ -663,6 +719,17 @@ const FORMS = {
     await loadStatus();
   },
   "forge-save": saveForge,
+  "hook-add": async (form) => {
+    const f = readForm(form);
+    await commit("/api/config/hook", {
+      id: (f.id || "").trim(),
+      event: f.event || "PostEdit",
+      matcher: (f.matcher || "*").trim(),
+      command: (f.command || "").trim(),
+      enabled: true,
+      timeout_ms: Number(f.timeout_ms) || 30000,
+    }, tr("Hook saved", "Hook salvo"));
+  },
 };
 
 document.addEventListener("submit", (ev) => {
@@ -862,6 +929,40 @@ Object.assign(actions, {
     const { kind, id } = el.dataset;
     const { content } = await api(`/api/hub/content?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`);
     openModal(`${id} (${kind})`, `<pre class="code-preview mono">${esc(content || tr("(no local content in ~/.sweat/packages/)", "(sem conteúdo em ~/.sweat/packages/)"))}</pre>`, true);
+  },
+  "hub-mcp-tools": async (el) => {
+    const id = el.dataset.id;
+    toast(tr(`Probing MCP ${id}…`, `Consultando MCP ${id}…`));
+    const res = await api(`/api/mcp/tools?server=${encodeURIComponent(id)}`);
+    const tools = res.tools || [];
+    const warns = res.warnings || [];
+    const bodyHtml = tools.length
+      ? tools.map((t) => `<div class="modal-card"><div class="mono strong">${esc(t.name)}</div><div class="muted-xs">${esc(t.description || tr("No description", "Sem descrição"))}</div></div>`).join("")
+      : empty(warns.length ? warns.join(" · ") : tr("No tools returned by this MCP server.", "Nenhuma tool retornada por este servidor MCP."));
+    openModal(`MCP Tools · ${id} (${tools.length})`, bodyHtml, true);
+  },
+  "hook-add-preset": (el) => commit("/api/config/hook", {
+    id: el.dataset.id,
+    event: el.dataset.event,
+    matcher: el.dataset.matcher,
+    command: el.dataset.command,
+    enabled: true,
+  }, tr(`Hook ${el.dataset.id} added`, `Hook ${el.dataset.id} adicionado`)),
+  "hook-toggle": async (el) => {
+    const h = ((manifest().hooks || []).find((x) => x.id === el.dataset.id));
+    if (!h) return;
+    await commit("/api/config/hook", { ...h, enabled: el.checked });
+  },
+  "hook-delete": (el) => commit(`/api/config/hook?id=${encodeURIComponent(el.dataset.id)}`, null, tr("Hook removed", "Hook removido"), "DELETE"),
+  "hook-test": async (el) => {
+    const id = el.dataset.id;
+    const res = await api("/api/hooks/test", { raw: true, body: { id } });
+    const ex = res.execution || {};
+    testResults.set(`hook:${id}`, {
+      ok: !!res.ok,
+      summary: `exit ${ex.exit_code ?? "?"} · ${ex.elapsed_ms || 0}ms${ex.output ? ` — ${ex.output.slice(0, 140)}` : ""}`,
+    });
+    await refreshSettings();
   },
   "init-project": () => commit("/api/config/init-project", {}, tr("sweat.yaml created", "sweat.yaml criado")),
   "check-update": async () => {

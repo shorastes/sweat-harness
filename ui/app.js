@@ -883,6 +883,8 @@ const getActionLabel = (action) => ({
   todo_write: tr("Update checklist", "Atualizar checklist"),
   launch_swarm: tr("Launch Bat Swarm", "Iniciar Colônia Swarm"),
   generate_image: tr("Generate image", "Gerar imagem"),
+  mcp: tr("Call MCP tool", "Chamar tool MCP"),
+  mcp_call_tool: tr("Call MCP tool", "Chamar tool MCP"),
   budget_limit: tr("Session budget limit", "Teto de orçamento da sessão"),
   external_directory: tr("Access outside project", "Acessar fora do projeto"),
 })[action] || action;
@@ -963,9 +965,21 @@ function renderOverview() {
 
 function renderDiffPanel() {
   const d = state.diff || { branch: "", changed: [], diff: "" };
+  const changed = d.changed || [];
   $("diff-branch").textContent = d.branch ? `git · ${d.branch}` : tr("no Git repository", "sem repositório Git");
+  if ($("diff-commit-bar")) $("diff-commit-bar").hidden = !d.branch || changed.length === 0;
+  if ($("diff-hint")) {
+    $("diff-hint").hidden = !(d.diff || "").trim();
+    $("diff-hint").textContent = tr("Click any diff line to send a review comment to the agent.", "Clique em qualquer linha do diff para mandar comentário ao agente.");
+  }
   $("diff-files-list").innerHTML =
-    (d.changed || []).map((c) => `<div class="file-row mono"><span class="diff-code">${esc(c.code)}</span> ${esc(c.path)}</div>`).join("") ||
+    changed.map((c) => `<div class="file-row diff-file-row mono">
+      <span class="diff-file-main" title="${esc(c.path)}"><span class="diff-code">${esc(c.code)}</span> ${esc(c.path)}</span>
+      <span class="diff-file-btns">
+        <button type="button" class="diff-mini-btn" data-act="diff-comment-file" data-path="${esc(c.path)}" title="${tr("Comment on this file to the agent", "Comentar sobre este arquivo para o agente")}">💬</button>
+        <button type="button" class="diff-mini-btn danger" data-act="diff-revert-file" data-path="${esc(c.path)}" data-confirm="${tr("Revert?", "Reverter?")}" title="${tr("Revert changes in this file", "Reverter alterações neste arquivo")}">↺</button>
+      </span>
+    </div>`).join("") ||
     `<div class="muted-xs">${tr("No modified files.", "Nenhum arquivo alterado.")}</div>`;
   $("diff-viewer").innerHTML = (d.diff || "").trim() ? renderDiff(d.diff) : tr("No pending changes in workspace.", "Sem alterações pendentes no workspace.");
 }
@@ -1439,6 +1453,49 @@ Object.assign(actions, {
     state.pendingImages.splice(idx, 1);
     renderAttachments();
   },
+  "diff-revert-file": async (el) => {
+    const path = el.dataset.path;
+    const res = await api("/api/git/revert-file", { body: { path } });
+    toast(tr("File reverted", "Arquivo revertido"), `${res.path} (${res.action})`);
+    await loadFilesAndDiff();
+  },
+  "diff-comment-file": (el) => {
+    const path = el.dataset.path;
+    const input = $("composer-input");
+    const prefix = tr(`Regarding \`${path}\`: `, `Sobre \`${path}\`: `);
+    input.value = input.value ? `${input.value}\n${prefix}` : prefix;
+    autoResize();
+    input.focus();
+  },
+  "diff-comment-line": (el) => {
+    const file = el.dataset.file;
+    const line = el.dataset.line;
+    const snippet = el.dataset.text || "";
+    openModal(
+      tr(`Comment on ${file}:${line}`, `Comentar em ${file}:${line}`),
+      `<pre class="code-preview mono" style="margin-bottom:10px">${esc(snippet)}</pre>
+       <label class="field">
+         <span class="field-label">${tr("Instruction for the agent", "Instrução para o agente")}</span>
+         <textarea id="m-diff-comment" rows="3" placeholder="${tr("Explain what to change or fix on this line…", "Explique o que mudar ou corrigir nesta linha…")}"></textarea>
+       </label>
+       <div class="btn-row">
+         <button type="button" class="btn btn-ghost" data-act="close-modal">${tr("Cancel", "Cancelar")}</button>
+         <button type="button" class="btn btn-primary" data-act="diff-comment-send" data-file="${esc(file)}" data-line="${esc(line)}" data-snippet="${esc(snippet)}">${tr("Send to Agent", "Enviar ao Agente")}</button>
+       </div>`
+    );
+    setTimeout(() => $("m-diff-comment") && $("m-diff-comment").focus(), 30);
+  },
+  "diff-comment-send": (el) => {
+    const note = ($("m-diff-comment") && $("m-diff-comment").value || "").trim();
+    if (!note) return;
+    const { file, line, snippet } = el.dataset;
+    closeModal();
+    const prompt = tr(
+      `Review comment on \`${file}\` (line ${line}):\n\`\`\`diff\n${snippet}\n\`\`\`\n${note}`,
+      `Comentário de revisão em \`${file}\` (linha ${line}):\n\`\`\`diff\n${snippet}\n\`\`\`\n${note}`
+    );
+    submitChat(chatJob(prompt));
+  },
   "rename-thread": async (el, ev) => {
     if (ev) ev.stopPropagation();
     const id = el.dataset.id;
@@ -1807,6 +1864,21 @@ click("btn-send", sendComposer);
 click("btn-stop", stopRun);
 click("btn-quick-probe", probeAll);
 click("btn-refresh-diff", loadFilesAndDiff);
+click("btn-git-commit", async () => {
+  const input = $("diff-commit-msg");
+  const msg = (input && input.value || "").trim();
+  if (!msg) return toast(tr("Enter a commit message", "Informe uma mensagem de commit"), "", false);
+  const res = await api("/api/git/commit", { body: { message: msg } });
+  if (input) input.value = "";
+  toast(tr(`Committed ${res.commit}`, `Commit ${res.commit} criado`), res.summary || msg);
+  await loadFilesAndDiff();
+});
+click("btn-ai-commit", () => {
+  submitChat(chatJob(tr(
+    "Inspect `git status` and `git diff`, then create a clean Conventional Commit summarizing all current changes.",
+    "Inspecione `git status` e `git diff` e crie um commit limpo (Conventional Commits) resumindo todas as alterações atuais."
+  )));
+});
 click("btn-copy-proxy", () => {
   const url = state.status.bind_url;
   return copyText(`OPENAI_BASE_URL=${url}/v1\nANTHROPIC_BASE_URL=${url}`, tr("Proxy environment variables copied", "Variáveis do proxy copiadas"));

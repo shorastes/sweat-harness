@@ -271,6 +271,30 @@ pub fn builtin_tool_schemas(enable_image_tool: bool) -> Vec<Value> {
                 "required": ["tree_id"]
             }),
         ),
+        tool_def(
+            "mcp_list_tools",
+            "Discover tools exposed by enabled Sweat Hub MCP servers (deferred loading; read-only). Pass optional server id or keyword query.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Optional MCP server id to inspect" },
+                    "query": { "type": "string", "description": "Optional keyword filter across tool names and descriptions" }
+                }
+            }),
+        ),
+        tool_def(
+            "mcp_call_tool",
+            "Invoke a tool from an enabled Sweat Hub MCP server discovered via mcp_list_tools.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "MCP server id" },
+                    "tool": { "type": "string", "description": "Exact MCP tool name" },
+                    "arguments": { "type": "object", "description": "JSON arguments matching the tool inputSchema" }
+                },
+                "required": ["server", "tool"]
+            }),
+        ),
     ];
 
     if enable_image_tool {
@@ -323,6 +347,12 @@ fn describe_call(tool: &str, args: &Value) -> String {
         "delete_file" => format!("Delete {}", s("path")),
         "web_fetch" => s("url").to_string(),
         "write" => s("content").to_string(),
+        "mcp_call_tool" => format!(
+            "MCP {}/{}\n{}",
+            s("server"),
+            s("tool"),
+            serde_json::to_string_pretty(&args["arguments"]).unwrap_or_else(|_| "{}".into())
+        ),
         "generate_image" => {
             let ratio = if s("aspect_ratio").is_empty() { "1:1" } else { s("aspect_ratio") };
             let mut out = format!("Proporção: {}\n\n{}", ratio, s("prompt"));
@@ -354,6 +384,11 @@ pub async fn dispatch_tool(
     let target = match tool_name {
         "delegate" => crate::handoff::worker_for(manifest, args["to"].as_str().unwrap_or("")),
         "generate_image" => image_worker_id(manifest, args["worker"].as_str()),
+        "mcp_call_tool" => Some(format!(
+            "{}/{}",
+            args["server"].as_str().unwrap_or("*"),
+            args["tool"].as_str().unwrap_or("*")
+        )),
         _ => None,
     };
     let raw_resource = ["path", "command", "url", "output_path", "tree_id", "pattern", "query"]
@@ -365,8 +400,9 @@ pub async fn dispatch_tool(
         || (matches!(tool_name, "grep" | "generate_image")
             && (args["path"].is_string() || args["output_path"].is_string()));
     let policy_action = match tool_name {
-        "list_dir" | "git_status" => "read",
+        "list_dir" | "git_status" | "mcp_list_tools" => "read",
         "multi_edit" | "delete_file" => "edit",
+        "mcp_call_tool" => "mcp",
         other => other,
     };
     let (effect, resource) = if is_path {
@@ -395,10 +431,16 @@ pub async fn dispatch_tool(
     };
     let mutates = matches!(
         tool_name,
-        "edit" | "multi_edit" | "write" | "delete_file" | "shell" | "snapshot_rollback" | "generate_image" | "delegate" | "launch_swarm"
+        "edit" | "multi_edit" | "write" | "delete_file" | "shell" | "snapshot_rollback" | "generate_image" | "delegate" | "launch_swarm" | "mcp_call_tool"
     );
     if ctx.read_only && mutates {
         return blocked(true, format!("{} is not available: this is a read-only turn (plan/review). Answer with text.", tool_name));
+    }
+    if tool_name == "shell" {
+        let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(reason) = shell::check_hardline_shell_floor(cmd_str) {
+            return blocked(true, reason.to_string());
+        }
     }
     if effect == Effect::Deny {
         return blocked(
@@ -406,8 +448,25 @@ pub async fn dispatch_tool(
             format!("Permission denied by policy for {} ({})", tool_name, resource),
         );
     }
+    // PreToolUse lifecycle hooks (exit 2 blocks tool execution with feedback to the model).
+    if !manifest.hooks.is_empty() {
+        let hook_path = if is_path { resource } else { "" };
+        let pre = crate::hooks::run_hooks(
+            &manifest.hooks,
+            "PreToolUse",
+            tool_name,
+            hook_path,
+            workdir,
+            args,
+            &ctx.cancel,
+        )
+        .await;
+        if pre.blocked {
+            return blocked(true, pre.block_reason);
+        }
+    }
     // Read-only planning/metadata tools never prompt; delegating & swarms ask per-tool.
-    if effect == Effect::Ask && !ctx.turbo && !matches!(tool_name, "delegate" | "launch_swarm" | "todo_write" | "git_status" | "git_diff") {
+    if effect == Effect::Ask && !ctx.turbo && !matches!(tool_name, "delegate" | "launch_swarm" | "todo_write" | "git_status" | "git_diff" | "mcp_list_tools") {
         if matches!(ctx.approver, crate::run_ctx::Approver::None) {
             return blocked(
                 false,
@@ -728,6 +787,66 @@ pub async fn dispatch_tool(
                 .await
                 .map(|rec| serde_json::to_string_pretty(&rec).unwrap_or(rec.output_path))
         }
+        "mcp_list_tools" => {
+            let srv_filter = args.get("server").and_then(|v| v.as_str());
+            let query = args.get("query").and_then(|v| v.as_str());
+            let active = crate::mcp_client::active_mcp_servers(manifest);
+            if active.is_empty() {
+                Ok("No enabled Sweat Hub MCP servers are configured for Sweat Harness. Enable an MCP server in Settings -> Sweat Hub.".into())
+            } else {
+                let (tools, warnings) =
+                    crate::mcp_client::list_active_mcp_tools(manifest, workdir, srv_filter, query).await;
+                let mut lines = Vec::new();
+                for t in &tools {
+                    let req_keys: Vec<String> = t.input_schema["required"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                    let req_note = if req_keys.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (required: {})", req_keys.join(", "))
+                    };
+                    lines.push(format!(
+                        "- {}/{}{}: {}",
+                        t.server_id,
+                        t.name,
+                        req_note,
+                        t.description.chars().take(180).collect::<String>()
+                    ));
+                }
+                if lines.is_empty() {
+                    lines.push(format!(
+                        "No MCP tools matched. Active servers: {}",
+                        active.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                if !warnings.is_empty() {
+                    lines.push(format!("\nWarnings:\n- {}", warnings.join("\n- ")));
+                }
+                Ok(lines.join("\n"))
+            }
+        }
+        "mcp_call_tool" => {
+            let server_id = args.get("server").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let mcp_tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let mcp_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            if server_id.is_empty() || mcp_tool.is_empty() {
+                Err("mcp_call_tool requires non-empty `server` and `tool`".into())
+            } else if let Some(srv) = crate::mcp_client::active_mcp_servers(manifest)
+                .into_iter()
+                .find(|s| s.id.eq_ignore_ascii_case(server_id))
+            {
+                crate::mcp_client::call_server_tool(srv, workdir, mcp_tool, mcp_args).await
+            } else {
+                Err(format!(
+                    "MCP server '{}' is not enabled or does not target Sweat Harness",
+                    server_id
+                ))
+            }
+        }
         "delegate" => {
             let arg = |k: &str| args[k].as_str().unwrap_or("");
             crate::handoff::run_delegate(ctx, manifest, workdir, call_id, arg("to"), arg("task")).await
@@ -739,7 +858,7 @@ pub async fn dispatch_tool(
     };
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let out = match result {
+    let mut out = match result {
         Ok(text) => ToolCallResult {
             tool: tool_name.into(),
             ok: true,
@@ -757,6 +876,41 @@ pub async fn dispatch_tool(
             elapsed_ms,
         },
     };
+    // PostEdit / PostToolUse lifecycle hooks (success is silent; failure appends `<hook-feedback>`).
+    if !manifest.hooks.is_empty() && !ctx.cancel.is_cancelled() {
+        let hook_path = if is_path { resource } else { "" };
+        let hook_payload = json!({ "tool": tool_name, "ok": out.ok, "path": hook_path });
+        if out.ok && matches!(tool_name, "edit" | "multi_edit" | "write" | "delete_file") {
+            let post_edit = crate::hooks::run_hooks(
+                &manifest.hooks,
+                "PostEdit",
+                tool_name,
+                hook_path,
+                workdir,
+                &hook_payload,
+                &ctx.cancel,
+            )
+            .await;
+            if !post_edit.feedback.is_empty() {
+                out.output.push_str("\n\n");
+                out.output.push_str(&post_edit.feedback);
+            }
+        }
+        let post_tool = crate::hooks::run_hooks(
+            &manifest.hooks,
+            "PostToolUse",
+            tool_name,
+            hook_path,
+            workdir,
+            &hook_payload,
+            &ctx.cancel,
+        )
+        .await;
+        if !post_tool.feedback.is_empty() {
+            out.output.push_str("\n\n");
+            out.output.push_str(&post_tool.feedback);
+        }
+    }
     log_tool(store, session_id, &out, resource);
     ctx.tool_finished(call_id, out.ok, &out.output);
     out
@@ -769,6 +923,8 @@ fn log_tool(store: &HarnessStore, session_id: Option<&str>, res: &ToolCallResult
         session_id: session_id.map(|s| s.to_string()),
         category: if res.tool == "generate_image" {
             "image".into()
+        } else if res.tool.starts_with("mcp_") {
+            "mcp".into()
         } else {
             "tool".into()
         },
@@ -790,7 +946,7 @@ fn log_tool(store: &HarnessStore, session_id: Option<&str>, res: &ToolCallResult
 
 /// True when a tool call is purely read-only and safe to execute in parallel with sibling reads.
 pub fn is_read_only_tool(name: &str) -> bool {
-    matches!(name, "read" | "list_dir" | "glob" | "grep" | "git_status" | "git_diff" | "todo_write")
+    matches!(name, "read" | "list_dir" | "glob" | "grep" | "git_status" | "git_diff" | "todo_write" | "mcp_list_tools")
 }
 
 fn list_dir_recursive(dir: &Path, root: &Path, depth: usize, max_depth: usize, out: &mut Vec<String>) {

@@ -242,14 +242,30 @@ export function renderMarkdown(raw) {
 }
 
 export function renderDiff(raw) {
+  let curFile = "";
+  let newLine = 0;
   return String(raw || "")
     .split("\n")
     .map((line) => {
-      const cls =
-        line.startsWith("+") && !line.startsWith("+++") ? "diff-add"
-        : line.startsWith("-") && !line.startsWith("---") ? "diff-del"
-        : line.startsWith("@@") ? "diff-hunk"
-        : "";
+      if (line.startsWith("+++ b/")) {
+        curFile = line.slice(6).trim();
+        return `<span class="diff-file-hdr">${esc(line)}</span>`;
+      }
+      if (line.startsWith("@@")) {
+        const m = line.match(/\+(\d+)/);
+        if (m) newLine = Number(m[1]) - 1;
+        return `<span class="diff-hunk">${esc(line)}</span>`;
+      }
+      const isAdd = line.startsWith("+") && !line.startsWith("+++");
+      const isDel = line.startsWith("-") && !line.startsWith("---");
+      if (isAdd || (!isDel && curFile && !line.startsWith("diff ") && !line.startsWith("index ") && !line.startsWith("---"))) {
+        newLine++;
+      }
+      const cls = isAdd ? "diff-add" : isDel ? "diff-del" : "";
+      if (curFile && (isAdd || isDel || line.startsWith(" "))) {
+        const ln = Math.max(1, newLine);
+        return `<span class="diff-line ${cls}" data-act="diff-comment-line" data-file="${esc(curFile)}" data-line="${ln}" data-text="${esc(line.slice(0, 220))}" title="Click to comment on ${esc(curFile)}:${ln}">${esc(line)}</span>`;
+      }
       return cls ? `<span class="${cls}">${esc(line)}</span>` : esc(line);
     })
     .join("\n");

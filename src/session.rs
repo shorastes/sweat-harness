@@ -326,6 +326,7 @@ pub async fn run_session_turn(
 
     let mut step = 0usize;
     let mut budget_override = false;
+    let mut stop_hook_nudges = 0usize;
     loop {
         if let Some(cap) = manifest.routing.max_session_usd.filter(|v| v.is_finite() && *v > 0.0) {
             if session.total_cost_usd >= cap && !budget_override {
@@ -510,8 +511,36 @@ pub async fn run_session_turn(
         session.updated_at_ms = now_epoch_ms();
         store.save_session(&session)?;
 
-        // If no tool calls were requested, this turn is complete
+        // If no tool calls were requested, run `Stop` lifecycle hooks before completing.
         if outcome.tool_calls.is_empty() {
+            if !opts.plan_mode && !manifest.hooks.is_empty() && stop_hook_nudges < 2 && !ctx.cancel.is_cancelled() {
+                let stop_res = crate::hooks::run_hooks(
+                    &manifest.hooks,
+                    "Stop",
+                    "stop",
+                    "",
+                    workdir,
+                    &json!({ "session_id": session_id, "worker": outcome.winner_worker }),
+                    &ctx.cancel,
+                )
+                .await;
+                if !stop_res.feedback.is_empty() {
+                    stop_hook_nudges += 1;
+                    session.messages.push(SessionMessage {
+                        id: new_id("msg"),
+                        role: "system".into(),
+                        content: format!(
+                            "{}\nPlease resolve the Stop hook failure above before finishing.",
+                            stop_res.feedback
+                        ),
+                        created_at_ms: now_epoch_ms(),
+                        ..Default::default()
+                    });
+                    store.save_session(&session)?;
+                    step += 1;
+                    continue;
+                }
+            }
             status = "completed".into();
             exit_code = 0;
             break;

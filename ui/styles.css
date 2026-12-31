@@ -1817,3 +1817,72 @@ button.gallery-card { cursor: zoom-in; text-align: left; }
 .icon-btn:not(.alerts-on)#btn-toggle-alerts {
   opacity: 0.45;
 }
+
+/* ---- P1: Interactive Diff Review ---- */
+.diff-commit-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.diff-commit-actions {
+  display: flex;
+  gap: 6px;
+}
+.diff-commit-actions .btn-primary {
+  flex: 1;
+}
+.diff-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.diff-file-main {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.diff-file-btns {
+  display: inline-flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.diff-mini-btn {
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 5px;
+  color: var(--muted, #a1a1aa);
+  cursor: pointer;
+  padding: 1px 5px;
+  font-size: 11px;
+  line-height: 1.3;
+}
+.diff-mini-btn:hover {
+  color: var(--text, #f4f4f5);
+  border-color: rgba(255, 255, 255, 0.25);
+}
+.diff-mini-btn.danger:hover,
+.diff-mini-btn.danger.armed {
+  color: #fecdd3;
+  border-color: #e11d48;
+  background: rgba(225, 29, 72, 0.2);
+}
+.diff-hint {
+  margin: 6px 0 4px;
+}
+.diff-file-hdr {
+  color: #93c5fd;
+  font-weight: 600;
+}
+.diff-line {
+  display: inline-block;
+  width: 100%;
+  cursor: pointer;
+  border-radius: 3px;
+}
+.diff-line:hover {
+  background: rgba(225, 29, 72, 0.14);
+}

@@ -308,7 +308,15 @@
                 <span class="mono" id="diff-branch">git</span>
                 <button class="link-btn" id="btn-refresh-diff" data-i18n="panel.refresh">Refresh</button>
               </div>
+              <div class="diff-commit-bar" id="diff-commit-bar" hidden>
+                <input id="diff-commit-msg" class="mini-input" placeholder="Commit message…" autocomplete="off" />
+                <div class="diff-commit-actions">
+                  <button type="button" class="btn btn-primary sm" id="btn-git-commit">Commit</button>
+                  <button type="button" class="btn btn-ghost sm" id="btn-ai-commit" title="Ask the agent to craft &amp; run a commit">✨ AI</button>
+                </div>
+              </div>
               <div id="diff-files-list" class="mini-list"></div>
+              <div class="muted-xs diff-hint" id="diff-hint" hidden>Click any diff line to comment directly to the agent.</div>
               <pre class="diff-viewer mono" id="diff-viewer" data-i18n="panel.no_changes">No pending changes in workspace.</pre>
             </div>
           </div>
