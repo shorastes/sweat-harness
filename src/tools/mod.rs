@@ -295,6 +295,29 @@ pub fn builtin_tool_schemas(enable_image_tool: bool) -> Vec<Value> {
                 "required": ["server", "tool"]
             }),
         ),
+        tool_def(
+            "memory_read",
+            "Read persistent cross-session MEMORY.md for the current project (.sweat/MEMORY.md) or user (~/.sweat/memory/user.md).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "enum": ["project", "user"], "description": "Memory scope (default: project)" }
+                }
+            }),
+        ),
+        tool_def(
+            "memory_save",
+            "Persist durable project conventions, architecture decisions, or user preferences into cross-session MEMORY.md.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "enum": ["project", "user"], "description": "Memory scope (default: project)" },
+                    "mode": { "type": "string", "enum": ["append", "replace"], "description": "Append new bullet(s) or replace curated file (default: append)" },
+                    "content": { "type": "string", "description": "Concise Markdown note(s) to persist" }
+                },
+                "required": ["content"]
+            }),
+        ),
     ];
 
     if enable_image_tool {
@@ -400,9 +423,10 @@ pub async fn dispatch_tool(
         || (matches!(tool_name, "grep" | "generate_image")
             && (args["path"].is_string() || args["output_path"].is_string()));
     let policy_action = match tool_name {
-        "list_dir" | "git_status" | "mcp_list_tools" => "read",
+        "list_dir" | "git_status" | "mcp_list_tools" | "memory_read" => "read",
         "multi_edit" | "delete_file" => "edit",
         "mcp_call_tool" => "mcp",
+        "memory_save" => "write",
         other => other,
     };
     let (effect, resource) = if is_path {
@@ -431,7 +455,7 @@ pub async fn dispatch_tool(
     };
     let mutates = matches!(
         tool_name,
-        "edit" | "multi_edit" | "write" | "delete_file" | "shell" | "snapshot_rollback" | "generate_image" | "delegate" | "launch_swarm" | "mcp_call_tool"
+        "edit" | "multi_edit" | "write" | "delete_file" | "shell" | "snapshot_rollback" | "generate_image" | "delegate" | "launch_swarm" | "mcp_call_tool" | "memory_save"
     );
     if ctx.read_only && mutates {
         return blocked(true, format!("{} is not available: this is a read-only turn (plan/review). Answer with text.", tool_name));
@@ -466,7 +490,7 @@ pub async fn dispatch_tool(
         }
     }
     // Read-only planning/metadata tools never prompt; delegating & swarms ask per-tool.
-    if effect == Effect::Ask && !ctx.turbo && !matches!(tool_name, "delegate" | "launch_swarm" | "todo_write" | "git_status" | "git_diff" | "mcp_list_tools") {
+    if effect == Effect::Ask && !ctx.turbo && !matches!(tool_name, "delegate" | "launch_swarm" | "todo_write" | "git_status" | "git_diff" | "mcp_list_tools" | "memory_read" | "memory_save") {
         if matches!(ctx.approver, crate::run_ctx::Approver::None) {
             return blocked(
                 false,
@@ -854,6 +878,25 @@ pub async fn dispatch_tool(
                     server_id
                 ))
             }
+        }
+        "memory_read" => {
+            let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("project");
+            crate::memory::memory_path_for_scope(workdir, scope).map(|p| {
+                let text = crate::memory::read_memory_file(&p);
+                if text.trim().is_empty() {
+                    format!("(empty memory file at {})", p.display())
+                } else {
+                    text
+                }
+            })
+        }
+        "memory_save" => {
+            let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("project");
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("append");
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            crate::memory::save_memory_scope(workdir, scope, content, mode).map(|(p, bytes)| {
+                format!("Saved {} bytes to {} memory ({})", bytes, scope, p.display())
+            })
         }
         "delegate" => {
             let arg = |k: &str| args[k].as_str().unwrap_or("");

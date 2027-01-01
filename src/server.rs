@@ -1056,6 +1056,71 @@ async fn api(state: &ServerState, req: &Request, body: &Value) -> Result<Option<
         ("POST", "/api/config/local-worker") => add_local_worker(state, body).await?,
         ("POST", "/api/config/model-worker") => add_model_worker(state, body).await?,
         ("GET", "/api/setup") => json!({ "ok": true, "needs_setup": needs_setup(&manifest) }),
+
+        // ---- Persistent Cross-Session Memory, Custom Slash Commands & Session Export (P3) ----
+        ("GET", "/api/memory") => {
+            let snap = crate::memory::load_memory_snapshot(&workdir);
+            json!({ "ok": true, "memory": snap })
+        }
+        ("POST", "/api/memory") => {
+            let scope = opt_text(body, "scope").unwrap_or_else(|| "project".into());
+            let mode = opt_text(body, "mode").unwrap_or_else(|| "replace".into());
+            let content = body["content"].as_str().unwrap_or("");
+            let (path, bytes) = crate::memory::save_memory_scope(&workdir, &scope, content, &mode).map_err(bad)?;
+            json!({
+                "ok": true,
+                "scope": scope,
+                "path": path.to_string_lossy(),
+                "bytes": bytes,
+                "memory": crate::memory::load_memory_snapshot(&workdir),
+            })
+        }
+        ("GET", "/api/commands") => {
+            let commands = crate::commands::list_custom_commands(&workdir);
+            json!({ "ok": true, "commands": commands })
+        }
+        ("POST", "/api/commands") => {
+            let scope = opt_text(body, "scope").unwrap_or_else(|| "project".into());
+            let name = required(body, "name")?;
+            let description = opt_text(body, "description").unwrap_or_default();
+            let template = body["body"].as_str().unwrap_or("");
+            let cmd = crate::commands::save_custom_command(&workdir, &scope, &name, &description, template).map_err(bad)?;
+            json!({ "ok": true, "command": cmd, "commands": crate::commands::list_custom_commands(&workdir) })
+        }
+        ("DELETE", "/api/commands") => {
+            let scope = q("scope");
+            let name = q("name");
+            if name.trim().is_empty() {
+                return Err(bad("parâmetro obrigatório: name"));
+            }
+            let deleted = crate::commands::delete_custom_command(&workdir, &scope, &name).map_err(bad)?;
+            json!({ "ok": true, "deleted": deleted, "commands": crate::commands::list_custom_commands(&workdir) })
+        }
+        ("GET", "/api/session/export") => {
+            let id = q("id");
+            if id.trim().is_empty() {
+                return Err(bad("parâmetro obrigatório: id"));
+            }
+            let fmt = q("format").to_ascii_lowercase();
+            let sess = store.load_session(&id).map_err(|e| (404, e))?;
+            if fmt == "json" {
+                let pretty = serde_json::to_string_pretty(&sess).unwrap_or_else(|_| "{}".into());
+                json!({
+                    "ok": true,
+                    "format": "json",
+                    "filename": format!("{}.json", sess.id),
+                    "content": pretty,
+                })
+            } else {
+                let md = crate::commands::export_session_markdown(&sess);
+                json!({
+                    "ok": true,
+                    "format": "md",
+                    "filename": format!("{}.md", sess.id),
+                    "content": md,
+                })
+            }
+        }
         ("GET", "/api/update/check") => { let info = crate::updater::check().await; json!({ "ok": true, "update": info }) }
         ("POST", "/api/update/apply") => {
             let info = crate::updater::check().await;
@@ -3584,6 +3649,69 @@ mod tests {
             let (s, v) = call(&st, "POST", "/api/git/commit", json!({ "message": "update hello" })).await;
             assert_eq!(s, 200, "{}", v);
             assert!(!v["commit"].as_str().unwrap().is_empty());
+
+            let _ = fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn p3_memory_custom_commands_and_session_export_apis_work() {
+        let _home = test_home();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(new_id("sweat_srv_p3"));
+            fs::create_dir_all(&dir).unwrap();
+            let st = state(&dir);
+
+            // 1. Save & read persistent project memory
+            let (s, v) = call(&st, "POST", "/api/memory", json!({
+                "scope": "project",
+                "mode": "replace",
+                "content": "- Use cargo test --quiet before commits"
+            })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert!(v["memory"]["project_content"].as_str().unwrap().contains("cargo test --quiet"));
+
+            let (s, v) = call(&st, "GET", "/api/memory", Value::Null).await;
+            assert_eq!(s, 200, "{}", v);
+            assert!(v["memory"]["project_content"].as_str().unwrap().contains("cargo test --quiet"));
+
+            // 2. Save, list, and delete custom slash commands
+            let (s, v) = call(&st, "POST", "/api/commands", json!({
+                "scope": "project",
+                "name": "sec-audit",
+                "description": "Audit security",
+                "body": "Audit $ARGUMENTS for OWASP vulnerabilities."
+            })).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(v["command"]["command"], "/sec-audit");
+
+            let (s, v) = call(&st, "GET", "/api/commands", Value::Null).await;
+            assert_eq!(s, 200, "{}", v);
+            assert!(v["commands"].as_array().unwrap().iter().any(|c| c["name"] == "sec-audit"));
+
+            let (s, v) = call(&st, "DELETE", "/api/commands?scope=project&name=sec-audit", Value::Null).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(v["deleted"], true);
+
+            // 3. Export a session as Markdown and JSON
+            let mut sess = new_session(&dir, "Export Demo", "default-coder");
+            sess.messages.push(SessionMessage {
+                id: "m1".into(),
+                role: "user".into(),
+                content: "Explain the architecture".into(),
+                ..Default::default()
+            });
+            st.store.save_session(&sess).unwrap();
+
+            let (s, v) = call(&st, "GET", &format!("/api/session/export?id={}&format=md", sess.id), Value::Null).await;
+            assert_eq!(s, 200, "{}", v);
+            assert!(v["content"].as_str().unwrap().contains("# Export Demo"));
+            assert!(v["content"].as_str().unwrap().contains("Explain the architecture"));
+
+            let (s, v) = call(&st, "GET", &format!("/api/session/export?id={}&format=json", sess.id), Value::Null).await;
+            assert_eq!(s, 200, "{}", v);
+            assert_eq!(v["format"], "json");
 
             let _ = fs::remove_dir_all(dir);
         });

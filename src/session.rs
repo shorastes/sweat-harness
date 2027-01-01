@@ -264,6 +264,7 @@ pub async fn run_session_turn(
     } else {
         format!("{}\n\n{}\n{}", base_system, env_ctx, injected.system_appendix)
     };
+    full_system.push_str(&crate::memory::build_memory_system_appendix(workdir));
     if opts.plan_mode {
         full_system.push_str(
             "\n\n<plan-mode>\nYou are currently in PLAN MODE (strictly read-only).\n- Explore the workspace freely with read/list_dir/glob/grep/git_status/git_diff.\n- Do NOT edit files, write files, delete files, or run mutating shell commands.\n- Produce a clear, structured implementation plan with numbered steps, exact files to modify, key risks, and verification commands.\n- The user will review your plan and click 'Approve & Execute' to switch into execution mode.\n</plan-mode>",

@@ -1,6 +1,7 @@
 mod acp;
 mod cli_bridge;
 mod cli_detect;
+mod commands;
 mod config;
 mod context;
 mod forge;
@@ -8,6 +9,7 @@ mod handoff;
 mod hooks;
 mod image_bridge;
 mod mcp_client;
+mod memory;
 mod permission;
 mod pricing;
 mod proc;

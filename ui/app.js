@@ -7,13 +7,16 @@ import { openSettings, openForge, openSwarm, openImages, drawGallery, refreshSet
 import { batAvatarSvg, formatUsd, openColonyModal, refreshColonyModal } from "/swarm_ui.js";
 import { openSetup } from "/setup.js";
 
-const getSlashCommands = () => [
+const getBuiltinSlashCommands = () => [
   { name: "/new", desc: tr("Start a fresh conversation", "Iniciar uma nova conversa limpa") },
   { name: "/plan", desc: tr("Switch to read-only Plan Mode (or plan a prompt)", "Entrar no Modo Plano somente leitura (ou planejar um prompt)"), args: true },
   { name: "/fork", desc: tr("Branch current conversation into a new session", "Ramificar conversa atual em uma nova sessão") },
   { name: "/swarm", desc: tr("Run task in parallel via Universal Swarm", "Executar tarefa em paralelo via Universal Swarm"), args: true },
   { name: "/review", desc: tr("Review current diff with the reviewer worker (optional focus)", "Revisar o diff atual com o worker revisor (foco opcional)") },
   { name: "/image", desc: tr("Generate image in chat and save to workspace", "Gerar imagem no chat e salvar no workspace"), args: true },
+  { name: "/memory", desc: tr("Inspect & edit persistent cross-session MEMORY.md", "Inspecionar e editar memória persistente MEMORY.md") },
+  { name: "/commands", desc: tr("Manage reusable custom /slash prompt commands", "Gerenciar comandos /slash personalizados reutilizáveis") },
+  { name: "/export", desc: tr("Export active conversation transcript (md or json)", "Exportar conversa atual como Markdown ou JSON"), args: true },
   { name: "/harness", desc: tr("Open Instruction Forge", "Abrir Instruction Forge") },
   { name: "/probe", desc: tr("Discover models from all routers (0 tokens)", "Descobrir modelos de todos os routers (0 tokens)") },
   { name: "/undo", desc: tr("Restore workspace files to before the last message", "Voltar os arquivos para antes da última mensagem") },
@@ -27,6 +30,134 @@ const getSlashCommands = () => [
   { name: "/hub", desc: tr("Skills, instructions, and MCPs", "Skills, instruções e MCPs ativos") },
   { name: "/help", desc: tr("Show keyboard shortcuts & slash commands", "Mostrar atalhos de teclado e comandos /") },
 ];
+
+const getSlashCommands = () => {
+  const builtins = getBuiltinSlashCommands();
+  const seen = new Set(builtins.map((c) => c.name));
+  const custom = (state.customCommands || [])
+    .filter((c) => c && c.command && !seen.has(c.command.toLowerCase()))
+    .map((c) => ({
+      name: c.command.toLowerCase(),
+      desc: `[${c.scope}] ${c.description}`,
+      args: true,
+      custom: c,
+    }));
+  return [...builtins, ...custom];
+};
+
+async function loadCustomCommands() {
+  try {
+    const res = await api("/api/commands");
+    state.customCommands = res.commands || [];
+  } catch {
+    state.customCommands = [];
+  }
+}
+
+async function openMemoryModal() {
+  const res = await api("/api/memory");
+  const mem = res.memory || {};
+  openModal(
+    tr("Persistent Cross-Session Memory", "Memória Persistente Entre Sessões"),
+    `<div class="stack">
+      <p class="muted-xs">${tr("Automatically injected into every turn. The agent can also read and update these files via memory_read / memory_save.", "Injetada automaticamente em cada turno. O agente também pode ler e atualizar via memory_read / memory_save.")}</p>
+      <div class="field">
+        <label class="label mono">${tr("Project Memory", "Memória do Projeto")} — ${esc(mem.project_path || ".sweat/MEMORY.md")}</label>
+        <textarea id="mem-project-ta" class="textarea mono" rows="7" placeholder="- Build/test commands, architecture notes, repo conventions...">${esc(mem.project_content || "")}</textarea>
+      </div>
+      <div class="field">
+        <label class="label mono">${tr("User Global Memory", "Memória Global do Usuário")} — ${esc(mem.user_path || "~/.sweat/memory/user.md")}</label>
+        <textarea id="mem-user-ta" class="textarea mono" rows="5" placeholder="- Personal coding style, preferred tools, language preferences...">${esc(mem.user_content || "")}</textarea>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="btn-mem-close">${tr("Close", "Fechar")}</button>
+        <button type="button" class="btn btn-primary" id="btn-mem-save">${tr("Save Memory", "Salvar Memória")}</button>
+      </div>
+    </div>`,
+    { wide: true },
+  );
+  $("btn-mem-close")?.addEventListener("click", closeModal);
+  $("btn-mem-save")?.addEventListener("click", async () => {
+    await api("/api/memory", { body: { scope: "project", mode: "replace", content: $("mem-project-ta").value } });
+    await api("/api/memory", { body: { scope: "user", mode: "replace", content: $("mem-user-ta").value } });
+    toast(tr("Memory saved", "Memória salva"), tr("Injected on next turn", "Será injetada no próximo turno"));
+    closeModal();
+  });
+}
+
+async function openCustomCommandsModal() {
+  await loadCustomCommands();
+  const list = state.customCommands || [];
+  const rows = list.length
+    ? list.map((c) => `
+      <div class="kv">
+        <div>
+          <span class="mono strong">${esc(c.command)}</span>
+          <span class="badge">${esc(c.scope)}</span>
+          <div class="muted-xs">${esc(c.description)}</div>
+        </div>
+        <button type="button" class="btn btn-ghost sm" data-del-cmd="${esc(c.name)}" data-del-scope="${esc(c.scope)}">${tr("Delete", "Remover")}</button>
+      </div>`).join("")
+    : `<div class="muted-xs">${tr("No custom slash commands yet. Create one below (use $ARGUMENTS for inline input).", "Nenhum comando /slash personalizado ainda. Crie um abaixo (use $ARGUMENTS para receber argumentos).")}</div>`;
+
+  openModal(
+    tr("Custom Slash Commands", "Comandos /slash Personalizados"),
+    `<div class="stack">
+      <div class="stack" id="custom-cmds-list">${rows}</div>
+      <hr class="sep" />
+      <div class="row">
+        <input id="cmd-new-name" class="input mono" placeholder="pr-review" />
+        <select id="cmd-new-scope" class="input" style="max-width:140px">
+          <option value="project">${tr("Project (.sweat/commands)", "Projeto (.sweat/commands)")}</option>
+          <option value="user">${tr("User (~/.sweat/commands)", "Usuário (~/.sweat/commands)")}</option>
+        </select>
+      </div>
+      <input id="cmd-new-desc" class="input" placeholder="${tr("Short description", "Descrição curta")}" />
+      <textarea id="cmd-new-body" class="textarea mono" rows="5" placeholder="${tr("Prompt template — e.g. Review $ARGUMENTS for edge cases, security issues, and missing tests.", "Template do prompt — ex: Revise $ARGUMENTS buscando bugs, falhas de segurança e testes ausentes.")}"></textarea>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="btn-cmd-close">${tr("Close", "Fechar")}</button>
+        <button type="button" class="btn btn-primary" id="btn-cmd-save">${tr("Save Command", "Salvar Comando")}</button>
+      </div>
+    </div>`,
+    { wide: true },
+  );
+  $("btn-cmd-close")?.addEventListener("click", closeModal);
+  $("btn-cmd-save")?.addEventListener("click", async () => {
+    const name = $("cmd-new-name").value.trim();
+    const scope = $("cmd-new-scope").value;
+    const description = $("cmd-new-desc").value.trim();
+    const body = $("cmd-new-body").value.trim();
+    if (!name || !body) return toast(tr("Name and prompt template are required", "Nome e template são obrigatórios"), "", false);
+    await api("/api/commands", { body: { name, scope, description, body } });
+    await loadCustomCommands();
+    toast(tr("Command saved", "Comando salvo"), `/${name.replace(/^\/+/, "")}`);
+    openCustomCommandsModal();
+  });
+  document.querySelectorAll("[data-del-cmd]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await api(`/api/commands?scope=${encodeURIComponent(btn.dataset.delScope)}&name=${encodeURIComponent(btn.dataset.delCmd)}`, { method: "DELETE" });
+      await loadCustomCommands();
+      openCustomCommandsModal();
+    });
+  });
+}
+
+async function exportActiveSession(fmtArg = "md") {
+  if (!state.session) return toast(tr("No active conversation", "Nenhuma conversa ativa"), "", false);
+  const fmt = fmtArg.toLowerCase() === "json" ? "json" : "md";
+  const res = await api(`/api/session/export?id=${encodeURIComponent(state.session.id)}&format=${fmt}`);
+  const mime = fmt === "json" ? "application/json" : "text/markdown";
+  const blob = new Blob([res.content || ""], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = res.filename || `${state.session.id}.${fmt}`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast(tr("Session exported", "Sessão exportada"), res.filename || a.download);
+}
 
 // ---- DATA ----
 
@@ -1296,6 +1427,9 @@ async function runCommand(cmd, arg) {
       return;
     }
     case "/harness": return openForge();
+    case "/memory": return openMemoryModal();
+    case "/commands": return openCustomCommandsModal();
+    case "/export": return exportActiveSession(arg || "md");
     case "/models": return openSettings("workers");
     case "/keys": return openSettings("keys");
     case "/hub": return openSettings("hub");
@@ -1319,7 +1453,20 @@ async function runCommand(cmd, arg) {
       toast(tr("Conversation compacted", "Conversa compactada"), tr(`${r.before} → ${r.after} messages`, `${r.before} → ${r.after} mensagens`));
       return loadSession();
     }
-    default: return false;
+    default: {
+      const custom = (state.customCommands || []).find((c) => c.command.toLowerCase() === name);
+      if (!custom) return false;
+      const expanded = custom.body.includes("$ARGUMENTS")
+        ? custom.body.replaceAll("$ARGUMENTS", arg)
+        : (arg ? `${custom.body}\n\n${arg}` : custom.body);
+      const picked = await resolvePickedModel();
+      const opts = {};
+      if (custom.worker) opts.worker = custom.worker;
+      else if (picked) opts.worker = picked;
+      if (custom.profile) opts.profile = custom.profile;
+      opts.typed = arg ? `${custom.command} ${arg}` : custom.command;
+      return submitChat(chatJob(expanded, opts));
+    }
   }
 }
 
@@ -1329,7 +1476,7 @@ async function sendComposer() {
   const hasImages = (state.pendingImages || []).length > 0;
   if (!raw && !hasImages) return;
   hideSlash();
-  const cmd = raw.match(/^(\/[a-z]+)(?:\s+([\s\S]*))?$/i);
+  const cmd = raw.match(/^(\/[a-z0-9_-]+)(?:\s+([\s\S]*))?$/i);
   input.value = "";
   autoResize();
   if (cmd && getSlashCommands().some((c) => c.name === cmd[1].toLowerCase())) {
@@ -2065,7 +2212,7 @@ connectEvents();
 if ($("btn-update-pill")) $("btn-update-pill").addEventListener("click", () => openUpdateDialog());
 let setupOffered = false;
 loadAll()
-  .then(() => refreshSettings())
+  .then(() => Promise.allSettled([refreshSettings(), loadCustomCommands()]))
   .then(() => {
     // First run: route the user through agents, failover order, keys and profile.
     if (!setupOffered && state.status && state.status.needs_setup) {
