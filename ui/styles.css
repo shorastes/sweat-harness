@@ -1886,3 +1886,54 @@ button.gallery-card { cursor: zoom-in; text-align: left; }
 .diff-line:hover {
   background: rgba(225, 29, 72, 0.14);
 }
+
+/* ---- P3: Memory & Custom Slash Commands Modals + Overview Quick Bar ---- */
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+.sep {
+  border: 0;
+  border-top: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+  margin: 4px 0;
+}
+.cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.07));
+}
+.cmd-row-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.cmd-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.p3-quick-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.p3-quick-bar .btn {
+  flex: 1;
+  justify-content: center;
+  min-width: 96px;
+}

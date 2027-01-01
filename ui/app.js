@@ -90,10 +90,12 @@ async function openCustomCommandsModal() {
   const list = state.customCommands || [];
   const rows = list.length
     ? list.map((c) => `
-      <div class="kv">
-        <div>
-          <span class="mono strong">${esc(c.command)}</span>
-          <span class="badge">${esc(c.scope)}</span>
+      <div class="cmd-row">
+        <div class="cmd-row-main">
+          <div class="cmd-row-head">
+            <span class="mono strong">${esc(c.command)}</span>
+            <span class="badge">${esc(c.scope)}</span>
+          </div>
           <div class="muted-xs">${esc(c.description)}</div>
         </div>
         <button type="button" class="btn btn-ghost sm" data-del-cmd="${esc(c.name)}" data-del-scope="${esc(c.scope)}">${tr("Delete", "Remover")}</button>
@@ -105,15 +107,27 @@ async function openCustomCommandsModal() {
     `<div class="stack">
       <div class="stack" id="custom-cmds-list">${rows}</div>
       <hr class="sep" />
-      <div class="row">
-        <input id="cmd-new-name" class="input mono" placeholder="pr-review" />
-        <select id="cmd-new-scope" class="input" style="max-width:140px">
-          <option value="project">${tr("Project (.sweat/commands)", "Projeto (.sweat/commands)")}</option>
-          <option value="user">${tr("User (~/.sweat/commands)", "Usuário (~/.sweat/commands)")}</option>
-        </select>
+      <div class="row-2">
+        <label class="field">
+          <span class="field-label">${tr("Command Name", "Nome do Comando")}</span>
+          <input id="cmd-new-name" class="mono" placeholder="pr-review" />
+        </label>
+        <label class="field">
+          <span class="field-label">${tr("Scope", "Escopo")}</span>
+          <select id="cmd-new-scope">
+            <option value="project">${tr("Project (.sweat/commands)", "Projeto (.sweat/commands)")}</option>
+            <option value="user">${tr("User (~/.sweat/commands)", "Usuário (~/.sweat/commands)")}</option>
+          </select>
+        </label>
       </div>
-      <input id="cmd-new-desc" class="input" placeholder="${tr("Short description", "Descrição curta")}" />
-      <textarea id="cmd-new-body" class="textarea mono" rows="5" placeholder="${tr("Prompt template — e.g. Review $ARGUMENTS for edge cases, security issues, and missing tests.", "Template do prompt — ex: Revise $ARGUMENTS buscando bugs, falhas de segurança e testes ausentes.")}"></textarea>
+      <label class="field">
+        <span class="field-label">${tr("Description", "Descrição")}</span>
+        <input id="cmd-new-desc" placeholder="${tr("Short description", "Descrição curta")}" />
+      </label>
+      <label class="field">
+        <span class="field-label">${tr("Prompt Template", "Template do Prompt")}</span>
+        <textarea id="cmd-new-body" class="mono" rows="5" placeholder="${tr("Prompt template — e.g. Review $ARGUMENTS for edge cases, security issues, and missing tests.", "Template do prompt — ex: Revise $ARGUMENTS buscando bugs, falhas de segurança e testes ausentes.")}"></textarea>
+      </label>
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" id="btn-cmd-close">${tr("Close", "Fechar")}</button>
         <button type="button" class="btn btn-primary" id="btn-cmd-save">${tr("Save Command", "Salvar Comando")}</button>
@@ -1374,6 +1388,7 @@ export async function switchWorkdir(path) {
   state.activeSessionId = null;
   state.session = null;
   await loadAll();
+  await loadCustomCommands();
   toast(tr("Project opened", "Projeto aberto"), state.status.workdir);
 }
 
@@ -2003,6 +2018,8 @@ $("timeline-scroll").addEventListener("scroll", () => {
   if ($("btn-scroll-bottom")) $("btn-scroll-bottom").hidden = !far;
 });
 click("btn-open-images-modal", openImages);
+if ($("btn-open-memory-mini")) click("btn-open-memory-mini", openMemoryModal);
+if ($("btn-open-commands-mini")) click("btn-open-commands-mini", openCustomCommandsModal);
 click("btn-open-settings", () => openSettings());
 click("btn-close-modal", closeModal);
 click("btn-cmd-palette", palette);
